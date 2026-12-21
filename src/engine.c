@@ -249,7 +249,7 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
     float *last_norm = malloc(QWEN4_N_EMBD * sizeof(float));
     int rc = -1;
     int do_profile = getenv("QWEN4_PROFILE") != NULL;
-    double t_hc = 0.0, t_mix = 0.0, t_moe = 0.0, t_head = 0.0, tb;
+    double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
 
     if (!streams || !mixed || !inject || !blk_out || !last_norm) goto cleanup;
 
@@ -283,7 +283,11 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
             if (ssm_run(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len) != 0)
                 goto cleanup;
         }
-        if (do_profile) t_mix += profile_now_ms() - tb;
+        if (do_profile) {
+            double elapsed = profile_now_ms() - tb;
+            t_mix += elapsed;
+            if (blk->is_qsa) t_qsa += elapsed; else t_ssm += elapsed;
+        }
 
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
 
@@ -312,8 +316,8 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
 
     if (do_profile) {
         t_head += profile_now_ms() - tb;
-        fprintf(stderr, "profile forward: HC=%.3fms mixers=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
-                t_hc, t_mix, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
+        fprintf(stderr, "profile forward: HC=%.3fms GDN=%.3fms QSA=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
+                t_hc, t_ssm, t_qsa, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
     }
     ctx->pos += seq_len;
     rc = 0;
