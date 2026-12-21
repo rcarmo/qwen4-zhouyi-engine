@@ -1192,10 +1192,46 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     return buf;
 }
 
-int expert_cache_release(expert_cache_t *cache, const float *data_ptr) {
+const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, int expert_id,
+                                        int component, const uint8_t *source_data,
+                                        size_t source_size, uint32_t tensor_type) {
+    size_t dummy_blocks = 0, dummy_elems = 0;
+    if (!cache || !source_data || validate_expert_request(block_idx, expert_id, component,
+                                                          source_size, tensor_type,
+                                                          &dummy_blocks, &dummy_elems) != 0 ||
+        source_size > cache->max_bytes) return NULL;
+    cache->access_counter++;
+    for (size_t i = 0; i < cache->num_cached; i++) {
+        cached_expert_t *e = &cache->entries[i];
+        if (e->block_idx == block_idx && e->expert_id == expert_id && e->component == component) {
+            if (e->tensor_type != tensor_type || e->data_bytes != source_size) return NULL;
+            e->last_access = cache->access_counter; e->access_count++; e->pin_count++;
+            if (e->access_count >= 2) e->is_hot = 1;
+            cache->cache_hits++;
+            return (const uint8_t *) e->data_ptr;
+        }
+    }
+    cache->cache_misses++;
+    while (cache->num_cached >= cache->max_entries || cache->used_bytes + source_size > cache->max_bytes) {
+        if (expert_cache_evict_lru(cache) == 0) return NULL;
+    }
+    uint8_t *buf = malloc(source_size);
+    if (!buf) return NULL;
+    memcpy(buf, source_data, source_size);
+    cached_expert_t *e = &cache->entries[cache->num_cached];
+    memset(e, 0, sizeof(*e));
+    e->block_idx = block_idx; e->expert_id = expert_id; e->component = component;
+    e->tensor_type = tensor_type; e->last_access = cache->access_counter;
+    e->access_count = 1; e->pin_count = 1; e->data_ptr = (float *) buf;
+    e->data_bytes = source_size; e->num_elements = source_size;
+    cache->num_cached++; cache->used_bytes += source_size;
+    return buf;
+}
+
+int expert_cache_release(expert_cache_t *cache, const void *data_ptr) {
     if (!cache || !data_ptr) return -1;
     for (size_t i = 0; i < cache->num_cached; i++) {
-        if (cache->entries[i].data_ptr == data_ptr) {
+        if ((const void *) cache->entries[i].data_ptr == data_ptr) {
             if (cache->entries[i].pin_count <= 0) return -1;
             cache->entries[i].pin_count--;
             return 0;

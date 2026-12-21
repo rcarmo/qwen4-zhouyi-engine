@@ -254,7 +254,10 @@ int          expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t
 const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expert_id,
                                   int component, const uint8_t *source_data,
                                   size_t source_size, uint32_t tensor_type);
-int          expert_cache_release(expert_cache_t *cache, const float *data_ptr);
+const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, int expert_id,
+                                        int component, const uint8_t *source_data,
+                                        size_t source_size, uint32_t tensor_type);
+int          expert_cache_release(expert_cache_t *cache, const void *data_ptr);
 size_t       expert_cache_evict_lru(expert_cache_t *cache);
 void         expert_cache_print_stats(const expert_cache_t *cache);
 void         expert_cache_cleanup(expert_cache_t *cache);

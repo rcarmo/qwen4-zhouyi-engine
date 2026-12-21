@@ -326,6 +326,9 @@ int matmul_f32(const float *A, const float *B, float *C,
     for (size_t m = 0; m < M; m++) {
         const float *arow = A + m * K;
         float *crow = C + m * N;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#endif
         for (size_t n = 0; n < N; n++) {
             const float *brow = B + n * K;
 #ifdef __ARM_FEATURE_SVE
@@ -380,6 +383,9 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
     for (size_t m = 0; m < M; m++) {
         const uint8_t *arow = aq + m * row_bytes;
         float *crow = C + m * N;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#endif
         for (size_t n = 0; n < N; n++) {
             const uint8_t *brow = B_q8 + n * row_bytes;
             float sum = 0.0f;
@@ -389,7 +395,18 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
                 int sumi = 0;
                 const int8_t *aqs = (const int8_t *) (ab + 2);
                 const int8_t *bqs = (const int8_t *) (bb + 2);
+#ifdef __ARM_FEATURE_SVE
+                svint32_t acc = svdup_s32(0);
+                for (size_t j = 0; j < 32; j += svcntb()) {
+                    svbool_t p = svwhilelt_b8((uint64_t) j, (uint64_t) 32);
+                    svint8_t av = svld1_s8(p, aqs + j);
+                    svint8_t bv = svld1_s8(p, bqs + j);
+                    acc = svdot_s32(acc, av, bv);
+                }
+                sumi = (int) svaddv_s32(svptrue_b32(), acc);
+#else
                 for (int j = 0; j < 32; j++) sumi += (int) aqs[j] * (int) bqs[j];
+#endif
                 sum += (q4k_f16_to_f32(rd16(ab)) * q4k_f16_to_f32(rd16(bb))) * (float) sumi;
             }
             crow[n] = sum;
@@ -432,6 +449,122 @@ int matmul_f32_q8k_graph(const float *A, const float *B_f32, float *C,
     return rc;
 }
 
+static void q8k_quant_row(const float *x, uint8_t *out, size_t K) {
+    for (size_t b = 0; b < K / 256; b++) {
+        const float *in = x + b * 256;
+        uint8_t *blk = out + b * 292;
+        float amax = 0.0f, vmax = 0.0f;
+        for (int j = 0; j < 256; j++) {
+            float ax = fabsf(in[j]);
+            if (ax > amax) { amax = ax; vmax = in[j]; }
+        }
+        if (amax == 0.0f) { memset(blk, 0, 292); continue; }
+        float iscale = -127.0f / vmax;
+        float d = 1.0f / iscale;
+        memcpy(blk, &d, 4);
+        int8_t *qs = (int8_t *) (blk + 4);
+        int16_t *bsums = (int16_t *) (blk + 260);
+        for (int j = 0; j < 256; j++) {
+            int q = (int) roundf(iscale * in[j]);
+            if (q > 127) q = 127;
+            if (q < -128) q = -128;
+            qs[j] = (int8_t) q;
+        }
+        for (int j = 0; j < 16; j++) {
+            int sum = 0;
+            for (int k = 0; k < 16; k++) sum += qs[j * 16 + k];
+            bsums[j] = (int16_t) sum;
+        }
+    }
+}
+
+static float q2k_q8k_dot(const uint8_t *q2, const uint8_t *q8, size_t blocks) {
+    double sumf = 0.0;
+    for (size_t ib = 0; ib < blocks; ib++) {
+        const uint8_t *x = q2 + ib * 84;
+        const uint8_t *y = q8 + ib * 292;
+        const int8_t *yi = (const int8_t *) (y + 4);
+        const int16_t *bs = (const int16_t *) (y + 260);
+        float yd; memcpy(&yd, y, 4);
+        float xd = q4k_f16_to_f32(rd16(x + 80));
+        float xmin = q4k_f16_to_f32(rd16(x + 82));
+        int summs = 0;
+        for (int j = 0; j < 16; j++) summs += (int) bs[j] * (x[j] >> 4);
+        int isum = 0, is = 0;
+        const uint8_t *q = x + 16;
+        const int8_t *q8p = yi;
+        for (int k = 0; k < 2; k++) {
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                int scale = x[is++] & 15, sub = 0;
+                for (int l = 0; l < 16; l++) sub += (int) q8p[l] * ((q[l] >> shift) & 3);
+                isum += scale * sub;
+                scale = x[is++] & 15; sub = 0;
+                for (int l = 16; l < 32; l++) sub += (int) q8p[l] * ((q[l] >> shift) & 3);
+                isum += scale * sub;
+                shift += 2; q8p += 32;
+            }
+            q += 32;
+        }
+        sumf += (double) yd * (double) xd * (double) isum - (double) yd * (double) xmin * (double) summs;
+    }
+    return (float) sumf;
+}
+
+static float q4k_q8k_dot(const uint8_t *q4, const uint8_t *q8, size_t blocks) {
+    double sums[8] = {0};
+    double sub = 0.0;
+    for (size_t ib = 0; ib < blocks; ib++) {
+        uint8_t u[256]; float a[8], b[8];
+        q4k_superblock(q4 + ib * 144, u, a, b);
+        const uint8_t *qy = q8 + ib * 292;
+        const int8_t *yi = (const int8_t *) (qy + 4);
+        float yd; memcpy(&yd, qy, 4);
+        int32_t aux[8] = {0};
+        for (int sb = 0; sb < 8; sb++) {
+            int sumq = 0;
+            for (int j = 0; j < 32; j++) sumq += (int) yi[sb * 32 + j];
+            sub += (double) b[sb] * (double) yd * (double) sumq;
+            for (int j = 0; j < 32; j++) aux[sb] += (int) yi[sb * 32 + j] * (int) u[sb * 32 + j];
+        }
+        for (int j = 0; j < 8; j++) sums[j] += (double) yd * (double) a[j] * (double) aux[j];
+    }
+    for (int j = 0; j < 8; j++) sub += sums[j];
+    return (float) sub;
+}
+
+int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K) {
+    if (!A || !B_q2k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+    size_t nb = K / 256;
+    uint8_t *aq = malloc(M * nb * 292);
+    if (!aq) return -1;
+    for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
+    for (size_t m = 0; m < M; m++) {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static)
+#endif
+        for (size_t n = 0; n < N; n++) C[m * N + n] = q2k_q8k_dot(B_q2k + n * nb * 84,
+                                                                  aq + m * nb * 292, nb);
+    }
+    free(aq); return 0;
+}
+
+int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, size_t N, size_t K) {
+    if (!A || !B_q4k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+    size_t nb = K / 256;
+    uint8_t *aq = malloc(M * nb * 292);
+    if (!aq) return -1;
+    for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
+    for (size_t m = 0; m < M; m++) {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static)
+#endif
+        for (size_t n = 0; n < N; n++) C[m * N + n] = q4k_q8k_dot(B_q4k + n * nb * 144,
+                                                                  aq + m * nb * 292, nb);
+    }
+    free(aq); return 0;
+}
+
 int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
                     size_t M, size_t N, size_t K) {
     if (!A || !B_bf16 || !C || M == 0 || N == 0 || K == 0) return -1;
@@ -444,6 +577,9 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
     for (size_t m = 0; m < M; m++) {
         const uint16_t *arow = abf + m * K;
         float *crow = C + m * N;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#endif
         for (size_t n = 0; n < N; n++) {
             const uint16_t *brow = B_bf16 + n * K;
             float sum = 0.0f;

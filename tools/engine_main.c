@@ -58,7 +58,7 @@ static int check_model(const char *const paths[3]) {
     return rc == 0 ? 0 : 1;
 }
 
-static int generate(const char *prompt, int max_tokens, const char *const paths[3]) {
+static int generate(const char *prompt, int max_tokens, const char *const paths[3], int use_npu) {
     if (!prompt || max_tokens < 1 || max_tokens > 4096) {
         fprintf(stderr, "engine_main: invalid prompt or --max-tokens (expected 1..4096)\n");
         return 2;
@@ -71,6 +71,11 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
 
     qwen_tokenizer tokenizer;
     forward_pass_ctx ctx;
+    zhouyi_dev npu_dev;
+    prefill_ctx npu_prefill;
+    int npu_opened = 0, npu_ready = 0;
+    memset(&npu_dev, 0, sizeof(npu_dev));
+    memset(&npu_prefill, 0, sizeof(npu_prefill));
     int tokenizer_ok = tokenizer_init(&tokenizer, &set);
     if (tokenizer_ok != 0) {
         fprintf(stderr, "engine_main: tokenizer_init failed\n");
@@ -82,6 +87,21 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
         tokenizer_cleanup(&tokenizer);
         gguf_set_close(&set);
         return 1;
+    }
+    if (use_npu) {
+        if (zhouyi_open(&npu_dev, "/dev/aipu") == 0) {
+            npu_opened = 1;
+            if (prefill_init(&npu_prefill, &npu_dev, 0, "assets/q4m_24x512x2048") == 0) {
+                npu_ready = 1;
+                ctx.npu_dev = &npu_dev;
+                ctx.npu_prefill = &npu_prefill;
+                fprintf(stderr, "engine_main: Zhouyi prefill enabled (full 24-row routes only); CPU fallback active\n");
+            } else {
+                fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
+            }
+        } else {
+            fprintf(stderr, "engine_main: /dev/aipu unavailable (%s); using CPU fallback\n", strerror(errno));
+        }
     }
 
     size_t prompt_cap = strlen(prompt) * 4 + 64;
@@ -104,7 +124,9 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
         return 1;
     }
 
-    printf("prompt tokens: %zu; generating up to %d token(s) with CPU fallback\n", prompt_n, max_tokens);
+    printf("prompt: %s\nprompt tokens: %zu; generating up to %d token(s) with CPU fallback\noutput: ",
+           prompt, prompt_n, max_tokens);
+    fflush(stdout);
     double t_prefill = now_ms();
     if (forward_pass_run(&ctx, prompt_ids, (int) prompt_n, logits) != 0) {
         fprintf(stderr, "engine_main: prompt forward pass failed\n");
@@ -140,12 +162,17 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
     }
     printf("\ntoken_ids:");
     for (int i = 0; i < ngenerated; i++) printf(" %d", generated[i]);
-    printf("\nmetrics: prompt=%zu tokens prefill=%.3f ms, decoded=%d tokens, decode_mean=%.3f ms/token, eos=%d\n",
-           prompt_n, prefill_ms, ngenerated,
+    double prefill_tps = prefill_ms > 0.0 ? (double) prompt_n * 1000.0 / prefill_ms : 0.0;
+    double decode_tps = decode_sum_ms > 0.0 ? (double) ngenerated * 1000.0 / decode_sum_ms : 0.0;
+    printf("\nmetrics: prompt=%zu tokens prefill=%.3f ms (%.3f tok/s), decoded=%d tokens, decode_mean=%.3f ms/token (%.3f tok/s), eos=%d\n",
+           prompt_n, prefill_ms, prefill_tps, ngenerated,
            ngenerated > 0 ? decode_sum_ms / (double) ngenerated : 0.0,
-           tokenizer.eos_id);
+           decode_tps, tokenizer.eos_id);
 
     free(prompt_ids); free(logits);
+    ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
+    if (npu_ready) prefill_cleanup(&npu_prefill);
+    if (npu_opened && zhouyi_close(&npu_dev) != 0) rc = 1;
     forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
     return rc;
 }
@@ -158,11 +185,14 @@ int main(int argc, char **argv) {
 
     const char *prompt = NULL;
     int max_tokens = 16;
+    int use_npu = 0;
     const char *paths[3] = {NULL, NULL, NULL};
     int npaths = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (strcmp(argv[i], "--npu") == 0) {
+            use_npu = 1;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             char *end = NULL;
             errno = 0;
@@ -182,12 +212,12 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (prompt && npaths == 3) return generate(prompt, max_tokens, paths);
+    if (prompt && npaths == 3) return generate(prompt, max_tokens, paths, use_npu);
 
     fprintf(stderr,
             "usage:\n"
             "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
-            "  %s --prompt \"text\" [--max-tokens N] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+            "  %s --prompt \"text\" [--max-tokens N] [--npu] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
             argv[0], argv[0]);
     return 2;
 }

@@ -2,8 +2,8 @@ SHELL := /bin/bash
 CC ?= cc
 AIPU_INCLUDE ?= /usr/src/aipu-6.2.0-1/armchina-npu/include
 ARCH_CFLAGS ?= -march=native
-CFLAGS ?= -O2 -g $(ARCH_CFLAGS) -Wall -Wextra -Werror -MMD -MP -Isrc -I$(AIPU_INCLUDE)
-LDLIBS := -lm
+CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -I$(AIPU_INCLUDE)
+LDLIBS := -lm -fopenmp
 
 PROJECT_TMP_ROOT ?= $(shell source /home/me/llama-cpp/tools/local/env.sh && printf '%s' "$$PROJECT_TMP_ROOT")
 BUILD ?= $(PROJECT_TMP_ROOT)/build/zhouyi-engine

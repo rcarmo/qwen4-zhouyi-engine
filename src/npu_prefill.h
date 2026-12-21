@@ -88,6 +88,17 @@ int npu_job_run_q4m_down(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf,
 int npu_job_run_f16_gu(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf, zhouyi_buf *c_buf);
 
 typedef struct {
+    int expert_id;
+    int component; /* 0=gate Q2_K, 1=up Q2_K, 2=down Q4_K */
+    uint64_t last_access;
+    uint8_t *bytes;
+    size_t nbytes;
+} prefill_panel_entry;
+
+#define PREFILL_PANEL_CACHE_ENTRIES 64u
+#define PREFILL_PANEL_CACHE_BYTES   (256u * 1024u * 1024u)
+
+typedef struct {
     zhouyi_dev *dev;
     npu_job_ctx job;
     npu_job_ctx gu_job;
@@ -108,6 +119,10 @@ typedef struct {
     uint64_t completed_gate_jobs;
     uint64_t completed_up_jobs;
     uint64_t completed_down_jobs;
+
+    prefill_panel_entry panels[PREFILL_PANEL_CACHE_ENTRIES];
+    uint64_t panel_access;
+    size_t panel_bytes;
 } prefill_ctx;
 
 int  prefill_init(prefill_ctx *ctx, zhouyi_dev *dev, int layer_idx, const char *asset_dir);

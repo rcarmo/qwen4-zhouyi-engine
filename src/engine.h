@@ -20,9 +20,11 @@
 
 #define QWEN4_VOCAB_SIZE          248320
 #define QWEN4_DEFAULT_RMS_EPS     1e-6f
-/* Default CPU expert cache cap: 96 projection panels x 4 MiB = 384 MiB (32 full experts) */
-#define QWEN4_DEFAULT_CACHE_SLOTS 96u
-#define QWEN4_DEFAULT_CACHE_BYTES (384ULL * 1024ULL * 1024ULL)
+/* Decode cache: packed Q2_K/Q4_K panels for 40 blocks x 8 active experts x 3 projections
+ * (960 panels, ~1.22 GiB). Retain a bounded 8 GiB window for multi-token continuation hot sets
+ * while leaving >26 GiB host headroom for mmap/model and NPU backing on this 62 GiB host. */
+#define QWEN4_DEFAULT_CACHE_SLOTS 7000u
+#define QWEN4_DEFAULT_CACHE_BYTES (8192ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     int               is_qsa;  /* 1 on blocks 3,7,...,39; 0 on recurrent blocks */

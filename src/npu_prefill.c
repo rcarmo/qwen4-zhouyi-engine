@@ -412,6 +412,11 @@ void prefill_cleanup(prefill_ctx *ctx) {
     zhouyi_free_buf(dev, &ctx->c_buf);
     npu_job_cleanup(&ctx->gu_job);
     npu_job_cleanup(&ctx->job);
+    for (size_t i = 0; i < PREFILL_PANEL_CACHE_ENTRIES; i++) {
+        free(ctx->panels[i].bytes);
+        memset(&ctx->panels[i], 0, sizeof(ctx->panels[i]));
+    }
+    ctx->panel_bytes = 0;
     ctx->ready = 0;
     if (dev->in_flight_jobs == 0 && dev->unknown_jobs == 0) {
         ctx->dev = NULL;
@@ -497,21 +502,64 @@ static void unpack_c_tiles(const float *raw, size_t n_groups, size_t nrb,
     }
 }
 
+static prefill_panel_entry *panel_find(prefill_ctx *ctx, int expert_id, int component) {
+    for (size_t i = 0; i < PREFILL_PANEL_CACHE_ENTRIES; i++) {
+        prefill_panel_entry *p = &ctx->panels[i];
+        if (p->bytes && p->expert_id == expert_id && p->component == component) {
+            p->last_access = ++ctx->panel_access;
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static prefill_panel_entry *panel_insert(prefill_ctx *ctx, int expert_id, int component, size_t nbytes) {
+    prefill_panel_entry *victim = NULL;
+    for (size_t i = 0; i < PREFILL_PANEL_CACHE_ENTRIES; i++) {
+        if (!ctx->panels[i].bytes) { victim = &ctx->panels[i]; break; }
+        if (!victim || ctx->panels[i].last_access < victim->last_access) victim = &ctx->panels[i];
+    }
+    while (ctx->panel_bytes + nbytes > PREFILL_PANEL_CACHE_BYTES) {
+        prefill_panel_entry *old = NULL;
+        for (size_t i = 0; i < PREFILL_PANEL_CACHE_ENTRIES; i++)
+            if (ctx->panels[i].bytes && (!old || ctx->panels[i].last_access < old->last_access)) old = &ctx->panels[i];
+        if (!old) break;
+        ctx->panel_bytes -= old->nbytes;
+        free(old->bytes); memset(old, 0, sizeof(*old));
+        if (!victim || victim->bytes) victim = old;
+    }
+    if (!victim || nbytes > PREFILL_PANEL_CACHE_BYTES) { errno = ENOMEM; return NULL; }
+    if (victim->bytes) { ctx->panel_bytes -= victim->nbytes; free(victim->bytes); }
+    memset(victim, 0, sizeof(*victim));
+    victim->bytes = malloc(nbytes);
+    if (!victim->bytes) return NULL;
+    victim->expert_id = expert_id;
+    victim->component = component;
+    victim->nbytes = nbytes;
+    victim->last_access = ++ctx->panel_access;
+    ctx->panel_bytes += nbytes;
+    return victim;
+}
+
 static int prefill_stage_q2k_experts(prefill_ctx *ctx, const uint8_t *raw_all,
-                                    size_t all_bytes, const int expert_ids[4]) {
+                                    size_t all_bytes, const int expert_ids[4], int component) {
     const size_t raw_expert = (2048u * 512u / 256u) * 84u;
     const size_t per_expert = NPU_F16_B_BYTES / NPU_F16_HEADS;
-    if (!ctx || !raw_all || all_bytes != 256u * raw_expert) return -1;
+    if (!ctx || !raw_all || all_bytes != 256u * raw_expert || (component != 0 && component != 1)) return -1;
     float *weights = malloc(2048u * 512u * sizeof(float));
     if (!weights) return -1;
     for (int h = 0; h < 4; h++) {
         int eid = expert_ids[h];
-        if (eid < 0 || eid >= 256 ||
-            q2k_dequant_to_f32(raw_all + (size_t) eid * raw_expert, 4096, weights) != 4096) {
-            free(weights); errno = EINVAL; return -1;
+        if (eid < 0 || eid >= 256) { free(weights); errno = EINVAL; return -1; }
+        prefill_panel_entry *panel = panel_find(ctx, eid, component);
+        if (!panel) {
+            panel = panel_insert(ctx, eid, component, per_expert);
+            if (!panel || q2k_dequant_to_f32(raw_all + (size_t) eid * raw_expert, 4096, weights) != 4096) {
+                free(weights); errno = EINVAL; return -1;
+            }
+            pack_f16_expert_panel(weights, 512, 2048, NPU_F16_NS, (uint16_t *) panel->bytes);
         }
-        pack_f16_expert_panel(weights, 512, 2048, NPU_F16_NS,
-                              (uint16_t *) ctx->b_gu_buf.va + (size_t) h * (per_expert / 2));
+        memcpy((uint8_t *) ctx->b_gu_buf.va + (size_t) h * per_expert, panel->bytes, per_expert);
     }
     free(weights);
     return 0;
@@ -538,13 +586,17 @@ int prefill_stage_down_experts(prefill_ctx *ctx, const uint8_t *down_exps_q4k,
             errno = ERANGE;
             return -1;
         }
-        const uint8_t *src = down_exps_q4k + (size_t) eid * raw_expert_bytes;
-        size_t got = q4k_pack_expert(src, NPU_Q4M_DOWN_N, NPU_Q4M_DOWN_K, NPU_Q4M_DOWN_NS,
-                                     dst + (size_t) h * packed_expert_bytes);
-        if (got != packed_expert_bytes) {
-            errno = EIO;
-            return -1;
+        prefill_panel_entry *panel = panel_find(ctx, eid, 2);
+        if (!panel) {
+            panel = panel_insert(ctx, eid, 2, packed_expert_bytes);
+            if (!panel) return -1;
+            const uint8_t *src = down_exps_q4k + (size_t) eid * raw_expert_bytes;
+            if (q4k_pack_expert(src, NPU_Q4M_DOWN_N, NPU_Q4M_DOWN_K, NPU_Q4M_DOWN_NS,
+                                panel->bytes) != packed_expert_bytes) {
+                errno = EIO; return -1;
+            }
         }
+        memcpy(dst + (size_t) h * packed_expert_bytes, panel->bytes, packed_expert_bytes);
     }
     return 0;
 }
@@ -582,7 +634,11 @@ int prefill_run_routed_moe(prefill_ctx *ctx,
     }
 
     int used[256], n_used = 0;
-    for (int e = 0; e < 256; e++) if (row_count[e]) used[n_used++] = e;
+    for (int e = 0; e < 256; e++) if (row_count[e]) {
+        /* Width-1/short route remainder stays on the already-verified CPU graph. */
+        if (row_count[e] != 24) { errno = ENOSYS; return -1; }
+        used[n_used++] = e;
+    }
     float *tmp = calloc(n_rows * 2048u, sizeof(float));
     float *gu_inputs = malloc(4u * 24u * 2048u * sizeof(float));
     float *gate_out = malloc(4u * 24u * 512u * sizeof(float));
@@ -613,7 +669,7 @@ int prefill_run_routed_moe(prefill_ctx *ctx,
             pack_a_slices_f32(gu_inputs + (size_t) h * 24u * 2048u, 24, 2048,
                               (uint16_t *) ctx->a_gu_buf.va, (size_t) h);
 
-        if (prefill_stage_q2k_experts(ctx, gate_exps_q2k, 256u * raw_gu, expert_ids) != 0 ||
+        if (prefill_stage_q2k_experts(ctx, gate_exps_q2k, 256u * raw_gu, expert_ids, 0) != 0 ||
             npu_job_run_f16_gu(&ctx->gu_job, &ctx->a_gu_buf, &ctx->b_gu_buf, &ctx->c_gu_buf) != 0)
             goto out;
         ctx->completed_gate_jobs++; ctx->completed_jobs++;
@@ -623,7 +679,7 @@ int prefill_run_routed_moe(prefill_ctx *ctx,
                            gate_out + (size_t) h * 24u * 512u);
         }
 
-        if (prefill_stage_q2k_experts(ctx, up_exps_q2k, 256u * raw_gu, expert_ids) != 0 ||
+        if (prefill_stage_q2k_experts(ctx, up_exps_q2k, 256u * raw_gu, expert_ids, 1) != 0 ||
             npu_job_run_f16_gu(&ctx->gu_job, &ctx->a_gu_buf, &ctx->b_gu_buf, &ctx->c_gu_buf) != 0)
             goto out;
         ctx->completed_up_jobs++; ctx->completed_jobs++;

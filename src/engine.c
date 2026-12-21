@@ -132,48 +132,21 @@ int engine_embed_token(const forward_pass_ctx *ctx, int token_id, float *out_emb
     return q8_dequant(row_ptr, out_embd_2048, (size_t) ctx->hidden_dim);
 }
 
-static int run_single_routed_expert(forward_pass_ctx *ctx, int block_idx, int expert_id,
-                                    const float *x, float *out_2048) {
-    const qwen4_block_ctx *blk = &ctx->blocks[block_idx];
-    if (expert_id < 0 || expert_id >= QWEN4_N_EXPERTS) return -1;
-
-    const uint8_t *g_src = blk->gate_exps + (size_t) expert_id * GATE_UP_EXPERT_BYTES;
-    const uint8_t *u_src = blk->up_exps   + (size_t) expert_id * GATE_UP_EXPERT_BYTES;
-    const uint8_t *d_src = blk->down_exps + (size_t) expert_id * DOWN_EXPERT_BYTES;
-
-    /* Acquire and pin all three projections concurrently so none can evict another. */
-    const float *gw = expert_cache_acquire(&ctx->expert_cache, block_idx, expert_id,
-                                           EXPERT_COMP_GATE, g_src, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
-    const float *uw = expert_cache_acquire(&ctx->expert_cache, block_idx, expert_id,
-                                           EXPERT_COMP_UP,   u_src, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
-    const float *dw = expert_cache_acquire(&ctx->expert_cache, block_idx, expert_id,
-                                           EXPERT_COMP_DOWN, d_src, DOWN_EXPERT_BYTES,    GGML_T_Q4_K);
-
+static int run_packed_expert(const float *x, const uint8_t *gw, const uint8_t *uw,
+                             const uint8_t *dw, float *out_2048) {
     float gate_out[QWEN4_FFN_EXP];
     float up_out[QWEN4_FFN_EXP];
     float act[QWEN4_FFN_EXP];
-    int rc = -1;
-
-    if (!gw || !uw || !dw) goto out;
-    if (matmul_f32_q8k_graph(x, gw, gate_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
-    if (matmul_f32_q8k_graph(x, uw, up_out,   1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
-
+    if (!gw || !uw || !dw) return -1;
+    if (matmul_q2k_q8k(x, gw, gate_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
+        matmul_q2k_q8k(x, uw, up_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) return -1;
     for (int i = 0; i < QWEN4_FFN_EXP; i++) {
         float g = gate_out[i];
         act[i] = (g / (1.0f + expf(-g))) * up_out[i];
     }
-
-    if (matmul_f32_q8k_graph(act, dw, out_2048, 1, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
-    for (int d = 0; d < QWEN4_N_EMBD; d++) {
-        if (!isfinite(out_2048[d])) goto out;
-    }
-    rc = 0;
-
-out:
-    if (dw) expert_cache_release(&ctx->expert_cache, dw);
-    if (uw) expert_cache_release(&ctx->expert_cache, uw);
-    if (gw) expert_cache_release(&ctx->expert_cache, gw);
-    return rc;
+    if (matmul_q4k_q8k(act, dw, out_2048, 1, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) return -1;
+    for (int d = 0; d < QWEN4_N_EMBD; d++) if (!isfinite(out_2048[d])) return -1;
+    return 0;
 }
 
 int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
@@ -213,7 +186,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
          * through to the already-verified CPU Q2_K/Q4_K graph. */
     }
 
-    float exp_out[QWEN4_N_EMBD];
+    float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
+    const uint8_t *gw[QWEN4_TOP_K], *uw[QWEN4_TOP_K], *dw[QWEN4_TOP_K];
     for (size_t t = 0; t < n_rows; t++) {
         const float *x = ffn_in + t * QWEN4_N_EMBD;
         float *dst = ffn_out + t * QWEN4_N_EMBD;
@@ -221,10 +195,29 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[t * QWEN4_TOP_K + k];
+            gw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
+                blk->gate_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+            uw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
+                blk->up_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+            dw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
+                blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
+            if (!gw[k] || !uw[k] || !dw[k]) goto cleanup;
+        }
+        int expert_fail[QWEN4_TOP_K] = {0};
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static)
+#endif
+        for (int k = 0; k < QWEN4_TOP_K; k++) {
+            expert_fail[k] = run_packed_expert(x, gw[k], uw[k], dw[k], exp_out[k]);
+        }
+        for (int k = 0; k < QWEN4_TOP_K; k++) {
+            expert_cache_release(&ctx->expert_cache, dw[k]);
+            expert_cache_release(&ctx->expert_cache, uw[k]);
+            expert_cache_release(&ctx->expert_cache, gw[k]);
+            if (expert_fail[k] != 0) goto cleanup;
             float w = sel_w[t * QWEN4_TOP_K + k];
-            if (run_single_routed_expert(ctx, block_idx, eid, x, exp_out) != 0) goto cleanup;
             for (int d = 0; d < QWEN4_N_EMBD; d++) {
-                dst[d] += w * exp_out[d];
+                dst[d] += w * exp_out[k][d];
                 if (!isfinite(dst[d])) goto cleanup;
             }
         }

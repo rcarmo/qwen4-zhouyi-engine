@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "gguf.h"
 #include "npu_prefill.h"
@@ -13,6 +14,12 @@
 #define DN_ELEMS (512u * 2048u)
 #define GU_BYTES ((GU_ELEMS / 256u) * 84u)
 #define DN_BYTES ((DN_ELEMS / 256u) * 144u)
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+}
 
 static void cpu_direct_moe(const float *input, const uint8_t *gate, const uint8_t *up,
                            const uint8_t *down, const int ids[8], const float weights[8],
@@ -75,8 +82,9 @@ int main(int argc, char **argv) {
     float *selected_w = malloc(24u * 8u * sizeof(float));
     float *input = malloc(24u * 2048u * sizeof(float));
     float *got = malloc(24u * 2048u * sizeof(float));
+    float *got_warm = malloc(24u * 2048u * sizeof(float));
     float *want = malloc(24u * 2048u * sizeof(float));
-    if (!selected || !selected_w || !input || !got || !want) abort();
+    if (!selected || !selected_w || !input || !got || !got_warm || !want) abort();
     for (int r = 0; r < 24; r++) {
         for (int k = 0; k < 8; k++) {
             selected[r * 8 + k] = ids[k]; selected_w[r * 8 + k] = route_w[k];
@@ -84,6 +92,7 @@ int main(int argc, char **argv) {
         for (int d = 0; d < 2048; d++) input[(size_t) r * 2048u + d] = sinf((float) (r * 97 + d) * 0.013f);
     }
 
+    double npu_t0 = now_ms();
     if (prefill_run_routed_moe(&p, input, 24, selected, selected_w,
                               (const uint8_t *) vg, (const uint8_t *) vu,
                               (const uint8_t *) vd, got) != 0) {
@@ -91,20 +100,34 @@ int main(int argc, char **argv) {
         free(selected); free(selected_w); free(input); free(got); free(want);
         prefill_cleanup(&p); zhouyi_close(&dev); gguf_set_close(&set); return 1;
     }
+    double npu_ms = now_ms() - npu_t0;
+    double warm_t0 = now_ms();
+    if (prefill_run_routed_moe(&p, input, 24, selected, selected_w,
+                              (const uint8_t *) vg, (const uint8_t *) vu,
+                              (const uint8_t *) vd, got_warm) != 0) {
+        fprintf(stderr, "warm NPU routed prefill failed: %s\n", strerror(errno));
+        return 1;
+    }
+    double npu_warm_ms = now_ms() - warm_t0;
+    double cpu_t0 = now_ms();
     cpu_direct_moe(input, (const uint8_t *) vg, (const uint8_t *) vu,
                    (const uint8_t *) vd, ids, route_w, want);
+    double cpu_ms = now_ms() - cpu_t0;
     double err2 = 0.0, ref2 = 0.0, maxe = 0.0;
     for (size_t i = 0; i < 24u * 2048u; i++) {
         double d = (double) got[i] - want[i]; err2 += d*d; ref2 += (double) want[i] * want[i];
         if (fabs(d) > maxe) maxe = fabs(d);
     }
     double nrmse = sqrt(err2 / ref2);
-    printf("NPU mixed Q2_K gate/up + Q4_K down: jobs gate=%llu up=%llu down=%llu; nrmse_fp32=%.6g maxabs=%.6g\n",
+    printf("NPU mixed Q2_K gate/up + Q4_K down: jobs gate=%llu up=%llu down=%llu; nrmse_fp32=%.6g maxabs=%.6g; wall_cold=%.3fms wall_warm=%.3fms cpu_ref=%.3fms\n",
            (unsigned long long) p.completed_gate_jobs, (unsigned long long) p.completed_up_jobs,
-           (unsigned long long) p.completed_down_jobs, nrmse, maxe);
-    int rc = isfinite(nrmse) && nrmse <= 0.01 ? 0 : 1;
+           (unsigned long long) p.completed_down_jobs, nrmse, maxe, npu_ms, npu_warm_ms, cpu_ms);
+    int warm_ok = 1;
+    for (size_t i = 0; i < 24u * 2048u; i++) if (got[i] != got_warm[i]) { warm_ok = 0; break; }
+    int rc = isfinite(nrmse) && nrmse <= 0.01 && warm_ok ? 0 : 1;
+    if (!warm_ok) fprintf(stderr, "cold/warm NPU outputs differ\n");
 
-    free(selected); free(selected_w); free(input); free(got); free(want);
+    free(selected); free(selected_w); free(input); free(got); free(got_warm); free(want);
     prefill_cleanup(&p);
     if (zhouyi_close(&dev) != 0) rc = 1;
     gguf_set_close(&set);

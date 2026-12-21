@@ -52,4 +52,8 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C, size_t M, 
 int matmul_f32_q8k_graph(const float *A, const float *B_f32, float *C,
                          size_t M, size_t N, size_t K);
 
+/* Native K-quant dot products against CPU ggml's Q8_K activation representation. */
+int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K);
+int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, size_t N, size_t K);
+
 #endif /* ZHOUYI_QUANT_H */

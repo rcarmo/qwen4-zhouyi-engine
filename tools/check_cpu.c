@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "engine.h"
 #include "gguf.h"
@@ -246,6 +247,36 @@ static int test_a3_plan(void) {
 }
 
 /* ============================================================================
+ * [B1] Negative GGUF binding checks
+ * ============================================================================ */
+static int test_b1_negative_gguf(void) {
+    gguf_tensor_info q8 = {.ndim = 1, .dims = {31}, .type = GGML_T_Q8_0, .offset = 0};
+    uint64_t nb = 0;
+    ASSERT_TRUE(gguf_tensor_nbytes(&q8, &nb) != 0, "unaligned Q8_0 dim0 rejected");
+
+    char path[] = "/tmp/qwen4-bad-gguf-XXXXXX";
+    int fd = mkstemp(path);
+    ASSERT_TRUE(fd >= 0, "mkstemp bad GGUF");
+    uint8_t bad[24] = {0x42, 0x41, 0x44, 0x21};
+    ASSERT_TRUE(write(fd, bad, sizeof(bad)) == (ssize_t) sizeof(bad), "write bad GGUF");
+    close(fd);
+    gguf_file f;
+    ASSERT_TRUE(gguf_open(&f, path) != 0 && f.fd == -1, "bad magic GGUF rejected");
+    unlink(path);
+
+    uint8_t base[128] = {0};
+    gguf_file span;
+    gguf_file_init_empty(&span);
+    span.base = base; span.file_size = sizeof(base); span.alignment = 32; span.data_offset = 32;
+    gguf_tensor_info t = {.ndim = 1, .dims = {32}, .type = GGML_T_Q8_0, .offset = 96};
+    ASSERT_TRUE(gguf_validate_tensor_span(&span, &t) != 0, "tensor span beyond mapped file rejected");
+    t.offset = 32;
+    ASSERT_TRUE(gguf_validate_tensor_span(&span, &t) == 0, "valid data_offset-relative span accepted");
+    span.base = NULL;
+    return 0;
+}
+
+/* ============================================================================
  * [B2] Numerical primitive checks (subnormals, NaNs, Q8_0, IQ4_NL, matmuls)
  * ============================================================================ */
 static int test_b2_numerics(void) {
@@ -429,6 +460,68 @@ static int test_shards(const char *const *paths) {
     ASSERT_TRUE(hc_combine(moe_warm, inject, 1, streams) == 0, "blk.0 hc_combine");
     ASSERT_TRUE(hc_mix(&ctx.output_hc, streams, 1, mixed, NULL) == 0, "output_hc head mix");
 
+    /* Fixed llama.cpp tensor fixtures for the canonical token 12675 (tokenizes `Hi`). */
+    const float ref_embed[8] = {-0.00922679901f, 0.0207602978f, -0.0170695782f, 0.00945746899f,
+                                -0.00553607941f, -0.0136095285f, 0.0138401985f, 0.00784277916f};
+    const float ref_hc[8] = {-0.426297605f, 0.642604232f, -0.79498589f, 0.509178162f,
+                             -0.298230946f, -0.801995099f, 0.91145283f, 0.371377856f};
+    const float ref_ssm[8] = {-0.466409922f, 0.218882784f, 0.0112583563f, -0.313352227f,
+                              0.372036368f, 0.645846725f, 0.116296597f, -0.0102690421f};
+    const float ref_ffn[8] = {-0.428741813f, 0.318080336f, -0.175082505f, 0.132310078f,
+                              0.0903936923f, 0.0349577181f, 0.164222136f, 0.0401491001f};
+    const float ref_moe[8] = {0.00579255866f, -0.0135893589f, -0.0476189554f, 0.0786203444f,
+                              0.0145432735f, 0.0731395334f, -0.0456922278f, 0.0430661067f};
+    float gstreams[QWEN4_HC_DIM], gmix[QWEN4_N_EMBD], ginj[QWEN4_HC_STREAMS], gout[QWEN4_N_EMBD];
+    int tok12675 = 12675;
+    ASSERT_TRUE(engine_embed_token(&ctx, tok12675, gmix) == 0, "embed golden token 12675");
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(fabsf(gmix[i] - ref_embed[i]) < 1e-7f, "embedding golden parity");
+    for (int s = 0; s < QWEN4_HC_STREAMS; s++) memcpy(gstreams + s * QWEN4_N_EMBD, gmix, QWEN4_N_EMBD * sizeof(float));
+    ASSERT_TRUE(hc_mix(&ctx.blocks[0].hc_attn, gstreams, 1, gmix, ginj) == 0, "golden hc_attn mix");
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(fabsf(gmix[i] - ref_hc[i]) < 1e-5f, "HC golden parity");
+    void *gold_state = qwen4_recurrent_state_create();
+    ASSERT_TRUE(gold_state && ssm_run(&ctx.blocks[0].ssm, gmix, gout, gold_state, 1) == 0, "golden blk.0 SSM");
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(fabsf(gout[i] - ref_ssm[i]) < 3e-5f, "GDN golden parity");
+    ASSERT_TRUE(hc_combine(gout, ginj, 1, gstreams) == 0, "golden post-SSM combine");
+    ASSERT_TRUE(hc_mix(&ctx.blocks[0].hc_ffn, gstreams, 1, gmix, ginj) == 0, "golden hc_ffn mix");
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(fabsf(gmix[i] - ref_ffn[i]) < 1e-5f, "FFN HC golden parity");
+    ASSERT_TRUE(engine_run_block_moe(&ctx, 0, gmix, 1, gout) == 0, "golden blk.0 MoE");
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(fabsf(gout[i] - ref_moe[i]) < 3e-5f, "MoE golden parity");
+    qwen4_recurrent_state_free(gold_state);
+
+    ASSERT_TRUE(hc_combine(gout, ginj, 1, gstreams) == 0, "golden blk.0 FFN combine");
+    void *ple_ref_state = qwen4_recurrent_state_create();
+    ASSERT_TRUE(ple_ref_state && ple_run(&ctx.blocks[1].ple, &tok12675, 1, ple_ref_state, gstreams) == 0,
+                "golden blk.1 PLE before mixer");
+    ASSERT_TRUE(hc_mix(&ctx.blocks[1].hc_attn, gstreams, 1, gmix, ginj) == 0 &&
+                ssm_run(&ctx.blocks[1].ssm, gmix, gout, ple_ref_state, 1) == 0 &&
+                hc_combine(gout, ginj, 1, gstreams) == 0 &&
+                hc_mix(&ctx.blocks[1].hc_ffn, gstreams, 1, gmix, ginj) == 0 &&
+                engine_run_block_moe(&ctx, 1, gmix, 1, gout) == 0 &&
+                hc_combine(gout, ginj, 1, gstreams) == 0,
+                "golden blk.1 PLE + GDN + MoE");
+    const float ref_layer1[8] = {0.0466860682f, 0.0117620854f, -0.0291957613f, 0.0525100455f,
+                                 -0.0684116483f, -0.019427035f, -0.0212546811f, 0.00828290358f};
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(fabsf(gstreams[i] - ref_layer1[i]) < 1e-4f,
+                                             "PLE block golden parity");
+    qwen4_recurrent_state_free(ple_ref_state);
+
+    /* End-to-end greedy parity against llama.cpp for tokenized prompt `Hi`. */
+    const int greedy_ref[8] = {11, 271, 40, 1044, 4313, 310, 958, 279};
+    int generated[8];
+    float *gold_logits = malloc((size_t) ctx.vocab_size * sizeof(float));
+    ASSERT_TRUE(gold_logits != NULL, "allocate golden logits");
+    forward_pass_reset(&ctx);
+    int current = tok12675;
+    for (int step = 0; step < 8; step++) {
+        ASSERT_TRUE(forward_pass_run(&ctx, &current, 1, gold_logits) == 0, "full forward greedy fixture");
+        int best = 0;
+        for (int i = 1; i < ctx.vocab_size; i++) if (gold_logits[i] > gold_logits[best]) best = i;
+        generated[step] = best; current = best;
+    }
+    free(gold_logits);
+    ASSERT_TRUE(memcmp(generated, greedy_ref, sizeof(generated)) == 0,
+                "8-token greedy parity with llama.cpp CPU reference");
+
     /* C1 mixer execution and sequence-state checks on real checkpoint tensors. */
     float emb2[2 * QWEN4_N_EMBD];
     ASSERT_TRUE(engine_embed_token(&ctx, 42, emb2) == 0 &&
@@ -514,6 +607,9 @@ int main(int argc, char **argv) {
 
     if (test_a3_plan() != 0) return 1;
     printf("  PASS [A3] 13-task q4m down parameter plan & bounds validation\n");
+
+    if (test_b1_negative_gguf() != 0) return 1;
+    printf("  PASS [B1] negative GGUF/version/span checks\n");
 
     if (test_b2_numerics() != 0) return 1;
     printf("  PASS [B2] Q8_0 subnormal/NaN, Q8_0 matmul, IQ4_NL & stride checks\n");
