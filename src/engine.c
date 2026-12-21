@@ -198,6 +198,21 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out) != 0)
         goto cleanup;
 
+    if (n_rows == 24 && ctx->npu_prefill && ctx->npu_prefill->ready) {
+        if (prefill_run_routed_moe(ctx->npu_prefill, ffn_in, n_rows, sel_ids, sel_w,
+                                   blk->gate_exps, blk->up_exps, blk->down_exps,
+                                   ffn_out) == 0) {
+            for (size_t i = 0; i < n_rows * QWEN4_N_EMBD; i++) {
+                ffn_out[i] += sh_out[i];
+                if (!isfinite(ffn_out[i])) goto cleanup;
+            }
+            rc = 0;
+            goto cleanup;
+        }
+        /* Device missing, quarantined, short batches, or a contained job failure all fall
+         * through to the already-verified CPU Q2_K/Q4_K graph. */
+    }
+
     float exp_out[QWEN4_N_EMBD];
     for (size_t t = 0; t < n_rows; t++) {
         const float *x = ffn_in + t * QWEN4_N_EMBD;

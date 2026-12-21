@@ -2,6 +2,7 @@
 #include "quant.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -109,6 +110,65 @@ int npu_build_q4m_down_plan(npu_q4m_plan *plan,
     return 0;
 }
 
+int npu_build_f16_gu_plan(npu_q4m_plan *plan,
+                          uint32_t a_base, size_t a_cap,
+                          uint32_t b_base, size_t b_cap,
+                          uint32_t c_base, size_t c_cap,
+                          uint32_t desc_addr) {
+    if (!plan) { errno = EINVAL; return -1; }
+    memset(plan, 0, sizeof(*plan));
+    plan->a_need_bytes = NPU_F16_A_BYTES;
+    plan->b_need_bytes = NPU_F16_B_BYTES;
+    plan->c_need_bytes = NPU_F16_C_BYTES;
+    if (a_cap < plan->a_need_bytes || b_cap < plan->b_need_bytes || c_cap < plan->c_need_bytes) {
+        errno = ENOSPC; return -1;
+    }
+    if ((uint64_t) a_base + plan->a_need_bytes > ZHOUYI_ASID0_LIMIT ||
+        (uint64_t) b_base + plan->b_need_bytes > ZHOUYI_ASID0_LIMIT ||
+        (uint64_t) c_base + plan->c_need_bytes > ZHOUYI_ASID0_LIMIT ||
+        (uint64_t) desc_addr + 96u > ZHOUYI_ASID0_LIMIT) { errno = ERANGE; return -1; }
+
+    plan->group_widths[0] = 4; plan->group_widths[1] = 4;
+    plan->group_widths[2] = 4; plan->group_widths[3] = 1;
+    plan->group_deps[0] = plan->group_deps[1] = plan->group_deps[2] = 0;
+    plan->group_deps[3] = ZHOUYI_DEP_PRE_ALL;
+
+    const uint32_t nslices = NPU_F16_K / 128u;       /* 16 */
+    const uint32_t nrbh = 2;                         /* M=24, two 12-row pieces */
+    const uint32_t a_slice = 2u * 32u * 96u;         /* 6144 B */
+    const uint32_t a_head = NPU_F16_A_BYTES / NPU_F16_HEADS;
+    const uint32_t b_group = nslices * NPU_F16_NS * 32u * 128u; /* FP16 panel group */
+    const uint32_t c_group = 2u * NPU_F16_NS * 768u;
+    const uint32_t ng_piece[3] = {4u, 4u, 3u};
+    uint32_t b_head = NPU_F16_B_BYTES / NPU_F16_HEADS;
+    uint32_t c_head = NPU_F16_C_BYTES / NPU_F16_HEADS;
+    (void) a_slice;
+
+    for (uint32_t i = 0; i < 12; i++) {
+        uint32_t h = i / 3u, pc = i % 3u, g0 = 0;
+        for (uint32_t p = 0; p < pc; p++) g0 += ng_piece[p];
+        plan->words[i][0] = a_base + h * a_head;
+        plan->words[i][1] = b_base + h * b_head + g0 * b_group;
+        plan->words[i][2] = c_base + h * c_head + g0 * c_group;
+        plan->words[i][3] = desc_addr;
+        plan->words[i][4] = nslices;
+        plan->words[i][5] = nrbh;
+        plan->words[i][6] = a_slice;
+        plan->words[i][7] = GSRAM_BASE + (i % 4u) * GSRAM_TEC_STEP;
+        plan->words[i][8] = ng_piece[pc];
+    }
+    plan->words[12][0] = a_base;
+    plan->words[12][1] = b_base;
+    plan->words[12][2] = c_base;
+    plan->words[12][3] = desc_addr;
+    plan->words[12][4] = 0;
+    plan->words[12][5] = nrbh;
+    plan->words[12][6] = a_slice;
+    plan->words[12][7] = GSRAM_BASE;
+    plan->words[12][8] = 0;
+    return 0;
+}
+
 int npu_job_init(npu_job_ctx *ctx, zhouyi_dev *dev) {
     if (!ctx || !dev) {
         errno = EINVAL;
@@ -174,7 +234,7 @@ int npu_job_load_pinned_q4m(npu_job_ctx *ctx, const char *asset_dir) {
     }
 
     int rc = -1;
-    if (blob_len < 8 || desc_len < 160) {
+    if (blob_len < 8 || desc_len < 96) {
         errno = EINVAL;
         goto out;
     }
@@ -214,7 +274,8 @@ out:
     return rc;
 }
 
-int npu_job_run_q4m_down(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf, zhouyi_buf *c_buf) {
+static int npu_job_run_plan(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf,
+                             zhouyi_buf *c_buf, int generic_f16) {
     if (!ctx || !ctx->dev || !ctx->kernel_loaded || !a_buf || !b_buf || !c_buf) {
         errno = EINVAL;
         return -1;
@@ -231,13 +292,14 @@ int npu_job_run_q4m_down(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf,
     }
 
     npu_q4m_plan plan;
-    if (npu_build_q4m_down_plan(&plan,
-                                a_addr, (size_t) a_buf->nbytes,
+    int plan_rc = generic_f16
+        ? npu_build_f16_gu_plan(&plan, a_addr, (size_t) a_buf->nbytes,
                                 b_addr, (size_t) b_buf->nbytes,
-                                c_addr, (size_t) c_buf->nbytes,
-                                desc_addr) != 0) {
-        return -1;
-    }
+                                c_addr, (size_t) c_buf->nbytes, desc_addr)
+        : npu_build_q4m_down_plan(&plan, a_addr, (size_t) a_buf->nbytes,
+                                  b_addr, (size_t) b_buf->nbytes,
+                                  c_addr, (size_t) c_buf->nbytes, desc_addr);
+    if (plan_rc != 0) return -1;
 
     zhouyi_task_slot slots[NPU_Q4M_NTASKS];
     for (uint32_t i = 0; i < NPU_Q4M_NTASKS; i++) {
@@ -273,9 +335,8 @@ int npu_job_run_q4m_down(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf,
 
     /* Poison logical C output before launch so stale or partial writes are caught. */
     uint32_t *c_words = (uint32_t *) c_buf->va;
-    for (size_t i = 0; i < NPU_Q4M_DOWN_C_BYTES / sizeof(uint32_t); i++) {
-        c_words[i] = 0x7FC0BEEFu;
-    }
+    size_t poison_words = (generic_f16 ? NPU_F16_C_BYTES : NPU_Q4M_DOWN_C_BYTES) / sizeof(uint32_t);
+    for (size_t i = 0; i < poison_words; i++) c_words[i] = 0x7FC0BEEFu;
 
     /* Pin every buffer touched by this job so timeout/unknown holds all DMA pages. */
     if (zhouyi_pin_job_buf(dev, a_buf) != 0 ||
@@ -303,6 +364,14 @@ int npu_job_run_q4m_down(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf,
     return zhouyi_wait(dev, &job, 5.0);
 }
 
+int npu_job_run_q4m_down(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf, zhouyi_buf *c_buf) {
+    return npu_job_run_plan(ctx, a_buf, b_buf, c_buf, 0);
+}
+
+int npu_job_run_f16_gu(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf, zhouyi_buf *c_buf) {
+    return npu_job_run_plan(ctx, a_buf, b_buf, c_buf, 1);
+}
+
 int prefill_init(prefill_ctx *ctx, zhouyi_dev *dev, int layer_idx, const char *asset_dir) {
     if (!ctx || !dev || layer_idx < 0 || layer_idx >= 40) {
         errno = EINVAL;
@@ -313,11 +382,16 @@ int prefill_init(prefill_ctx *ctx, zhouyi_dev *dev, int layer_idx, const char *a
     ctx->layer_idx = layer_idx;
 
     if (npu_job_init(&ctx->job, dev) != 0) return -1;
-    if (npu_job_load_pinned_q4m(&ctx->job, asset_dir) != 0) {
+    if (npu_job_init(&ctx->gu_job, dev) != 0) { prefill_cleanup(ctx); return -1; }
+    if (npu_job_load_pinned_q4m(&ctx->job, asset_dir) != 0 ||
+        npu_job_load_pinned_q4m(&ctx->gu_job, NPU_F16_DEFAULT_ASSETS) != 0) {
         prefill_cleanup(ctx);
         return -1;
     }
-    if (zhouyi_req_buf(dev, &ctx->a_buf,      NPU_Q4M_DOWN_A_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||
+    if (zhouyi_req_buf(dev, &ctx->a_gu_buf,   NPU_F16_A_BYTES,      AIPU_MM_DATA_TYPE_REUSE) != 0 ||
+        zhouyi_req_buf(dev, &ctx->b_gu_buf,   NPU_F16_B_BYTES,      AIPU_MM_DATA_TYPE_REUSE) != 0 ||
+        zhouyi_req_buf(dev, &ctx->c_gu_buf,   NPU_F16_C_BYTES,      AIPU_MM_DATA_TYPE_REUSE) != 0 ||
+        zhouyi_req_buf(dev, &ctx->a_buf,      NPU_Q4M_DOWN_A_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||
         zhouyi_req_buf(dev, &ctx->b_down_buf, NPU_Q4M_DOWN_B_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||
         zhouyi_req_buf(dev, &ctx->c_buf,      NPU_Q4M_DOWN_C_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0) {
         prefill_cleanup(ctx);
@@ -330,14 +404,117 @@ int prefill_init(prefill_ctx *ctx, zhouyi_dev *dev, int layer_idx, const char *a
 void prefill_cleanup(prefill_ctx *ctx) {
     if (!ctx || !ctx->dev) return;
     zhouyi_dev *dev = ctx->dev;
+    zhouyi_free_buf(dev, &ctx->a_gu_buf);
+    zhouyi_free_buf(dev, &ctx->b_gu_buf);
+    zhouyi_free_buf(dev, &ctx->c_gu_buf);
     zhouyi_free_buf(dev, &ctx->a_buf);
     zhouyi_free_buf(dev, &ctx->b_down_buf);
     zhouyi_free_buf(dev, &ctx->c_buf);
+    npu_job_cleanup(&ctx->gu_job);
     npu_job_cleanup(&ctx->job);
     ctx->ready = 0;
     if (dev->in_flight_jobs == 0 && dev->unknown_jobs == 0) {
         ctx->dev = NULL;
     }
+}
+
+static void pack_a_slices_f32(const float *input, size_t rows, size_t K,
+                              uint16_t *packed, size_t head) {
+    const size_t rb = 2, ks = 32, nslices = K / 128;
+    memset(packed + head * nslices * rb * ks * 3 * 4 * 4, 0,
+           nslices * rb * ks * 3 * 4 * 4 * sizeof(uint16_t));
+    for (size_t slice = 0; slice < nslices; slice++) {
+        for (size_t rblk = 0; rblk < rb; rblk++) {
+            for (size_t kk = 0; kk < ks; kk++) {
+                for (size_t i = 0; i < 3; i++) {
+                    for (size_t r = 0; r < 4; r++) {
+                        size_t row = rblk * 12 + i * 4 + r;
+                        for (size_t k = 0; k < 4; k++) {
+                            size_t out = (((slice * rb + rblk) * ks + kk) * 3 * 4 * 4) +
+                                         ((i * 4 + r) * 4 + k);
+                            float v = row < rows ? input[row * K + slice * 128 + kk * 4 + k] : 0.0f;
+                            packed[head * nslices * rb * ks * 3 * 4 * 4 + out] = q4k_f32_to_f16(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void pack_f16_expert_panel(const float *weights, size_t N, size_t K,
+                                  size_t ns, uint16_t *packed) {
+    size_t ng = (N + 16 * ns - 1) / (16 * ns);
+    size_t nslices = K / 128;
+    size_t per_group = nslices * ns * 32 * 4 * 4 * 4;
+    memset(packed, 0, ng * per_group * sizeof(uint16_t));
+    for (size_t g = 0; g < ng; g++) {
+        size_t r0 = g * 16 * ns;
+        for (size_t sl = 0; sl < nslices; sl++) {
+            for (size_t s = 0; s < ns; s++) {
+                for (size_t kk = 0; kk < 32; kk++) {
+                    for (size_t j = 0; j < 4; j++) {
+                        for (size_t n = 0; n < 4; n++) {
+                            size_t row = r0 + s * 16 + j * 4 + n;
+                            for (size_t k = 0; k < 4; k++) {
+                                size_t o = ((g * nslices + sl) * ns * 32 * 4 * 4 * 4) +
+                                           ((((s * 32 + kk) * 4 + j) * 4 + n) * 4 + k);
+                                float v = row < N ? weights[row * K + sl * 128 + kk * 4 + k] : 0.0f;
+                                packed[o] = q4k_f32_to_f16(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void unpack_c_tiles(const float *raw, size_t n_groups, size_t nrb,
+                           size_t ns, size_t logical_N, float *out) {
+    for (size_t h = 0; h < 1; h++) {
+        (void) h;
+        for (size_t rb = 0; rb < nrb; rb++) {
+            for (size_t i = 0; i < 3; i++) {
+                for (size_t r = 0; r < 4; r++) {
+                    size_t row = rb * 12 + i * 4 + r;
+                    for (size_t g = 0; g < n_groups; g++) {
+                        for (size_t s = 0; s < ns; s++) {
+                            for (size_t j = 0; j < 4; j++) {
+                                for (size_t k = 0; k < 4; k++) {
+                                    size_t col = g * ns * 16 + s * 16 + j * 4 + k;
+                                    if (col >= logical_N || row >= 24) continue;
+                                    size_t raw_off = (((g * nrb + rb) * ns + s) * 3 * 4 * 4 * 4) +
+                                                     (((i * 4 + j) * 4 + r) * 4 + k);
+                                    out[row * logical_N + col] = raw[raw_off];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static int prefill_stage_q2k_experts(prefill_ctx *ctx, const uint8_t *raw_all,
+                                    size_t all_bytes, const int expert_ids[4]) {
+    const size_t raw_expert = (2048u * 512u / 256u) * 84u;
+    const size_t per_expert = NPU_F16_B_BYTES / NPU_F16_HEADS;
+    if (!ctx || !raw_all || all_bytes != 256u * raw_expert) return -1;
+    float *weights = malloc(2048u * 512u * sizeof(float));
+    if (!weights) return -1;
+    for (int h = 0; h < 4; h++) {
+        int eid = expert_ids[h];
+        if (eid < 0 || eid >= 256 ||
+            q2k_dequant_to_f32(raw_all + (size_t) eid * raw_expert, 4096, weights) != 4096) {
+            free(weights); errno = EINVAL; return -1;
+        }
+        pack_f16_expert_panel(weights, 512, 2048, NPU_F16_NS,
+                              (uint16_t *) ctx->b_gu_buf.va + (size_t) h * (per_expert / 2));
+    }
+    free(weights);
+    return 0;
 }
 
 int prefill_stage_down_experts(prefill_ctx *ctx, const uint8_t *down_exps_q4k,
@@ -372,19 +549,134 @@ int prefill_stage_down_experts(prefill_ctx *ctx, const uint8_t *down_exps_q4k,
     return 0;
 }
 
-int prefill_run_routed_moe(prefill_ctx *ctx, const float *input, size_t n_rows, float *output) {
-    (void) ctx;
-    (void) input;
-    (void) n_rows;
-    (void) output;
-    /* TODO(A3): Complete real routed MoE prefill after A2 hardware gate passes:
-     *   1. Pack gathered FP16 input activations `A` into gemm_gs tile layout (98304 B for 4x24x512)
-     *      and unpack padded 2064-column `C` (792576 B) to logical [4, 24, 2048] with finiteness check.
-     *   2. Implement NPU execution path for Q2_K gate/up [2048 -> 512] (FP16 gemm_gs blob or Q2_K kernel;
-     *      NEVER reinterpret Q2_K bytes as Q4_K q4m!) + SwiGLU + Q4_K down (`npu_job_run_q4m_down`).
-     *   3. Handle uneven expert batch sizes / short remainders and fall back cleanly to the verified
-     *      CPU MoE graph when `ctx == NULL`, `dev == NULL`, or `dev->quarantined != 0`. */
-    errno = ENOSYS;
-    fprintf(stderr, "prefill_run_routed_moe: TODO(A3) NPU gate/up + A/C tile pack/unpack not yet wired\n");
-    return -1;
+int prefill_run_routed_moe(prefill_ctx *ctx,
+                           const float *input, size_t n_rows,
+                           const int *selected_ids, const float *selected_weights,
+                           const uint8_t *gate_exps_q2k, const uint8_t *up_exps_q2k,
+                           const uint8_t *down_exps_q4k, float *routed_output) {
+    if (!ctx || !ctx->dev || !ctx->ready || !input || !selected_ids || !selected_weights ||
+        !gate_exps_q2k || !up_exps_q2k || !down_exps_q4k || !routed_output) {
+        errno = EINVAL; return -1;
+    }
+    if (ctx->dev->quarantined || ctx->dev->unknown_jobs > 0 || n_rows != 24) {
+        errno = ENOSYS; return -1;
+    }
+
+    const size_t raw_gu = (2048u * 512u / 256u) * 84u;
+    const size_t raw_down = (512u * 2048u / 256u) * 144u;
+    (void) raw_down;
+    int rows_by_expert[256][24];
+    float weights_by_expert[256][24];
+    uint8_t row_count[256];
+    memset(row_count, 0, sizeof(row_count));
+    for (size_t t = 0; t < n_rows; t++) {
+        for (int k = 0; k < 8; k++) {
+            int eid = selected_ids[t * 8u + (size_t) k];
+            float w = selected_weights[t * 8u + (size_t) k];
+            if (eid < 0 || eid >= 256 || !isfinite(w)) { errno = EINVAL; return -1; }
+            if (row_count[eid] >= n_rows) { errno = ERANGE; return -1; }
+            rows_by_expert[eid][row_count[eid]] = (int) t;
+            weights_by_expert[eid][row_count[eid]] = w;
+            row_count[eid]++;
+        }
+    }
+
+    int used[256], n_used = 0;
+    for (int e = 0; e < 256; e++) if (row_count[e]) used[n_used++] = e;
+    float *tmp = calloc(n_rows * 2048u, sizeof(float));
+    float *gu_inputs = malloc(4u * 24u * 2048u * sizeof(float));
+    float *gate_out = malloc(4u * 24u * 512u * sizeof(float));
+    float *up_out = malloc(4u * 24u * 512u * sizeof(float));
+    float *activated = malloc(4u * 24u * 512u * sizeof(float));
+    float *down_out = malloc(4u * 24u * 2048u * sizeof(float));
+    if (!tmp || !gu_inputs || !gate_out || !up_out || !activated || !down_out) {
+        free(tmp); free(gu_inputs); free(gate_out); free(up_out); free(activated); free(down_out);
+        return -1;
+    }
+    int rc = -1;
+
+    for (int gbase = 0; gbase < n_used; gbase += 4) {
+        int expert_ids[4], counts[4];
+        memset(gu_inputs, 0, 4u * 24u * 2048u * sizeof(float));
+        for (int h = 0; h < 4; h++) {
+            int idx = gbase + h;
+            expert_ids[h] = idx < n_used ? used[idx] : 0;
+            counts[h] = idx < n_used ? row_count[used[idx]] : 0;
+            for (int r = 0; r < counts[h]; r++) {
+                int src_row = rows_by_expert[expert_ids[h]][r];
+                memcpy(gu_inputs + ((size_t) h * 24u + (size_t) r) * 2048u,
+                       input + (size_t) src_row * 2048u, 2048u * sizeof(float));
+            }
+        }
+
+        for (int h = 0; h < 4; h++)
+            pack_a_slices_f32(gu_inputs + (size_t) h * 24u * 2048u, 24, 2048,
+                              (uint16_t *) ctx->a_gu_buf.va, (size_t) h);
+
+        if (prefill_stage_q2k_experts(ctx, gate_exps_q2k, 256u * raw_gu, expert_ids) != 0 ||
+            npu_job_run_f16_gu(&ctx->gu_job, &ctx->a_gu_buf, &ctx->b_gu_buf, &ctx->c_gu_buf) != 0)
+            goto out;
+        ctx->completed_gate_jobs++; ctx->completed_jobs++;
+        for (int h = 0; h < 4; h++) {
+            unpack_c_tiles((const float *) ctx->c_gu_buf.va + (size_t) h * (NPU_F16_C_BYTES / 4 / 4),
+                           NPU_F16_NGROUPS, 2, NPU_F16_NS, 512,
+                           gate_out + (size_t) h * 24u * 512u);
+        }
+
+        if (prefill_stage_q2k_experts(ctx, up_exps_q2k, 256u * raw_gu, expert_ids) != 0 ||
+            npu_job_run_f16_gu(&ctx->gu_job, &ctx->a_gu_buf, &ctx->b_gu_buf, &ctx->c_gu_buf) != 0)
+            goto out;
+        ctx->completed_up_jobs++; ctx->completed_jobs++;
+        for (int h = 0; h < 4; h++) {
+            unpack_c_tiles((const float *) ctx->c_gu_buf.va + (size_t) h * (NPU_F16_C_BYTES / 4 / 4),
+                           NPU_F16_NGROUPS, 2, NPU_F16_NS, 512,
+                           up_out + (size_t) h * 24u * 512u);
+        }
+
+        for (int h = 0; h < 4; h++) {
+            for (int r = 0; r < 24; r++) {
+                for (int i = 0; i < 512; i++) {
+                    size_t oi = ((size_t) h * 24u + (size_t) r) * 512u + (size_t) i;
+                    float g = gate_out[oi], u = up_out[oi];
+                    float v = (g / (1.0f + expf(-g))) * u;
+                    if (!isfinite(v)) { errno = EDOM; goto out; }
+                    activated[oi] = v;
+                }
+            }
+        }
+
+        for (int h = 0; h < 4; h++)
+            pack_a_slices_f32(activated + (size_t) h * 24u * 512u, 24, 512,
+                              (uint16_t *) ctx->a_buf.va, (size_t) h);
+        if (prefill_stage_down_experts(ctx, down_exps_q4k, 256u * raw_down, expert_ids) != 0 ||
+            npu_job_run_q4m_down(&ctx->job, &ctx->a_buf, &ctx->b_down_buf, &ctx->c_buf) != 0)
+            goto out;
+        ctx->completed_down_jobs++; ctx->completed_jobs++;
+        for (int h = 0; h < 4; h++) {
+            unpack_c_tiles((const float *) ctx->c_buf.va + (size_t) h * (NPU_Q4M_DOWN_C_BYTES / 4 / 4),
+                           43, 2, NPU_Q4M_DOWN_NS, 2048,
+                           down_out + (size_t) h * 24u * 2048u);
+        }
+
+        for (int h = 0; h < 4; h++) {
+            if (h + gbase >= n_used) break;
+            int eid = expert_ids[h];
+            for (int r = 0; r < counts[h]; r++) {
+                int token_row = rows_by_expert[eid][r];
+                float weight = weights_by_expert[eid][r];
+                float *dst = tmp + (size_t) token_row * 2048u;
+                const float *src = down_out + ((size_t) h * 24u + (size_t) r) * 2048u;
+                for (int d = 0; d < 2048; d++) {
+                    if (!isfinite(src[d])) { errno = EDOM; goto out; }
+                    dst[d] += weight * src[d];
+                }
+            }
+        }
+    }
+
+    memcpy(routed_output, tmp, n_rows * 2048u * sizeof(float));
+    rc = 0;
+out:
+    free(tmp); free(gu_inputs); free(gate_out); free(up_out); free(activated); free(down_out);
+    return rc;
 }

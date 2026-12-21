@@ -226,6 +226,22 @@ static int test_a3_plan(void) {
     ASSERT_TRUE(p.words[3][0] - 0xbee0b000u == 0x006000u, "task 3 A head 1 offset = 0x6000");
     ASSERT_TRUE(p.words[4][7] == 0xF8000000u && p.words[7][7] == 0xF8030000u, "GSRAM by TEC slot");
     ASSERT_TRUE(p.words[12][4] == 0 && p.words[12][8] == 0, "task 12 drain barrier");
+
+    npu_q4m_plan gu;
+    ASSERT_TRUE(npu_build_f16_gu_plan(&gu,
+                                      0xbe485000u, NPU_F16_A_BYTES,
+                                      0xbe520000u, NPU_F16_B_BYTES,
+                                      0xbe453000u, NPU_F16_C_BYTES,
+                                      0xbe51f000u) == 0, "valid FP16 gate/up plan");
+    ASSERT_TRUE(gu.words[0][0] == 0xbe485000u && gu.words[3][0] == 0xbe49d000u,
+                "GU task A per-head stride 0x18000");
+    ASSERT_TRUE(gu.words[1][1] == 0xbe5e0000u && gu.words[2][1] == 0xbe6a0000u,
+                "GU B task prefix sums 4*0x30000");
+    ASSERT_TRUE(gu.words[2][2] == 0xbe45c000u && gu.words[3][2] == 0xbe45f600u,
+                "GU C group/head offsets");
+    ASSERT_TRUE(gu.words[0][4] == 16 && gu.words[0][5] == 2 && gu.words[0][6] == 6144 &&
+                gu.words[0][8] == 4 && gu.words[2][8] == 3, "GU captured task scalars");
+    ASSERT_TRUE(gu.words[12][4] == 0 && gu.words[12][8] == 0, "GU task 12 drain");
     return 0;
 }
 

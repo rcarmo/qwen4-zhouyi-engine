@@ -23,6 +23,7 @@ BINS := \
 	$(BUILD)/m4_pack \
 	$(BUILD)/m1_devtest \
 	$(BUILD)/m2_replay \
+	$(BUILD)/npu_prefill_test \
 	$(BUILD)/engine_main
 
 all: $(BINS)
@@ -51,6 +52,9 @@ $(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/zhouyi.o | $(BUILD)
 $(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(OBJDIR)/quant.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 $(BUILD) $(OBJDIR):
 	mkdir -p $@
 
@@ -72,6 +76,9 @@ hw-m2-replay: $(BUILD)/m2_replay
 	@test -n "$(DUMP_DIR)" || { echo "Usage: make hw-m2-replay DUMP_DIR=<capture-dir>" >&2; exit 2; }
 	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
 
+hw-prefill: $(BUILD)/npu_prefill_test
+	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/npu_prefill_test" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+
 clean:
 	@case "$(BUILD)" in \
 		"$(PROJECT_TMP_ROOT)"/build/*) rm -rf "$(BUILD)" ;; \
@@ -80,4 +87,4 @@ clean:
 
 -include $(OBJDIR)/*.d
 
-.PHONY: all check-offline check-shards hw-m1 hw-m2-replay clean
+.PHONY: all check-offline check-shards hw-m1 hw-m2-replay hw-prefill clean
