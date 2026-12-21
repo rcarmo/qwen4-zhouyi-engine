@@ -7,6 +7,9 @@
 #ifdef __ARM_FEATURE_SVE
 #include <arm_sve.h>
 #endif
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
@@ -479,6 +482,9 @@ static void q8k_quant_row(const float *x, uint8_t *out, size_t K) {
 }
 
 static float q2k_q8k_dot(const uint8_t *q2, const uint8_t *q8, size_t blocks) {
+#ifdef __ARM_FEATURE_SVE
+    if (svcntb() == 16) return q2k_q8k_dot_sve128(q2, q8, blocks);
+#endif
     double sumf = 0.0;
     for (size_t ib = 0; ib < blocks; ib++) {
         const uint8_t *x = q2 + ib * 84;
@@ -582,8 +588,24 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
 #endif
         for (size_t n = 0; n < N; n++) {
             const uint16_t *brow = B_bf16 + n * K;
+#ifdef __aarch64__
+            float32x4_t c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f);
+            size_t k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const uint16x8_t vx = vld1q_u16(arow + k);
+                const uint16x8_t vy = vld1q_u16(brow + k);
+                const float32x4_t xf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16));
+                const float32x4_t xf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16));
+                const float32x4_t yf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy), 16));
+                const float32x4_t yf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy), 16));
+                c1 = vfmaq_f32(c1, xf0, yf0); c2 = vfmaq_f32(c2, xf1, yf1);
+            }
+            float sum = vaddvq_f32(vaddq_f32(c1, c2));
+            for (; k < K; k++) sum += bf16_to_f32(arow[k]) * bf16_to_f32(brow[k]);
+#else
             float sum = 0.0f;
             for (size_t k = 0; k < K; k++) sum += bf16_to_f32(arow[k]) * bf16_to_f32(brow[k]);
+#endif
             crow[n] = sum;
         }
     }

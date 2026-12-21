@@ -14,7 +14,7 @@ SHARD1 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf
 SHARD2 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf
 SHARD3 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
 
-CORE_SRCS := src/zhouyi.c src/npu_prefill.c src/gguf.c src/quant.c src/tokenizer.c src/layers.c src/engine.c
+CORE_SRCS := src/zhouyi.c src/npu_prefill.c src/gguf.c src/quant.c src/quant_sve.c src/tokenizer.c src/layers.c src/engine.c
 CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS))
 
 BINS := \
@@ -43,13 +43,13 @@ $(BUILD)/engine_main: $(OBJDIR)/engine_main.tool.o $(CORE_OBJS) | $(BUILD)
 $(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
-$(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(OBJDIR)/quant.o | $(BUILD)
+$(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
 $(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/zhouyi.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
-$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(OBJDIR)/quant.o | $(BUILD)
+$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) | $(BUILD)

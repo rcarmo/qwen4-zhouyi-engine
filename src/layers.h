@@ -236,6 +236,7 @@ typedef struct {
     float   *data_ptr;
     size_t   data_bytes;
     size_t   num_elements;
+    int      borrowed;       /* 1 when data_ptr is an mmap-backed source, not heap-owned */
 } cached_expert_t;
 
 typedef struct {

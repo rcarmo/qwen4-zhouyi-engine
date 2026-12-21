@@ -21,23 +21,21 @@ static double now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
 }
 
-static void cpu_direct_moe(const float *input, const uint8_t *gate, const uint8_t *up,
-                           const uint8_t *down, const int ids[8], const float weights[8],
-                           float *out) {
-    float *gw = malloc(GU_ELEMS * sizeof(float));
-    float *uw = malloc(GU_ELEMS * sizeof(float));
-    float *dw = malloc(DN_ELEMS * sizeof(float));
+static void cpu_direct_moe(const float *input,
+                           const float *all_gw, const float *all_uw, const float *all_dw,
+                           const int ids[8], const float weights[8], float *out) {
+    float *gw = NULL, *uw = NULL, *dw = NULL;
     float *go = malloc(512u * sizeof(float));
     float *uo = malloc(512u * sizeof(float));
     float *ac = malloc(512u * sizeof(float));
     float *eo = malloc(2048u * sizeof(float));
     memset(out, 0, 24u * 2048u * sizeof(float));
-    if (!gw || !uw || !dw || !go || !uo || !ac || !eo) abort();
+    (void) ids;
+    if (!go || !uo || !ac || !eo) abort();
     for (int k = 0; k < 8; k++) {
-        int e = ids[k];
-        q2k_dequant_to_f32(gate + (size_t) e * GU_BYTES, 4096, gw);
-        q2k_dequant_to_f32(up + (size_t) e * GU_BYTES, 4096, uw);
-        q4k_dequant_to_f32(down + (size_t) e * DN_BYTES, 4096, dw);
+        gw = (float *) all_gw + (size_t) k * GU_ELEMS;
+        uw = (float *) all_uw + (size_t) k * GU_ELEMS;
+        dw = (float *) all_dw + (size_t) k * DN_ELEMS;
         for (int r = 0; r < 24; r++) {
             matmul_f32(input + (size_t) r * 2048u, gw, go, 1, 512, 2048);
             matmul_f32(input + (size_t) r * 2048u, uw, uo, 1, 512, 2048);
@@ -46,7 +44,7 @@ static void cpu_direct_moe(const float *input, const uint8_t *gate, const uint8_
             for (int d = 0; d < 2048; d++) out[(size_t) r * 2048u + d] += weights[k] * eo[d];
         }
     }
-    free(gw); free(uw); free(dw); free(go); free(uo); free(ac); free(eo);
+    free(go); free(uo); free(ac); free(eo);
 }
 
 int main(int argc, char **argv) {
@@ -92,6 +90,20 @@ int main(int argc, char **argv) {
         for (int d = 0; d < 2048; d++) input[(size_t) r * 2048u + d] = sinf((float) (r * 97 + d) * 0.013f);
     }
 
+    float *all_gw = malloc(8u * GU_ELEMS * sizeof(float));
+    float *all_uw = malloc(8u * GU_ELEMS * sizeof(float));
+    float *all_dw = malloc(8u * DN_ELEMS * sizeof(float));
+    if (!all_gw || !all_uw || !all_dw) abort();
+    for (int k = 0; k < 8; k++) {
+        int e = ids[k];
+        q2k_dequant_to_f32((const uint8_t *) vg + (size_t) e * GU_BYTES, 4096,
+                           all_gw + (size_t) k * GU_ELEMS);
+        q2k_dequant_to_f32((const uint8_t *) vu + (size_t) e * GU_BYTES, 4096,
+                           all_uw + (size_t) k * GU_ELEMS);
+        q4k_dequant_to_f32((const uint8_t *) vd + (size_t) e * DN_BYTES, 4096,
+                           all_dw + (size_t) k * DN_ELEMS);
+    }
+
     double npu_t0 = now_ms();
     if (prefill_run_routed_moe(&p, input, 24, selected, selected_w,
                               (const uint8_t *) vg, (const uint8_t *) vu,
@@ -110,8 +122,7 @@ int main(int argc, char **argv) {
     }
     double npu_warm_ms = now_ms() - warm_t0;
     double cpu_t0 = now_ms();
-    cpu_direct_moe(input, (const uint8_t *) vg, (const uint8_t *) vu,
-                   (const uint8_t *) vd, ids, route_w, want);
+    cpu_direct_moe(input, all_gw, all_uw, all_dw, ids, route_w, want);
     double cpu_ms = now_ms() - cpu_t0;
     double err2 = 0.0, ref2 = 0.0, maxe = 0.0;
     for (size_t i = 0; i < 24u * 2048u; i++) {
@@ -128,6 +139,7 @@ int main(int argc, char **argv) {
     if (!warm_ok) fprintf(stderr, "cold/warm NPU outputs differ\n");
 
     free(selected); free(selected_w); free(input); free(got); free(got_warm); free(want);
+    free(all_gw); free(all_uw); free(all_dw);
     prefill_cleanup(&p);
     if (zhouyi_close(&dev) != 0) rc = 1;
     gguf_set_close(&set);

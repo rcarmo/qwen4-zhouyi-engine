@@ -1114,7 +1114,7 @@ size_t expert_cache_evict_lru(expert_cache_t *cache) {
     }
     if (victim == SIZE_MAX) return 0; /* All entries currently pinned */
 
-    free(cache->entries[victim].data_ptr);
+    if (!cache->entries[victim].borrowed) free(cache->entries[victim].data_ptr);
     if (cache->used_bytes >= cache->entries[victim].data_bytes)
         cache->used_bytes -= cache->entries[victim].data_bytes;
     else
@@ -1215,15 +1215,13 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
     while (cache->num_cached >= cache->max_entries || cache->used_bytes + source_size > cache->max_bytes) {
         if (expert_cache_evict_lru(cache) == 0) return NULL;
     }
-    uint8_t *buf = malloc(source_size);
-    if (!buf) return NULL;
-    memcpy(buf, source_data, source_size);
+    uint8_t *buf = (uint8_t *) source_data;
     cached_expert_t *e = &cache->entries[cache->num_cached];
     memset(e, 0, sizeof(*e));
     e->block_idx = block_idx; e->expert_id = expert_id; e->component = component;
     e->tensor_type = tensor_type; e->last_access = cache->access_counter;
     e->access_count = 1; e->pin_count = 1; e->data_ptr = (float *) buf;
-    e->data_bytes = source_size; e->num_elements = source_size;
+    e->data_bytes = source_size; e->num_elements = source_size; e->borrowed = 1;
     cache->num_cached++; cache->used_bytes += source_size;
     return buf;
 }
@@ -1255,7 +1253,7 @@ void expert_cache_print_stats(const expert_cache_t *cache) {
 void expert_cache_cleanup(expert_cache_t *cache) {
     if (!cache) return;
     for (size_t i = 0; i < cache->num_cached; i++) {
-        free(cache->entries[i].data_ptr);
+        if (!cache->entries[i].borrowed) free(cache->entries[i].data_ptr);
     }
     free(cache->entries);
     memset(cache, 0, sizeof(*cache));

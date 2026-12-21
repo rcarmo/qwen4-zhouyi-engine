@@ -124,7 +124,8 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
         return 1;
     }
 
-    printf("prompt: %s\nprompt tokens: %zu; generating up to %d token(s) with CPU fallback\noutput: ",
+    printf("timing: begins after GGUF/tokenizer/model/state initialization\n"
+           "prompt: %s\nprompt tokens: %zu; generating up to %d token(s) with CPU fallback\noutput: ",
            prompt, prompt_n, max_tokens);
     fflush(stdout);
     double t_prefill = now_ms();

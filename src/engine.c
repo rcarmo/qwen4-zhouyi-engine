@@ -5,9 +5,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define GATE_UP_EXPERT_BYTES ((QWEN4_N_EMBD * QWEN4_FFN_EXP / 256u) * 84u)   /* 344064 B */
 #define DOWN_EXPERT_BYTES    ((QWEN4_FFN_EXP * QWEN4_N_EMBD / 256u) * 144u)  /* 589824 B */
+
+static double profile_now_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+}
 
 int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
                       size_t cache_slots, size_t cache_bytes) {
@@ -243,6 +249,8 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
     float *blk_out  = malloc(T * QWEN4_N_EMBD * sizeof(float));
     float *last_norm = malloc(QWEN4_N_EMBD * sizeof(float));
     int rc = -1;
+    int do_profile = getenv("QWEN4_PROFILE") != NULL;
+    double t_hc = 0.0, t_mix = 0.0, t_moe = 0.0, t_head = 0.0, tb;
 
     if (!streams || !mixed || !inject || !blk_out || !last_norm) goto cleanup;
 
@@ -264,8 +272,11 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
             if (ple_run(&blk->ple, input_tokens, T, ctx->ssm_state[b], streams) != 0) goto cleanup;
         }
 
+        tb = profile_now_ms();
         if (hc_mix(&blk->hc_attn, streams, T, mixed, inject) != 0) goto cleanup;
+        if (do_profile) t_hc += profile_now_ms() - tb;
 
+        tb = profile_now_ms();
         if (blk->is_qsa) {
             if (attention_run(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len) != 0)
                 goto cleanup;
@@ -273,17 +284,23 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
             if (ssm_run(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len) != 0)
                 goto cleanup;
         }
+        if (do_profile) t_mix += profile_now_ms() - tb;
 
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
 
+        tb = profile_now_ms();
         if (hc_mix(&blk->hc_ffn, streams, T, mixed, inject) != 0) goto cleanup;
+        if (do_profile) t_hc += profile_now_ms() - tb;
 
+        tb = profile_now_ms();
         if (engine_run_block_moe(ctx, b, mixed, T, blk_out) != 0) goto cleanup;
+        if (do_profile) t_moe += profile_now_ms() - tb;
 
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
     }
 
     /* 3. Final output HC on the last token's 4 streams -> Q8_0 LM head [2048 -> 248320] */
+    tb = profile_now_ms();
     const float *last_streams = streams + (T - 1) * QWEN4_HC_DIM;
     if (hc_mix(&ctx->output_hc, last_streams, 1, last_norm, NULL) != 0) goto cleanup;
     if (matmul_q8_0_f32(last_norm, ctx->output_weight, output_logits,
@@ -294,6 +311,11 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
         if (!isfinite(output_logits[v])) goto cleanup;
     }
 
+    if (do_profile) {
+        t_head += profile_now_ms() - tb;
+        fprintf(stderr, "profile forward: HC=%.3fms mixers=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
+                t_hc, t_mix, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
+    }
     ctx->pos += seq_len;
     rc = 0;
 
