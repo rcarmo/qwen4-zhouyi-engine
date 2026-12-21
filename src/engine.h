@@ -67,6 +67,31 @@ typedef struct {
     /* Optional Zhouyi NPU handle for prefill offload (NULL or quarantined -> CPU fallback) */
     zhouyi_dev  *npu_dev;
     prefill_ctx *npu_prefill;
+
+    /* Persistent high-water workspaces (eliminates ~287 heap malloc/free calls per pass!) */
+    size_t   ws_seq_cap;
+    size_t   ws_logit_cap;
+    float   *ws_streams;
+    float   *ws_mixed;
+    float   *ws_inject;
+    float   *ws_blk_out;
+    float   *ws_last_norm;
+
+    size_t        moe_ws_cap;
+    float        *moe_scores;
+    int          *moe_sel_ids;
+    float        *moe_sel_w;
+    float        *moe_sh_out;
+    float        *moe_npu_accum;
+    uint8_t      *moe_all_q8k;
+    uint8_t      *moe_grouped_q8k;
+    float        *moe_act_all;
+    uint8_t      *moe_act_q8k;
+    size_t       *moe_assign_tok;
+    int          *moe_assign_slot;
+    float        *moe_all_exp_out;
+    size_t        moe_tiles_cap;
+    npu_moe_tile *moe_npu_tiles;
 } forward_pass_ctx;
 
 /* Compact ~66.2 MiB hybrid state checkpoint (30 GDN states + blk.1 PLE conv/ngram + MTP h).
@@ -110,5 +135,12 @@ int forward_pass_run_ex(forward_pass_ctx *ctx, const int *input_tokens,
                         int seq_len, int logits_all, float *output_logits,
                         float *out_h_nextn, int snap_idx,
                         qwen4_state_checkpoint *out_ckpt);
+
+/* Fused greedy variant: computes exact argmax ID(s) directly inside the 8-thread Q8_0 LM head
+ * without materializing or scanning 248,320-float logit rows! */
+int forward_pass_run_greedy_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                               int seq_len, int argmax_all, int *out_argmax_ids,
+                               float *out_h_nextn, int snap_idx,
+                               qwen4_state_checkpoint *out_ckpt);
 
 #endif /* ZHOUYI_ENGINE_H */

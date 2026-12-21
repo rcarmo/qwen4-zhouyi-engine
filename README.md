@@ -1,0 +1,163 @@
+# Qwen4-35B-A3B Zhouyi Engine
+
+A standalone, zero-dependency raw-C inference engine and OpenAI-compatible HTTP/SSE server for **Qwen4-35B-A3B (`qwen4exp`)** on the **CIX P1 / Sky1** SoC (Minisforum MS-R1), combining **8x Armv9.2 Cortex-A720 (`SVE2 + FP16 + BF16`)** with the **Arm China Zhouyi v3 NPU (`/dev/aipu`)**.
+
+No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, and direct `/dev/aipu` kernel `ioctl`s.
+
+---
+
+## Highlights
+
+- **Pure-C Zhouyi X2 VLIW TEC Machine-Code Emitter (`src/zhouyi_tec.{h,c}`):**
+  - Assembles 128-bit Zhouyi X2 VLIW instruction bundles (`text`) and 32-byte DMA descriptors (`desc`) directly in C (verified byte-for-byte against pinned hardware reference blobs in `make check-offline`).
+  - **Native 2-bit GGUF `Q2_K` (`q2k`) routed `gate`/`up` kernel:** streams packed 2-bit codes + 16-weight `(a, b)` FP16 scales (`540,672 B`/expert — **3.88x smaller** than FP16 panels) with LSRAM double-buffering (`BPF = 1`).
+  - **4-bit GGUF `Q4_K` (`q4m`) routed `down` kernel:** `660,480 B`/expert across 12 active TECs + 1 barrier task (`4/4/4/1` TCB chain).
+  - **Resident dense GGUF `Q8_0` (`q8f`) prefill kernel:** keeps all 40 blocks' `[2048 -> 12288]` (`attn_qkv_gate`) and `[2048 -> 8192]` (`attn_q`) matrices resident in ASID0 memory with zero runtime weight `memcpy`.
+- **Zero-Copy ASID0 Expert Bundle Arena & Cooperative NPU/CPU Overlap (`src/npu_prefill.{h,c}`, `src/engine.c`, `src/layers.c`):**
+  - Caches up to 720 complete `(gate_q2k, up_q2k, down_q4k)` routed expert bundles (`18` hottest experts/layer across all 40 layers) directly inside ASID0 memory, dispatching per-head 32-bit device addresses with **zero per-launch weight `memcpy`**.
+  - Runs a persistent async worker `pthread` so Zhouyi NPU dense `Q8_0` slices and `>=12`-row 2-bit/4-bit MoE tiles execute **concurrently** with Cortex-A720 `SVE2`/`BFDOT` work (`beta_alpha`, `K/V/Indexer`, `Q8_0` shared expert, and sparse remainders).
+  - Uses `Q8_K` / `Q8_0` -> `FP16` activation reconstruction and `AIPU_IOCTL_BUF_CACHE_INVALID` coherency barriers, preserving **100% greedy token parity** against the CPU graph (`6.33 ms` warm 24-row mixed `Q2_K`+`Q4_K` vs `69.73 ms` CPU reference — **10.5x** operator speedup).
+- **Armv9.2 Cortex-A720 Decode, MTP (`blk.40`), & Ranked Adaptive N-Gram Speculation (`src/quant*.c`, `src/speculative.{h,c}`):**
+  - Hand-tuned 128-bit SVE2 `4x2` / `2x2` `Q8_0`, `4x1` / `2x1` `Q2_K` & `Q4_K`, L2-blocked `4x2` hardware `BFDOT` (`vbfdotq_f32`), head-outer L2-resident Gated Delta-Net, non-fused FP64 NEON QSA accumulation, $O(1)$ expert-cache indexing, and fused 8-thread `Q8_0` LM-head argmax.
+  - Standalone **MTP (`blk.40` NextN)** sidecar sharing trunk `token_embd.weight` & `output.weight` `mmap` pages (`-1.08 GiB` RAM) + **Ranked Adaptive N-Gram (`size_n=6, size_m=127`, `8/12/31/63/127` ladder)** + **matmul-free zero-replay partial rollback** (`tail_replays = 0`).
+  - **4-way Engram (`blk.1` PLE) cache** (`1,024` entries, ~40 MiB) + **12-slot lazy GDN/PLE/MTP checkpoint ring** with $O(1)$ QSA KV truncation and native assistant-reply token replay caching.
+- **OpenAI-Compatible HTTP/1.1 + SSE Server & Llama Chat Web UI (`tools/engine_server.c`, `webui/`):**
+  - Multi-threaded POSIX server with vendored Llama Chat Web UI (`webui/`, pre-compressed `_gzip/` + ETag `304` + SPA deep routes).
+  - Supports `/v1/chat/completions` (JSON + SSE `stream: true`, live `prompt_progress`, batch-synchronized `timings`, `<think>` -> `reasoning_content`, `<tool_call>` -> `tool_calls`, reasoning-effort selector `Default`/`Off`/`Low`/`High`/`Extra High`, and live `POST /v1/chat/completions/control` `reasoning_end`), `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tokenize`, `/detokenize`, `/health`, and optional `--api-key`.
+
+---
+
+## Measured Performance (Post-Model-Load)
+
+All measurements below were recorded on CIX P1 (`8x Cortex-A720` pinned `0,1,6-11` + `Arm China Zhouyi v3 NPU` `/dev/aipu`, `Qwen4-35B-A3B-Q2_K` 3-shard trunk + `mtp-Qwen4-35B-A3B-Q8_0.gguf`), **strictly after model/state/device initialization**.
+
+### Prefill & Decode Throughput (`tok/s`) vs Prompt Size and Run Qualifier
+
+| Prompt Size | Run Qualifier | Prefill (`tok/s`) | Prefill Host CPU (s) | Decode (`tok/s`) | Notes |
+|---:|---|---:|---:|---:|---|
+| **12 tok** | CPU-only (`--no-npu`, target-only) | `23.33` | `3.56` | **`10.07`** | Short prompt stays on SVE2 CPU (`99.3 ms/tok` decode) |
+| **12 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `22.06` | `3.75` | `9.15–10.92` | `10.92 tok/s` when MTP1 accepts (`Hello world`) |
+| **12 tok** | Zhouyi NPU + CPU (`--npu`, target-only) | `23.51` | `3.54` | **`10.18`** | Zero cold-pack penalty on `<64`-tok prompts (`98.3 ms/tok`) |
+| **12 tok** | Zhouyi NPU + CPU (`--npu`, MTP1 + N-Gram) | `22.43` | `3.75` | `9.17–10.92` | Exact 4-fixture greedy parity vs `llama.cpp` |
+| **366 tok** | CPU-only (`--no-npu`, target-only) | `28.00` | `78.61` | **`10.13`** | `98.7 ms/tok` decode |
+| **366 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `27.59` | `82.05` | `9.32` | Pure CPU prefill (`13.26 s` wall) |
+| **366 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, target-only) | **`34.20`** | **`65.93`** | **`10.11`** | **+22.1% prefill**, **-16.1% host CPU** (`2,176` NPU jobs) |
+| **366 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | `32.53` | `69.97` | `8.99` | Includes first-use ASID0 weight packing |
+| **366 tok** | **Zhouyi NPU + CPU (`--npu`, resident ASID0, uncached)** | **`34.81`** | — | `8.69` | **`10.51 s` wall** (`cache_n = 0`, ASID0 weights warm) |
+| **340 tok** | **Ranked Adaptive N-Gram + MTP1 (code/JSON edit)** | `34.8+` (`>2,500` warm) | — | **`13.30–14.03`** | **`71.3–75.2 ms/tok`** (+44% over target-only, `0` tail replays) |
+| **1,292 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `26.08` | `312.86` | `8.02` | `49.54 s` prefill wall (`343.8 s` CPU before BF16/GDN opt) |
+| **1,292 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | **`32.60`** | **`256.60`** | `8.06` | **+25.0% prefill**, **-56.3 s (-18.0%) CPU**, `6,655` NPU jobs, bit-exact parity |
+| **1,292 tok** | **Zhouyi NPU + CPU (`--npu`, resident ASID0, uncached)** | **`34.08`** | — | `8.16` | **`37.91 s` wall** (`cache_n = 0`, +51.5% over `22.49` baseline) |
+| **1,489 tok** | CPU-only (`--no-npu`, target-only) | `25.37` | `355.93` | `9.14` | `58.70 s` prefill wall |
+| **1,489 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `24.87` | `370.84` | `8.99` | `59.88 s` prefill wall |
+| **1,489 tok** | **Zhouyi NPU + CPU (`--npu`, cold ASID0, target-only)** | **`34.36`** | **`277.20`** | `9.13` | **+35.4% prefill** (`43.34 s` vs `58.70 s`), **-78.7 s (-22.1%) CPU**, `8,075` NPU jobs |
+| **1,489 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | **`32.49`** | **`297.30`** | `7.73` | **+30.6% prefill** (`45.83 s` vs `59.88 s`), **-73.5 s (-19.8%) CPU** |
+| **299 tok** | **Warm Hybrid Prefix Cache (`cache_n = 298`)** | **`2,632.0`** eff. | `0.85` | `13.30+` | **`113.6 ms` TTFT** (`121x` faster than cold prefill) |
+
+---
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| `src/zhouyi.{h,c}` | `/dev/aipu` v3 driver layer (`QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, `BUF_CACHE_INVALID`, ASID0 checks, 128-B TCB chain, quarantine & timeout pinning) |
+| `src/zhouyi_tec.{h,c}` | Pure-C Zhouyi X2 VLIW TEC assembler & DMA descriptor generator (`ZHOUYI_KERN_F16`, `ZHOUYI_KERN_Q8F`, `ZHOUYI_KERN_Q2K`) |
+| `src/npu_prefill.{h,c}` | 13-task NPU planners, zero-copy ASID0 expert bundle arena, resident dense `Q8_0` slots, and persistent async `pthread` worker |
+| `src/gguf.{h,c}` | Multi-shard GGUF v3 `MAP_SHARED` reader and tensor/KV validator |
+| `src/quant.{h,c}`, `src/quant_sve.c` | Armv9.2 SVE2/NEON/BF16 kernels (`Q8_0`, `Q2_K`, `Q4_K`, `BF16`, `IQ4_NL`) + `q2k_pack_expert`, `q4k_pack_expert`, `q8_0_pack_q8f_matrix` |
+| `src/tokenizer.{h,c}` | Standalone GPT-2/Qwen4 BPE tokenizer |
+| `src/layers.{h,c}` | 4-stream Hyper-Connections, Block-1 PLE + 4-way Engram cache, 30x Gated Delta-Net, 10x Causal QSA + Indexer, Router, Shared Expert, $O(1)$ Expert Cache |
+| `src/engine.{h,c}` | 40-block `qwen4exp` forward pass, persistent workspaces, cooperative NPU/CPU MoE, hybrid checkpoints, and matmul-free partial rollback |
+| `src/speculative.{h,c}` | Standalone MTP (`blk.40` NextN), Ranked Adaptive N-Gram (`6/127`), prefix cache, and live streaming telemetry |
+| `tools/engine_main.c` | Standalone CLI (`--prompt`, `--prompt-file`, `--npu` / `--no-npu`, `--mtp-model`, `--spec-type`) |
+| `tools/engine_server.c` | Multi-threaded OpenAI HTTP/1.1 + SSE server + vendored Llama Chat Web UI |
+| `tools/check_cpu.c`, `gguf_inspect.c`, `m1_devtest.c`, `m2_replay.c`, `m4_pack.c`, `npu_prefill_test.c` | Offline unit/shard suites and opt-in `/dev/aipu` hardware verification tools |
+| `assets/` | Pinned `q4m` (`24x512x2048`) and reference `gemm_f16` (`24x2048x512`) Zhouyi v3 blobs + SHA-256 manifests |
+| `webui/` | Vendored Llama Chat Web UI + `_gzip/` pre-compressed assets (`webui/PROVENANCE.md`) |
+
+---
+
+## Build & Verification
+
+All build artifacts are placed out-of-tree under `$PROJECT_TMP_ROOT/build/zhouyi-engine` (or `${TMPDIR:-/tmp}/build/zhouyi-engine`).
+
+```bash
+# Build all binaries (-Wall -Wextra -Werror)
+make all
+
+# Offline CPU & mocked-driver unit tests (never opens /dev/aipu; verifies byte-exact TEC codegen)
+make check-offline
+
+# Offline 3-shard GGUF v3 binding & numerical parity checks
+make check-shards MODEL_DIR=/path/to/Qwen4-35B-A3B-Q2_K-ggml-org
+
+# Live /dev/aipu hardware checks (run when no competing NPU job is active)
+make hw-m1
+make hw-prefill MODEL_DIR=/path/to/Qwen4-35B-A3B-Q2_K-ggml-org
+```
+
+---
+
+## Usage
+
+### 1. OpenAI API + Llama Chat Web UI Server (`engine_server`)
+
+Zhouyi NPU acceleration (`--npu`) is enabled automatically whenever `/dev/aipu` is available (pass `--no-npu` for CPU-only mode):
+
+```bash
+BUILD=$(make -s -f Makefile <<< $'print:\n\t@echo $(BUILD)' print 2>/dev/null || echo /tmp/llama-cpp/build/zhouyi-engine)
+
+"$BUILD/engine_server" \
+  --host 0.0.0.0 --port 9932 \
+  --npu \
+  --mtp-model /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  /path/to/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf \
+  /path/to/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf \
+  /path/to/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
+```
+
+Open `http://<host-ip>:9932/` in any browser for the full Chat UI (with reasoning-effort selector `Default` / `Off` / `Low` / `High` / `Extra High`, live prompt progress, and per-message reading/generation `tok/s` badges), or point any OpenAI SDK client at `http://<host-ip>:9932/v1`.
+
+### 2. Standalone CLI (`engine_main`)
+
+```bash
+"$BUILD/engine_main" \
+  --npu \
+  --mtp-model /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --spec-type ngram-simple,draft-mtp \
+  --prompt "Write a C function that sorts an array using quicksort." \
+  --max-tokens 128 \
+  /path/to/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf \
+  /path/to/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf \
+  /path/to/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
+```
+
+### Tuning Environment Variables
+
+- `QWEN4_CPUSET` — comma-separated CPU affinity list (default `0,1,6,7,8,9,10,11` = 8x Cortex-A720 on CIX P1).
+- `QWEN4_NPU_DENSE_MB` — ASID0 budget for resident dense `Q8_0` (`q8f`) projections in MiB (default `1536`).
+- `QWEN4_NPU_EXPERT_MB` — ASID0 budget for zero-copy 2-bit `Q2_K` + 4-bit `Q4_K` expert bundles in MiB (default `1200`, up to `720` bundles / `18` per layer).
+- `QWEN4_NO_NPU=1` — disable `/dev/aipu` by default unless `--npu` is passed.
+
+---
+
+## License
+
+Original engine code and documentation are released under the [MIT License](LICENSE),
+with upstream copyright and license notices preserved in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+The vendored [Llama Chat Web UI](webui/PROVENANCE.md) application is MIT, but
+its dependencies retain their own licenses (including Apache-2.0), its Llama
+fonts are OFL-1.1, and its Llama artwork is **CC-BY-NC-4.0 (noncommercial)**.
+The complete distribution is therefore **not MIT-only**. Upstream's included
+brand permission allows commercial redistribution of marks to identify or
+refer to Llama.app/llama.cpp; other uses require separate permission or
+replacement. See [the attribution notes](THIRD_PARTY_NOTICES.md) for scope.
+Full notices and an inventory are included under `webui/`; verify them with
+`bun tools/webui_notices.ts --check`.
+
+The six pinned NPU `.bin` reference assets are retained under an explicit
+[owner-approved shipping exception](assets/SHIPPING_EXCEPTION.md), outside
+the MIT grant; this is not a third-party license clearance. External model
+weights and system/driver components are not included.

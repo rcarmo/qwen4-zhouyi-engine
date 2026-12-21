@@ -64,6 +64,15 @@ typedef struct {
 
     hc_ctx            hc_head;           /* blk.40.nextn.hc_head_{norm,down,up}.weight */
     float             pending_h[QWEN4_HC_DIM];
+    float            *logits_scratch;    /* persistent [248320] when p_min > 0 */
+
+    /* Zero-redundancy KV retention & deferred T=2 fusion state */
+    int               has_spec_kv0;
+    int               spec_kv0_tok;
+    float             spec_kv0_h[QWEN4_HC_DIM];
+    int               has_deferred_tok;
+    int               deferred_tok;
+    float             deferred_h_in[QWEN4_HC_DIM];
 } qwen4_mtp_ctx;
 
 int  qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
@@ -149,7 +158,9 @@ typedef struct {
     int      stopped_eos;
     int      stopped_callback;
     double   prefill_ms;
+    double   prefill_cpu_ms;   /* host process CPU time spent during prefill */
     double   decode_ms;        /* post-prefill wall time for tokens 2..generated_tokens */
+    double   decode_cpu_ms;    /* host process CPU time spent during decode */
     int      decode_tokens;    /* max(0, generated_tokens - 1) */
 
     uint64_t target_passes;
@@ -163,10 +174,17 @@ typedef struct {
     uint64_t tail_replays;
     uint64_t engram_hits_delta;
     uint64_t engram_misses_delta;
+    uint64_t npu_dense_jobs_delta;
+    uint64_t npu_moe_jobs_delta;
+    uint64_t npu_routed_rows_delta;
+    uint64_t cpu_routed_rows_delta;
 } qwen4_generate_result;
 
 /* Return 0 to continue generation, nonzero to stop cleanly (e.g. stop string or SSE disconnect). */
 typedef int (*qwen4_token_cb)(int token_id, int index, void *user_data);
+typedef void (*qwen4_prefill_cb)(size_t total_tokens, size_t cached_tokens,
+                                 size_t processed_tokens, double elapsed_ms,
+                                 void *user_data);
 
 typedef struct {
     forward_pass_ctx       *engine;
@@ -181,6 +199,25 @@ typedef struct {
     uint64_t                ckpt_stamp[QWEN4_MAX_CHECKPOINTS];
     uint64_t                ckpt_clock;
     qwen4_state_checkpoint *step_ckpt;  /* reusable post-t=0 zero-replay buffer */
+    float                  *logits_scratch;
+    size_t                  logits_scratch_rows;
+    float                  *h_scratch;
+    size_t                  h_scratch_rows;
+
+    /* Live in-flight prefill & batch-synchronized decode telemetry for SSE streaming. */
+    qwen4_prefill_cb on_prefill_progress;
+    void            *prefill_cb_user;
+    size_t           live_cached_tokens;
+    size_t           live_prompt_tokens;
+    double           live_prefill_ms;
+    int              live_generated;
+    int              live_decode_tokens;
+    double           live_decode_ms;
+    int              live_batch_rem;
+    uint64_t         live_draft_offered;
+    uint64_t         live_draft_accepted;
+    volatile int     force_end_think;
+    int              end_think_id;
 
     /* Cumulative session telemetry (exposed on /slots). */
     uint64_t total_requests;

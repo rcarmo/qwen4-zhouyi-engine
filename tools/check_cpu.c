@@ -30,6 +30,7 @@
 #include "speculative.h"
 #include "tokenizer.h"
 #include "zhouyi.h"
+#include "zhouyi_tec.h"
 
 #define ASSERT_TRUE(cond, msg) do { \
     if (!(cond)) { \
@@ -104,6 +105,9 @@ static int mock_ioctl(int fd, unsigned long req, void *arg) {
     }
     if (req == AIPU_IOCTL_FREE_BUF) {
         g_mock.alloc_live--;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_BUF_CACHE_INVALID || req == AIPU_IOCTL_BUF_CACHE_FLUSH) {
         return 0;
     }
     if (req == AIPU_IOCTL_SCHEDULE_JOB) {
@@ -244,6 +248,54 @@ static int test_a3_plan(void) {
     ASSERT_TRUE(gu.words[0][4] == 16 && gu.words[0][5] == 2 && gu.words[0][6] == 6144 &&
                 gu.words[0][8] == 4 && gu.words[2][8] == 3, "GU captured task scalars");
     ASSERT_TRUE(gu.words[12][4] == 0 && gu.words[12][8] == 0, "GU task 12 drain");
+
+    /* Verify pure-C Zhouyi TEC VLIW encoder reproduces pinned gemm_f16 blob & desc BYTE-FOR-BYTE! */
+    {
+        uint8_t *c_text = NULL, c_desc[ZHOUYI_DESC_MAX_BYTES];
+        size_t c_text_len = 0, c_desc_len = 0;
+        ASSERT_TRUE(zhouyi_tec_build_gemm_gs(ZHOUYI_KERN_F16, 4608u,
+                                             &c_text, &c_text_len, c_desc, &c_desc_len) == 0,
+                    "pure-C F16 TEC kernel build");
+        FILE *fb = fopen("assets/gemm_f16_24x2048x512/blob.bin", "rb");
+        FILE *fd_f = fopen("assets/gemm_f16_24x2048x512/desc.bin", "rb");
+        ASSERT_TRUE(fb != NULL && fd_f != NULL, "open pinned gemm_f16 asset");
+        uint32_t hdr[2] = {0, 0};
+        ASSERT_TRUE(fread(hdr, sizeof(uint32_t), 2, fb) == 2, "read blob header");
+        if (hdr[0] != c_text_len) {
+            fprintf(stderr, "F16 text len mismatch: ours=%zu pinned=%u\n", c_text_len, hdr[0]);
+        }
+        ASSERT_TRUE(hdr[0] == c_text_len, "pure-C F16 text length matches pinned blob");
+        uint8_t *ref_text = malloc(c_text_len);
+        uint8_t ref_desc[96];
+        ASSERT_TRUE(ref_text != NULL, "alloc ref_text");
+        ASSERT_TRUE(fread(ref_text, 1, c_text_len, fb) == c_text_len, "read ref_text");
+        ASSERT_TRUE(fread(ref_desc, 1, 96, fd_f) == 96 && c_desc_len == 96, "read ref_desc");
+        fclose(fb);
+        fclose(fd_f);
+        for (size_t bi = 0; bi < c_text_len; bi++) {
+            if (c_text[bi] != ref_text[bi]) {
+                fprintf(stderr, "F16 byte diff at %zu (bundle %zu word %zu): ours=0x%02x ref=0x%02x\n",
+                        bi, bi / 16, (bi % 16) / 4, c_text[bi], ref_text[bi]);
+                break;
+            }
+        }
+        ASSERT_TRUE(memcmp(c_text, ref_text, c_text_len) == 0, "pure-C F16 text is BYTE-IDENTICAL to pinned blob");
+        ASSERT_TRUE(memcmp(c_desc, ref_desc, 96) == 0, "pure-C F16 desc is BYTE-IDENTICAL to pinned desc");
+        free(ref_text);
+        free(c_text);
+
+        /* Also verify Q2K (2-bit) and Q8F (Q8_0) TEC kernels assemble cleanly */
+        uint8_t *q2_text = NULL, *q8_text = NULL;
+        size_t q2_len = 0, q8_len = 0, d2_len = 0, d8_len = 0;
+        ASSERT_TRUE(zhouyi_tec_build_gemm_gs(ZHOUYI_KERN_Q2K, 4608u,
+                                             &q2_text, &q2_len, c_desc, &d2_len) == 0 &&
+                    q2_len > 0 && d2_len == 160u, "pure-C 2-bit Q2K TEC kernel build");
+        ASSERT_TRUE(zhouyi_tec_build_gemm_gs(ZHOUYI_KERN_Q8F, 4608u,
+                                             &q8_text, &q8_len, c_desc, &d8_len) == 0 &&
+                    q8_len > 0 && d8_len == 160u, "pure-C Q8F TEC kernel build");
+        free(q2_text);
+        free(q8_text);
+    }
     return 0;
 }
 

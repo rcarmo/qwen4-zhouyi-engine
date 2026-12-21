@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 .downloads/
 perf.data
+perf.data.old
+build/
+*.o
+*.d

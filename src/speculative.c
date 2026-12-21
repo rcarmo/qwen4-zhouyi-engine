@@ -20,6 +20,12 @@ static double spec_now_ms(void) {
     return (double) spec_now_us() * 1e-3;
 }
 
+static double spec_cpu_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec * 1e-6;
+}
+
 static float spec_silu(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -194,12 +200,16 @@ fail:
 void qwen4_mtp_reset(qwen4_mtp_ctx *mtp) {
     if (!mtp || !mtp->ready) return;
     mtp->pos = 0;
+    mtp->has_spec_kv0 = 0;
+    mtp->has_deferred_tok = 0;
     memset(mtp->pending_h, 0, sizeof(mtp->pending_h));
     qwen4_attention_state_reset(mtp->kv_cache);
 }
 
 int qwen4_mtp_truncate(qwen4_mtp_ctx *mtp, int new_pos) {
     if (!mtp || !mtp->ready) return 0;
+    mtp->has_spec_kv0 = 0;
+    mtp->has_deferred_tok = 0;
     if (new_pos < 0 || new_pos > mtp->pos) return -1;
     if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) new_pos) != 0) return -1;
     mtp->pos = new_pos;
@@ -215,6 +225,7 @@ void qwen4_mtp_cleanup(qwen4_mtp_ctx *mtp) {
     expert_router_cleanup(&mtp->router);
     shared_expert_cleanup(&mtp->shared_expert);
     qwen4_attention_state_free(mtp->kv_cache);
+    free(mtp->logits_scratch);
     if (mtp->owns_set) gguf_set_close(&mtp->own_set);
     memset(mtp, 0, sizeof(*mtp));
 }
@@ -290,6 +301,101 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
         shared_expert_run_rows(&mtp->shared_expert, ffn_in, n_rows, sh_out) != 0)
         goto cleanup;
 
+    /* Multi-row MUL_MAT_ID expert batching for MTP Q8_0 experts (both T=2 fused draft & prefill!) */
+    if (n_rows >= 2u && mtp->gate_exp_type == GGML_T_Q8_0 &&
+        mtp->up_exp_type == GGML_T_Q8_0 && mtp->down_exp_type == GGML_T_Q8_0) {
+        size_t counts[QWEN4_N_EXPERTS];
+        memset(counts, 0, sizeof(counts));
+        const size_t tot = n_rows * QWEN4_TOP_K;
+        for (size_t i = 0; i < tot; i++) counts[sel_ids[i]]++;
+
+        int act_eids[QWEN4_N_EXPERTS], map_u[QWEN4_N_EXPERTS];
+        size_t offs[QWEN4_N_EXPERTS + 1], n_act = 0;
+        offs[0] = 0;
+        for (int e = 0; e < QWEN4_N_EXPERTS; e++) {
+            if (counts[e] > 0) {
+                map_u[e] = (int) n_act;
+                act_eids[n_act] = e;
+                offs[n_act + 1] = offs[n_act] + counts[e];
+                n_act++;
+            } else {
+                map_u[e] = -1;
+            }
+        }
+
+        const size_t q8_in_row = (QWEN4_N_EMBD / 32u) * 34u;
+        uint8_t *all_q8 = malloc(n_rows * q8_in_row);
+        uint8_t *grp_q8 = malloc(tot * q8_in_row);
+        size_t  *a_tok  = malloc(tot * sizeof(size_t));
+        int     *a_slot = malloc(tot * sizeof(int));
+        float   *e_out  = malloc(tot * QWEN4_N_EMBD * sizeof(float));
+        if (!all_q8 || !grp_q8 || !a_tok || !a_slot || !e_out) {
+            free(all_q8); free(grp_q8); free(a_tok); free(a_slot); free(e_out);
+            goto cleanup;
+        }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_rows >= 8)
+#endif
+        for (size_t t = 0; t < n_rows; t++) {
+            q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8 + t * q8_in_row, QWEN4_N_EMBD);
+        }
+        size_t cur[QWEN4_N_EXPERTS];
+        memcpy(cur, offs, n_act * sizeof(size_t));
+        for (size_t t = 0; t < n_rows; t++) {
+            for (int k = 0; k < QWEN4_TOP_K; k++) {
+                int u = map_u[sel_ids[t * QWEN4_TOP_K + k]];
+                size_t p = cur[u]++;
+                a_tok[p] = t;
+                a_slot[p] = k;
+                memcpy(grp_q8 + p * q8_in_row, all_q8 + t * q8_in_row, q8_in_row);
+            }
+        }
+        int fail_m = 0;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(dynamic, 1) reduction(|:fail_m)
+#endif
+        for (size_t u = 0; u < n_act; u++) {
+            int eid = act_eids[u];
+            size_t off = offs[u], cnt = offs[u + 1] - off;
+            const uint8_t *gw = mtp->gate_exps + (size_t) eid * mtp->gate_exp_stride;
+            const uint8_t *uw = mtp->up_exps   + (size_t) eid * mtp->up_exp_stride;
+            const uint8_t *dw = mtp->down_exps + (size_t) eid * mtp->down_exp_stride;
+            float gs_stk[8 * QWEN4_FFN_EXP], us_stk[8 * QWEN4_FFN_EXP], ac_stk[8 * QWEN4_FFN_EXP];
+            float *gs = cnt <= 8 ? gs_stk : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+            float *us = cnt <= 8 ? us_stk : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+            float *ac = cnt <= 8 ? ac_stk : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+            if (!gs || !us || !ac ||
+                matmul_q8_0_prequant(grp_q8 + off * q8_in_row, gw, gs, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
+                matmul_q8_0_prequant(grp_q8 + off * q8_in_row, uw, us, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) {
+                fail_m = 1;
+            } else {
+                for (size_t i = 0; i < cnt * QWEN4_FFN_EXP; i++) ac[i] = spec_silu(gs[i]) * us[i];
+                if (matmul_q8_0_f32(ac, dw, e_out + off * QWEN4_N_EMBD, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) {
+                    fail_m = 1;
+                }
+            }
+            if (gs != gs_stk) free(gs);
+            if (us != us_stk) free(us);
+            if (ac != ac_stk) free(ac);
+        }
+        if (!fail_m) {
+            memcpy(ffn_out, sh_out, n_rows * QWEN4_N_EMBD * sizeof(float));
+            for (size_t p = 0; p < tot; p++) {
+                float w = sel_w[a_tok[p] * QWEN4_TOP_K + a_slot[p]];
+                float *dst = ffn_out + a_tok[p] * QWEN4_N_EMBD;
+                const float *eo = e_out + p * QWEN4_N_EMBD;
+                for (int d = 0; d < QWEN4_N_EMBD; d++) {
+                    dst[d] += w * eo[d];
+                    if (!isfinite(dst[d])) { fail_m = 1; break; }
+                }
+                if (fail_m) break;
+            }
+        }
+        free(all_q8); free(grp_q8); free(a_tok); free(a_slot); free(e_out);
+        if (!fail_m) rc = 0;
+        goto cleanup;
+    }
+
     float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
     const int use_q8  = (mtp->gate_exp_type == GGML_T_Q8_0 || mtp->up_exp_type == GGML_T_Q8_0);
     const int use_q8k = (mtp->gate_exp_type == GGML_T_Q2_K || mtp->up_exp_type == GGML_T_Q2_K);
@@ -340,7 +446,7 @@ cleanup:
 static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
                              const float *h_in_rows, size_t n_tokens,
                              int compute_logits, float *out_logits,
-                             float *out_last_h) {
+                             int *out_argmax_id, float *out_last_h) {
     if (!mtp || !mtp->ready || !tokens || !h_in_rows || n_tokens == 0) return -1;
 
     const size_t concat_width = 2u * QWEN4_N_EMBD; /* 4096 */
@@ -375,9 +481,18 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
         }
     }
 
-    if (spec_linear(concat_eh, mtp->eh_proj, mtp->eh_proj_type, res_hc,
-                    n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0)
+    if (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->qsa.npu && mtp->qsa.npu->ready &&
+        (n_tokens * QWEN4_HC_STREAMS) >= NPU_DENSE_MIN_ROWS) {
+        if (npu_run_dense_q8_0(mtp->qsa.npu, 82, concat_eh, (const uint8_t *) mtp->eh_proj,
+                               res_hc, n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0) {
+            if (spec_linear(concat_eh, mtp->eh_proj, mtp->eh_proj_type, res_hc,
+                            n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0)
+                goto cleanup;
+        }
+    } else if (spec_linear(concat_eh, mtp->eh_proj, mtp->eh_proj_type, res_hc,
+                           n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0) {
         goto cleanup;
+    }
 
     if (hc_mix(&mtp->hc_attn, res_hc, n_tokens, mixed, inject) != 0) goto cleanup;
     if (attention_run(&mtp->qsa, mixed, blk_out, mtp->kv_cache, mtp->pos, (int) n_tokens) != 0)
@@ -393,14 +508,21 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
                QWEN4_HC_DIM * sizeof(float));
     }
 
-    if (compute_logits && out_logits) {
+    if (compute_logits && (out_logits || out_argmax_id)) {
         float last_norm[QWEN4_N_EMBD];
         if (hc_mix(&mtp->hc_head, res_hc + (n_tokens - 1u) * QWEN4_HC_DIM,
                    1, last_norm, NULL) != 0)
             goto cleanup;
-        if (matmul_q8_0_f32(last_norm, mtp->output_weight, out_logits,
-                            1, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0)
-            goto cleanup;
+        if (out_logits) {
+            if (matmul_q8_0_f32(last_norm, mtp->output_weight, out_logits,
+                                1, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0)
+                goto cleanup;
+        } else {
+            if (matmul_q8_0_argmax_rows(last_norm, mtp->output_weight,
+                                        1, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
+                                        out_argmax_id) != 0)
+                goto cleanup;
+        }
     }
 
     mtp->pos += (int) n_tokens;
@@ -415,10 +537,56 @@ cleanup:
     return rc;
 }
 
+static int mtp_flush_deferred(qwen4_mtp_ctx *mtp) {
+    if (!mtp || !mtp->ready || !mtp->has_deferred_tok) return 0;
+    if (mtp->has_spec_kv0) {
+        if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) mtp->pos) != 0) return -1;
+        mtp->has_spec_kv0 = 0;
+    }
+    int tok = mtp->deferred_tok;
+    mtp->has_deferred_tok = 0;
+    return qwen4_mtp_forward(mtp, &tok, mtp->deferred_h_in, 1, 0, NULL, NULL, NULL);
+}
+
 int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
                       const float *h_after_rows, size_t n_tokens) {
     if (!mtp || !mtp->ready || n_tokens == 0) return 0;
     if (!tokens || !h_after_rows) return -1;
+
+    if (mtp_flush_deferred(mtp) != 0) return -1;
+
+    /* Zero-redundancy check: if `qwen4_mtp_draft` ALREADY evaluated `(tokens[0], pending_h)`
+     * into `kv_cache[mtp->pos]`, reuse it in 0.000 ms without re-running blk.40! */
+    const qwen4_attention_state *kv_st = (const qwen4_attention_state *) mtp->kv_cache;
+    if (mtp->has_spec_kv0 &&
+        kv_st && kv_st->n_tokens == (size_t) mtp->pos + 1u &&
+        tokens[0] == mtp->spec_kv0_tok &&
+        memcmp(mtp->pending_h, mtp->spec_kv0_h, sizeof(mtp->pending_h)) == 0) {
+        mtp->pos += 1;
+        mtp->has_spec_kv0 = 0;
+        if (n_tokens == 1u) {
+            /* Draft rejected: MTP is ALREADY caught up on `tokens[0]` in 0.000 ms! */
+            memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
+            return 0;
+        }
+        if (n_tokens == 2u) {
+            /* Single draft accepted: defer `tokens[1]` so the next `qwen4_mtp_draft` fuses
+             * `[tokens[1], next_tok]` into ONE T=2 SMMLA pass! */
+            mtp->has_deferred_tok = 1;
+            mtp->deferred_tok = tokens[1];
+            memcpy(mtp->deferred_h_in, h_after_rows, QWEN4_HC_DIM * sizeof(float));
+            memcpy(mtp->pending_h, h_after_rows + QWEN4_HC_DIM, QWEN4_HC_DIM * sizeof(float));
+            return 0;
+        }
+        /* n_tokens > 2: skip already-computed tokens[0] and catch up on tokens[1..n-1] */
+        memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
+        tokens += 1;
+        h_after_rows += QWEN4_HC_DIM;
+        n_tokens -= 1u;
+    } else if (mtp->has_spec_kv0) {
+        if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) mtp->pos) != 0) return -1;
+        mtp->has_spec_kv0 = 0;
+    }
 
     float h_single[QWEN4_HC_DIM];
     float *h_in = n_tokens == 1 ? h_single : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
@@ -430,7 +598,7 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
                (n_tokens - 1u) * QWEN4_HC_DIM * sizeof(float));
     }
 
-    int rc = qwen4_mtp_forward(mtp, tokens, h_in, n_tokens, 0, NULL, NULL);
+    int rc = qwen4_mtp_forward(mtp, tokens, h_in, n_tokens, 0, NULL, NULL, NULL);
     if (rc == 0) {
         memcpy(mtp->pending_h, h_after_rows + (n_tokens - 1u) * QWEN4_HC_DIM,
                QWEN4_HC_DIM * sizeof(float));
@@ -482,9 +650,82 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
     if (!mtp || !mtp->ready || !out_draft || n_max <= 0) return 0;
     if (n_max > QWEN4_SPEC_MAX_DRAFT) n_max = QWEN4_SPEC_MAX_DRAFT;
 
-    float *logits = malloc((size_t) QWEN4_VOCAB_SIZE * sizeof(float));
-    if (!logits) return -1;
+    float *logits = NULL;
+    if (p_min > 0.0f) {
+        if (!mtp->logits_scratch) {
+            mtp->logits_scratch = malloc((size_t) QWEN4_VOCAB_SIZE * sizeof(float));
+            if (!mtp->logits_scratch) return -1;
+        }
+        logits = mtp->logits_scratch;
+    }
 
+    /* Clean any stale speculative KV before drafting */
+    if (mtp->has_spec_kv0) {
+        if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) mtp->pos) != 0) return -1;
+        mtp->has_spec_kv0 = 0;
+    }
+
+    /* Fast path for production depth-1 MTP (`n_max == 1`):
+     *   - If `has_deferred_tok`, fuse `[deferred_tok, id_last]` into ONE T=2 SMMLA pass!
+     *   - Retain `id_last`'s KV entry at `committed_pos` (`has_spec_kv0 = 1`) so subsequent
+     *     catchup costs 0.000 ms! */
+    if (n_max == 1) {
+        int best_id = 0;
+        if (mtp->has_deferred_tok) {
+            int pair_toks[2] = {mtp->deferred_tok, id_last};
+            float pair_h[2 * QWEN4_HC_DIM];
+            memcpy(pair_h, mtp->deferred_h_in, QWEN4_HC_DIM * sizeof(float));
+            memcpy(pair_h + QWEN4_HC_DIM, mtp->pending_h, QWEN4_HC_DIM * sizeof(float));
+            mtp->has_deferred_tok = 0;
+            int committed_after_def = mtp->pos + 1;
+            if (p_min > 0.0f) {
+                if (qwen4_mtp_forward(mtp, pair_toks, pair_h, 2u, 1, logits, NULL, NULL) != 0)
+                    return -1;
+                float top_p = 1.0f;
+                best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
+                mtp->pos = committed_after_def;
+                mtp->has_spec_kv0 = 1;
+                mtp->spec_kv0_tok = id_last;
+                memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
+                if (top_p >= p_min) { out_draft[0] = best_id; *out_count = 1; }
+                return 0;
+            }
+            if (qwen4_mtp_forward(mtp, pair_toks, pair_h, 2u, 1, NULL, &best_id, NULL) != 0)
+                return -1;
+            mtp->pos = committed_after_def;
+            mtp->has_spec_kv0 = 1;
+            mtp->spec_kv0_tok = id_last;
+            memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
+            out_draft[0] = best_id;
+            *out_count = 1;
+            return 0;
+        }
+
+        const int saved_pos0 = mtp->pos;
+        if (p_min > 0.0f) {
+            if (qwen4_mtp_forward(mtp, &id_last, mtp->pending_h, 1u, 1, logits, NULL, NULL) != 0)
+                return -1;
+            float top_p = 1.0f;
+            best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
+            mtp->pos = saved_pos0;
+            mtp->has_spec_kv0 = 1;
+            mtp->spec_kv0_tok = id_last;
+            memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
+            if (top_p >= p_min) { out_draft[0] = best_id; *out_count = 1; }
+            return 0;
+        }
+        if (qwen4_mtp_forward(mtp, &id_last, mtp->pending_h, 1u, 1, NULL, &best_id, NULL) != 0)
+            return -1;
+        mtp->pos = saved_pos0;
+        mtp->has_spec_kv0 = 1;
+        mtp->spec_kv0_tok = id_last;
+        memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
+        out_draft[0] = best_id;
+        *out_count = 1;
+        return 0;
+    }
+
+    if (mtp_flush_deferred(mtp) != 0) return -1;
     const int saved_pos = mtp->pos;
     float step_h[QWEN4_HC_DIM];
     int n_drafted = 0;
@@ -493,19 +734,25 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
     for (int i = 0; i < n_max; i++) {
         int cur_tok = (i == 0) ? id_last : out_draft[i - 1];
         const float *cur_h = (i == 0) ? mtp->pending_h : step_h;
-        if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, logits, step_h) != 0) {
-            rc = -1;
-            break;
+        int best_id = 0;
+        if (p_min > 0.0f) {
+            if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, logits, NULL, step_h) != 0) {
+                rc = -1;
+                break;
+            }
+            float top_p = 1.0f;
+            best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
+            if (top_p < p_min) break;
+        } else {
+            if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, NULL, &best_id, step_h) != 0) {
+                rc = -1;
+                break;
+            }
         }
-        float top_p = 1.0f;
-        int best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE,
-                                        p_min > 0.0f ? &top_p : NULL);
-        if (p_min > 0.0f && top_p < p_min) break;
         out_draft[n_drafted++] = best_id;
     }
 
     if (qwen4_mtp_truncate(mtp, saved_pos) != 0) rc = -1;
-    free(logits);
     if (rc == 0) *out_count = n_drafted;
     return rc;
 }
@@ -870,6 +1117,7 @@ int qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_
         qwen4_session_cleanup(sess);
         return -1;
     }
+    sess->end_think_id = -1;
     if (engine->pos != 0) forward_pass_reset(engine);
     if (mtp && mtp->ready && mtp->pos != 0) qwen4_mtp_reset(mtp);
     return 0;
@@ -892,8 +1140,28 @@ void qwen4_session_cleanup(qwen4_session *sess) {
     if (!sess) return;
     free(sess->tokens);
     free(sess->step_ckpt);
+    free(sess->logits_scratch);
+    free(sess->h_scratch);
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) free(sess->ckpts[i]);
     memset(sess, 0, sizeof(*sess));
+}
+
+static float *session_ensure_logits(qwen4_session *sess, size_t rows) {
+    if (rows <= sess->logits_scratch_rows && sess->logits_scratch) return sess->logits_scratch;
+    float *p = realloc(sess->logits_scratch, rows * (size_t) QWEN4_VOCAB_SIZE * sizeof(float));
+    if (!p) return NULL;
+    sess->logits_scratch = p;
+    sess->logits_scratch_rows = rows;
+    return p;
+}
+
+static float *session_ensure_h(qwen4_session *sess, size_t rows) {
+    if (rows <= sess->h_scratch_rows && sess->h_scratch) return sess->h_scratch;
+    float *p = realloc(sess->h_scratch, rows * QWEN4_HC_DIM * sizeof(float));
+    if (!p) return NULL;
+    sess->h_scratch = p;
+    sess->h_scratch_rows = rows;
+    return p;
 }
 
 static qwen4_state_checkpoint *session_alloc_ckpt_slot(qwen4_session *sess) {
@@ -917,6 +1185,9 @@ static qwen4_state_checkpoint *session_alloc_ckpt_slot(qwen4_session *sess) {
 
 static void session_save_checkpoint(qwen4_session *sess) {
     if (!sess || !sess->engine) return;
+    if (sess->mtp && sess->mtp->ready) {
+        (void) mtp_flush_deferred(sess->mtp);
+    }
     const int cur_pos = sess->engine->pos;
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
         if (sess->ckpts[i] && sess->ckpts[i]->valid && sess->ckpts[i]->pos == cur_pos) {
@@ -956,9 +1227,18 @@ int qwen4_session_generate(qwen4_session *sess,
 
     uint64_t eng_h0 = 0, eng_m0 = 0;
     forward_pass_engram_stats(sess->engine, &eng_h0, &eng_m0);
+    prefill_ctx *npu = sess->engine->npu_prefill;
+    uint64_t npu_d0 = npu ? npu->completed_dense_jobs : 0;
+    uint64_t npu_m0 = npu ? (npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs) : 0;
+    uint64_t npu_r0 = npu ? npu->routed_npu_rows : 0;
+    uint64_t cpu_r0 = npu ? npu->routed_cpu_rows : 0;
 
     const int use_mtp = params->enable_mtp && sess->mtp && sess->mtp->ready &&
                         params->mtp_draft_max > 0;
+    if (use_mtp) {
+        sess->mtp->qsa.npu = sess->engine->npu_prefill;
+        (void) mtp_flush_deferred(sess->mtp);
+    }
     const int use_ngram = params->enable_ngram && params->ngram.size_ngram >= 1 &&
                           params->ngram.size_mgram >= params->ngram.size_ngram;
     const int use_spec = use_mtp || use_ngram;
@@ -1010,36 +1290,30 @@ int qwen4_session_generate(qwen4_session *sess,
     res.cached_tokens = reuse_pos;
     res.evaluated_prompt_tokens = n_prompt - reuse_pos;
 
+    const int is_greedy = (params->temperature <= 0.0f);
     const size_t max_verify_rows = (size_t) (1 + max_draft_cap);
-    float *logits_buf = malloc(max_verify_rows * (size_t) QWEN4_VOCAB_SIZE * sizeof(float));
-    float *h_buf = use_mtp ? malloc(max_verify_rows * QWEN4_HC_DIM * sizeof(float)) : NULL;
-    float *tail_h = use_mtp ? malloc((size_t) (max_draft_cap + 1) * QWEN4_HC_DIM * sizeof(float)) : NULL;
+    float *logits_buf = is_greedy ? NULL : session_ensure_logits(sess, 1u);
+    float *h_buf = use_mtp ? session_ensure_h(sess, max_verify_rows < 64u ? 64u : max_verify_rows) : NULL;
     int rc = -1;
-    if (!logits_buf || (use_mtp && (!h_buf || !tail_h))) goto cleanup;
+    if ((!is_greedy && !logits_buf) || (use_mtp && !h_buf)) goto cleanup;
 
-    /* 2. Prefill `prompt_tokens[reuse_pos .. n_prompt - 1]` in single-pass chunks:
-     *    - Full 24-row slices hit Zhouyi NPU prefill when ready.
-     *    - Final chunk includes `n_prompt - 1` (computing logits once) while capturing the
-     *      `n_prompt - 1` checkpoint in-pass via `snap_idx = chunk - 2`! */
+    /* 2. Prefill `prompt_tokens[reuse_pos .. n_prompt - 1]` in wide chunks (512 on NPU,
+     *    256 on CPU) so resident dense Q8_0 (`q8f`) and >=8-row 2-bit Q2_K / 4-bit Q4_K
+     *    routed MoE tiles execute efficiently on Zhouyi NPU overlapped with CPU remainders. */
     const double t_prefill_start = spec_now_ms();
+    const double c_prefill_start = spec_cpu_ms();
+    int prefill_argmax = 0;
     size_t cursor = reuse_pos;
     if (params->use_prefix_cache && cursor > 0 && cursor == n_prompt - 1u) {
         session_save_checkpoint(sess);
     }
     while (cursor < n_prompt) {
         size_t rem = n_prompt - cursor;
-        size_t chunk = rem;
-        if (sess->engine->npu_prefill && sess->engine->npu_prefill->ready && rem > 24u) {
-            chunk = 24u;
-        } else if (chunk > 64u) {
-            chunk = 64u;
-        }
+        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 512u : 256u;
+        size_t chunk = rem > max_chunk ? max_chunk : rem;
         const int is_last_chunk = (cursor + chunk == n_prompt);
-        float *chunk_h = NULL;
-        if (use_mtp) {
-            chunk_h = chunk <= max_verify_rows ? h_buf : malloc(chunk * QWEN4_HC_DIM * sizeof(float));
-            if (!chunk_h) goto cleanup;
-        }
+        float *chunk_h = use_mtp ? session_ensure_h(sess, chunk) : NULL;
+        if (use_mtp && !chunk_h) goto cleanup;
 
         int snap_idx = -1;
         qwen4_state_checkpoint *pre_end_ckpt = NULL;
@@ -1048,22 +1322,29 @@ int qwen4_session_generate(qwen4_session *sess,
             if (pre_end_ckpt) snap_idx = (int) chunk - 2;
         }
 
-        if (forward_pass_run_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
-                                0, is_last_chunk ? logits_buf : NULL,
-                                chunk_h, snap_idx, pre_end_ckpt) != 0) {
-            if (chunk_h && chunk_h != h_buf) free(chunk_h);
-            goto cleanup;
+        int p_rc;
+        if (is_last_chunk && is_greedy) {
+            p_rc = forward_pass_run_greedy_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                              0, &prefill_argmax, chunk_h, snap_idx, pre_end_ckpt);
+        } else {
+            p_rc = forward_pass_run_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                       0, is_last_chunk ? logits_buf : NULL,
+                                       chunk_h, snap_idx, pre_end_ckpt);
         }
+        if (p_rc != 0) goto cleanup;
+
         if (use_mtp) {
-            if (qwen4_mtp_catchup(sess->mtp, prompt_tokens + cursor, chunk_h, chunk) != 0) {
-                if (chunk_h != h_buf) free(chunk_h);
+            if (qwen4_mtp_catchup(sess->mtp, prompt_tokens + cursor, chunk_h, chunk) != 0)
                 goto cleanup;
-            }
-            if (chunk_h != h_buf) free(chunk_h);
         }
         memcpy(sess->tokens + cursor, prompt_tokens + cursor, chunk * sizeof(int));
         cursor += chunk;
         sess->n_cached = cursor;
+        if (sess->on_prefill_progress) {
+            sess->on_prefill_progress(n_prompt, reuse_pos, cursor,
+                                      spec_now_ms() - t_prefill_start,
+                                      sess->prefill_cb_user);
+        }
 
         if (!is_last_chunk && params->use_prefix_cache &&
             (cursor % QWEN4_CHECKPOINT_STRIDE) == 0) {
@@ -1071,13 +1352,25 @@ int qwen4_session_generate(qwen4_session *sess,
         }
     }
     res.prefill_ms = spec_now_ms() - t_prefill_start;
+    res.prefill_cpu_ms = spec_cpu_ms() - c_prefill_start;
 
-    /* 3. Sample the first generated token from prefill logits */
+    sess->live_cached_tokens  = res.cached_tokens;
+    sess->live_prompt_tokens  = res.evaluated_prompt_tokens;
+    sess->live_prefill_ms     = res.prefill_ms;
+    sess->live_generated      = 1;
+    sess->live_decode_tokens  = 0;
+    sess->live_decode_ms      = 0.0;
+    sess->live_batch_rem      = 0;
+    sess->live_draft_offered  = 0;
+    sess->live_draft_accepted = 0;
+
+    /* 3. Sample the first generated token from prefill */
     uint64_t rng = params->seed ? params->seed : 123456789ULL;
     qwen4_ngram_adaptive_state ngram_st;
     qwen4_ngram_adaptive_reset(&ngram_st);
 
-    int id_last = sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
+    int id_last = is_greedy ? prefill_argmax
+                            : sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
     int ngenerated = 0;
     if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = id_last;
     ngenerated++;
@@ -1090,7 +1383,9 @@ int qwen4_session_generate(qwen4_session *sess,
 
     /* 4. Decode loop (Ranked Adaptive N-Gram -> MTP1 -> Batched Target Verify) */
     const double t_decode_start = spec_now_ms();
+    const double c_decode_start = spec_cpu_ms();
     int verify_batch[1 + QWEN4_SPEC_MAX_DRAFT];
+    int verify_argmax[1 + QWEN4_SPEC_MAX_DRAFT];
     int draft[QWEN4_SPEC_MAX_DRAFT];
 
     while (!res.stopped_eos && !res.stopped_callback && ngenerated < params->max_tokens) {
@@ -1106,8 +1401,13 @@ int qwen4_session_generate(qwen4_session *sess,
         int n_draft = 0;
         int used_ngram = 0;
         int used_mtp = 0;
+        int forced_end_think = 0;
+        if (sess->end_think_id >= 0 &&
+            __atomic_exchange_n(&sess->force_end_think, 0, __ATOMIC_SEQ_CST) != 0) {
+            forced_end_think = 1;
+        }
 
-        if (max_draft > 0 && use_ngram) {
+        if (!forced_end_think && max_draft > 0 && use_ngram) {
             n_draft = (int) qwen4_ngram_propose(&params->ngram, &ngram_st,
                                                 sess->tokens, sess->n_cached,
                                                 id_last, max_draft, draft);
@@ -1117,7 +1417,7 @@ int qwen4_session_generate(qwen4_session *sess,
                 res.ngram_offered += (uint64_t) n_draft;
             }
         }
-        if (n_draft == 0 && max_draft > 0 && use_mtp) {
+        if (!forced_end_think && n_draft == 0 && max_draft > 0 && use_mtp) {
             int mtp_lim = params->mtp_draft_max < max_draft ? params->mtp_draft_max : max_draft;
             if (qwen4_mtp_draft(sess->mtp, id_last, mtp_lim, params->mtp_p_min,
                                 draft, &n_draft) != 0) {
@@ -1133,13 +1433,25 @@ int qwen4_session_generate(qwen4_session *sess,
         verify_batch[0] = id_last;
         for (int i = 0; i < n_draft; i++) verify_batch[1 + i] = draft[i];
         const int batch_len = 1 + n_draft;
+        h_buf = use_mtp ? session_ensure_h(sess, (size_t) batch_len) : NULL;
+        if (use_mtp && !h_buf) goto cleanup;
 
         const int64_t verify_t0_us = spec_now_us();
         qwen4_state_checkpoint *snap = (n_draft > 0) ? sess->step_ckpt : NULL;
-        if (forward_pass_run_ex(sess->engine, verify_batch, batch_len,
-                                1, logits_buf, use_mtp ? h_buf : NULL,
-                                n_draft > 0 ? 0 : -1, snap) != 0) {
-            goto cleanup;
+        if (is_greedy) {
+            if (forward_pass_run_greedy_ex(sess->engine, verify_batch, batch_len,
+                                           1, verify_argmax, h_buf,
+                                           n_draft > 0 ? 0 : -1, snap) != 0) {
+                goto cleanup;
+            }
+        } else {
+            logits_buf = session_ensure_logits(sess, (size_t) batch_len);
+            if (!logits_buf) goto cleanup;
+            if (forward_pass_run_ex(sess->engine, verify_batch, batch_len,
+                                    1, logits_buf, h_buf,
+                                    n_draft > 0 ? 0 : -1, snap) != 0) {
+                goto cleanup;
+            }
         }
         res.target_passes++;
 
@@ -1148,16 +1460,15 @@ int qwen4_session_generate(qwen4_session *sess,
         int hit_stop = 0;
 
         for (int r = 0; r < n_draft; r++) {
-            int sampled = sample_token_from_logits(
-                logits_buf + (size_t) r * QWEN4_VOCAB_SIZE,
-                QWEN4_VOCAB_SIZE, params, &rng);
+            int sampled = is_greedy
+                ? verify_argmax[r]
+                : sample_token_from_logits(logits_buf + (size_t) r * QWEN4_VOCAB_SIZE,
+                                           QWEN4_VOCAB_SIZE, params, &rng);
             if (sampled == draft[r]) {
                 accepted++;
-                /* Commit `id_last` (or previous accepted token) into `sess->tokens` as we advance */
                 if (params->stop_on_eos && sampled == params->eos_id) {
-                    /* `draft[r]` itself is EOS: emit it and stop before subsequent drafts! */
                     next_tok = sampled;
-                    accepted--; /* treat `sampled` as the terminal `next_tok` so state truncates cleanly */
+                    accepted--;
                     hit_stop = 1;
                     res.stopped_eos = 1;
                     break;
@@ -1168,22 +1479,23 @@ int qwen4_session_generate(qwen4_session *sess,
             }
         }
         if (!hit_stop && accepted == n_draft) {
-            next_tok = sample_token_from_logits(
-                logits_buf + (size_t) n_draft * QWEN4_VOCAB_SIZE,
-                QWEN4_VOCAB_SIZE, params, &rng);
+            if (forced_end_think) {
+                next_tok = sess->end_think_id;
+            } else {
+                next_tok = is_greedy
+                    ? verify_argmax[n_draft]
+                    : sample_token_from_logits(logits_buf + (size_t) n_draft * QWEN4_VOCAB_SIZE,
+                                               QWEN4_VOCAB_SIZE, params, &rng);
+            }
         }
 
-        /* Roll back or advance target recurrent + QSA state when `accepted < n_draft` */
         const size_t base_pos = sess->n_cached;
         if (accepted < n_draft) {
             if (accepted == 0) {
-                /* Restore post-t=0 snapshot (already at `base_pos + 1` with `id_last` committed!) */
                 if (qwen4_checkpoint_restore(sess->engine, NULL, sess->step_ckpt) != 0)
                     goto cleanup;
                 res.zero_replay_rejects++;
             } else {
-                /* Matmul-free fast-forward of L2-resident GDN + PLE states + O(1) QSA KV truncate!
-                 * `h_buf[0 .. accepted]` already holds exact causal h_nextn rows! */
                 if (forward_pass_fast_forward_accepted(sess->engine, sess->step_ckpt,
                                                        draft, accepted) != 0) {
                     goto cleanup;
@@ -1191,7 +1503,6 @@ int qwen4_session_generate(qwen4_session *sess,
                 res.zero_replay_rejects++;
             }
         }
-        (void) tail_h;
 
         const int64_t verify_elapsed_us = spec_now_us() - verify_t0_us;
         if (used_ngram) {
@@ -1216,13 +1527,32 @@ int qwen4_session_generate(qwen4_session *sess,
             session_save_checkpoint(sess);
         }
 
+        /* Update live batch-synchronized generation stats BEFORE emitting batch tokens
+         * so only the final token of each forward pass emits an exact, sawtooth-free `timings`! */
+        const double cur_decode_ms = spec_now_ms() - t_decode_start;
+        sess->live_decode_ms      = cur_decode_ms;
+        sess->live_draft_offered  = res.ngram_offered + res.mtp_offered;
+        sess->live_draft_accepted = res.ngram_accepted + res.mtp_accepted;
+
+        int max_add = params->max_tokens - ngenerated;
+        int acc_emit = accepted < max_add ? accepted : max_add;
+        int has_next_cb = (acc_emit < max_add) &&
+                          !(params->stop_on_eos && next_tok == params->eos_id);
+        int total_cb_in_batch = acc_emit + (has_next_cb ? 1 : 0);
+        int final_gen_in_batch = ngenerated + acc_emit + ((acc_emit < max_add) ? 1 : 0);
+        sess->live_generated     = final_gen_in_batch;
+        sess->live_decode_tokens = final_gen_in_batch > 1 ? (final_gen_in_batch - 1) : 0;
+
         /* Emit the accepted draft tokens + `next_tok`, honoring callbacks and `max_tokens` */
         int committed_out = 0;
+        int cb_done = 0;
         for (int a = 0; a < accepted; a++) {
             int tok = draft[a];
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = tok;
             int idx = ngenerated++;
             committed_out++;
+            cb_done++;
+            sess->live_batch_rem = total_cb_in_batch > cb_done ? (total_cb_in_batch - cb_done) : 0;
             if (on_token && on_token(tok, idx, cb_user) != 0) {
                 res.stopped_callback = 1;
                 break;
@@ -1235,18 +1565,26 @@ int qwen4_session_generate(qwen4_session *sess,
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = id_last;
             int idx = ngenerated++;
             committed_out++;
+            sess->live_batch_rem = 0;
             if (params->stop_on_eos && id_last == params->eos_id) {
                 res.stopped_eos = 1;
             } else if (on_token && on_token(id_last, idx, cb_user) != 0) {
                 res.stopped_callback = 1;
             }
         } else if (committed_out < (int) n_commit) {
-            /* Callback stopped mid-batch: keep `sess->n_cached` exact to what target holds */
             (void) committed_out;
         }
     }
 
+    if (use_mtp) {
+        if (mtp_flush_deferred(sess->mtp) != 0) goto cleanup;
+        if (sess->mtp->has_spec_kv0) {
+            (void) qwen4_attention_state_truncate(sess->mtp->kv_cache, (size_t) sess->mtp->pos);
+            sess->mtp->has_spec_kv0 = 0;
+        }
+    }
     res.decode_ms = spec_now_ms() - t_decode_start;
+    res.decode_cpu_ms = spec_cpu_ms() - c_decode_start;
     res.generated_tokens = ngenerated;
     res.decode_tokens = ngenerated > 1 ? (ngenerated - 1) : 0;
 
@@ -1258,6 +1596,13 @@ int qwen4_session_generate(qwen4_session *sess,
     forward_pass_engram_stats(sess->engine, &eng_h1, &eng_m1);
     res.engram_hits_delta   = eng_h1 - eng_h0;
     res.engram_misses_delta = eng_m1 - eng_m0;
+    if (npu) {
+        uint64_t npu_m1 = npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs;
+        res.npu_dense_jobs_delta  = npu->completed_dense_jobs - npu_d0;
+        res.npu_moe_jobs_delta    = npu_m1 - npu_m0;
+        res.npu_routed_rows_delta = npu->routed_npu_rows - npu_r0;
+        res.cpu_routed_rows_delta = npu->routed_cpu_rows - cpu_r0;
+    }
 
     sess->total_requests++;
     sess->total_prompt_tokens    += res.prompt_tokens;
@@ -1272,8 +1617,5 @@ int qwen4_session_generate(qwen4_session *sess,
     rc = 0;
 
 cleanup:
-    free(logits_buf);
-    free(h_buf);
-    free(tail_h);
     return rc;
 }

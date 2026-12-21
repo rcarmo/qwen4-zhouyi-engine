@@ -9,14 +9,26 @@
 ## Handoff / Quick-Start Summary
 
 ### Current Repository State
-- Git repository: `main`, clean; implementation lives in flat `src/`, `tools/`, `assets/`, and `webui/`.
-- `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `make hw-m1`, `make hw-m2-replay`, `make hw-prefill`, and LAN OpenAI + Llama Web UI verification all pass.
+- Git repository: `main`; working tree contains uncommitted implementation and release-preparation changes. Existing 20 commits use Rui Carmo <rcarmo@users.noreply.github.com> for author and committer; GitHub CLI account is `rcarmo`; no remote is configured. Implementation lives in flat `src/`, `tools/`, `assets/`, and `webui/`.
+- Historical campaign checks below passed at their recorded checkpoints. **Current publication status:** fresh `make all`, `make check-offline`, and `make check-webui` passed, but `make check-shards` fails the 8-token greedy parity fixture (`tools/check_cpu.c:575`). Owner explicitly instructed publication without further builds; this is not a fully passing release gate.
 - **Target-only CPU decode (8x Cortex-A720):** `104.5–113.7 ms/token` (`8.79–9.57 tok/s`) across all four raw-prompt parity fixtures, beating matched `llama.cpp` (`118.6–130.6 ms/token`, `7.66–8.43 tok/s`) by **7–17%**; 299-token CPU prefill reaches **`22.49 tok/s`**.
 - **MTP (`blk.40`) + Ranked Adaptive N-Gram (`6/127`) + Zero-Replay Fast-Forward:** **`13.30–14.03 tok/s`** (`71.3–75.2 ms/token`, **+44.4%** over target-only) with 100% bit-exact 260-token greedy parity, `0` full-graph tail replays, `100%` warm Engram cache hits, and `100%` multi-turn assistant-reply prefix reuse.
 - **Zhouyi NPU 24-row Mixed Prefill:** `14.361 ms` warm vs `60.253 ms` optimized CPU (`4.19x` faster, NRMSE `0.000889673`), with exact 16-token greedy parity on 25-token `--npu` prompts.
 - **Remote OpenAI API + Vendored Llama Chat Web UI (`engine_server`):** serves the full Llama Chat Web UI (`webui/`, gzipped + ETag/304 + SPA routes) and `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tools`, `/tokenize`, `/detokenize`, `/health` on `http://0.0.0.0:9932/`.
 
 ---
+
+## GitHub Release Preparation
+
+- Owner requested missing license files and attributions, with the six pinned NPU `.bin` files treated as an explicit shipping exception, not relicensed MIT. No commit/push authorization is inferred.
+- Preserve upstream llama.cpp and tinygrad MIT notices; distinguish bundled UI dependency licenses, Llama artwork (CC-BY-NC-4.0), and fonts (OFL-1.1) from original MIT code. No blanket MIT claim for the distribution.
+- Use Bun for Web UI notice tooling; keep downloaded packages and scratch work under `$PROJECT_TMP_ROOT`. Preserve existing compiled UI assets and checksums.
+- Added `THIRD_PARTY_NOTICES.md`, upstream MIT texts under `licenses/`, `webui/LICENSE`, full UI dependency/vendor notices, and a 286-package inventory tied to upstream commit `1cca1774b2a06c2698de560b1d1a9824d02f2e6b`. Updated README/UI provenance and documented the six-file NPU exception in `assets/SHIPPING_EXCEPTION.md`.
+- Important brand qualification: upstream `BRAND-USAGE.md` expressly permits commercial redistribution/nominative use of marks for identifying or referring to Llama.app/llama.cpp, notwithstanding CC-BY-NC-4.0. Preserved that permission alongside CC-BY-NC, OFL, MIT, Apache, and other dependency notices; no unrelated rebranding/endorsement permission is implied.
+- Bun-only `tools/webui_notices.ts` refreshes notices from pinned sources and integrity-verified registry archives without installing/executing packages; `make check-webui` verifies 509 notice/asset SHA-256 records offline. Packages are a conservative browser runtime closure, not an exact bundle module map. Scratch/downloads remain under `$PROJECT_TMP_ROOT`.
+- Verification: `make all check-offline` passed; `make check-webui` passed (286 package records / 509 checksums); required math/PDF/font/brand notice assertions passed; isolated scratch-copy corruption was correctly rejected by the Bun verifier; both asset `SHA256SUMS` manifests passed (6/6); `git diff HEAD --check` passed. No existing compiled UI asset or NPU binary changed; only tracked UI provenance changed. Initial basic credential-pattern scanning of working files/reachable history passed.
+- Owner subsequently authorized shipping. Pre-publication gate: `make all check-offline check-webui` passed, but `make check-shards` failed at `tools/check_cpu.c:575` (8-token greedy parity), after successful 882-tensor census and block-level golden fixtures. A fresh out-of-tree build under `$PROJECT_TMP_ROOT/build/zhouyi-release-7a1b08d` compiled successfully and repeated the same parity failure; this is not explained by stale objects. Logs: `$PROJECT_TMP_ROOT/zhouyi-release-{checks,fresh-checks}.log`.
+- Owner then explicitly instructed: "don't build, just push". Proceed with committing the current tree under Rui Carmo <rcarmo@users.noreply.github.com> and publishing public `rcarmo/qwen4-zhouyi-engine`, preserving this known failure. No further build/test runs, hardware access, or service changes. Owner-approved binary inclusion is a release-policy exception, not third-party redistribution clearance.
 
 ## Verified Baseline Facts (Pre-Consolidation Audit)
 

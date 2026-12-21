@@ -61,6 +61,12 @@ static double now_ms(void) {
     return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec * 1e-6;
 }
 
+static double cpu_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec * 1e-6;
+}
+
 static int check_model(const char *const paths[3]) {
     gguf_model_set set;
     if (gguf_set_open(&set, paths, 3) != 0) {
@@ -164,7 +170,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
                 npu_ready = 1;
                 ctx.npu_dev = &npu_dev;
                 ctx.npu_prefill = &npu_prefill;
-                fprintf(stderr, "engine_main: Zhouyi prefill enabled (full 24-row routes only); CPU fallback active\n");
+                fprintf(stderr, "engine_main: Zhouyi NPU active (resident dense Q8_0 + 2-bit Q2_K gate/up + 4-bit Q4_K down + async CPU overlap)\n");
             } else {
                 fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
             }
@@ -277,11 +283,11 @@ static int generate_speculative(const char *prompt, int max_tokens,
                            ? (double) gres.decode_tokens * 1000.0 / gres.decode_ms : 0.0;
         double decode_mean = gres.decode_tokens > 0
                            ? gres.decode_ms / (double) gres.decode_tokens : 0.0;
-        printf("\nmetrics: prompt=%zu tokens (cached=%zu, eval=%zu) prefill=%.3f ms (%.3f tok/s), decoded=%d tokens (post_prefill=%d), decode_mean=%.3f ms/token (%.3f tok/s), eos=%d\n",
+        printf("\nmetrics: prompt=%zu tokens (cached=%zu, eval=%zu) prefill=%.3f ms [cpu=%.3f ms] (%.3f tok/s), decoded=%d tokens (post_prefill=%d), decode_mean=%.3f ms/token [cpu=%.3f ms] (%.3f tok/s), eos=%d\n",
                gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
-               gres.prefill_ms, prefill_tps, ngenerated, gres.decode_tokens,
-               decode_mean, decode_tps, tokenizer.eos_id);
-        printf("speculative: target_passes=%llu ngram=%llu/%llu (drafts=%llu) mtp=%llu/%llu (drafts=%llu) zero_replay=%llu tail_replays=%llu engram_hits=%llu/%llu\n",
+               gres.prefill_ms, gres.prefill_cpu_ms, prefill_tps, ngenerated, gres.decode_tokens,
+               decode_mean, gres.decode_cpu_ms, decode_tps, tokenizer.eos_id);
+        printf("speculative: target_passes=%llu ngram=%llu/%llu (drafts=%llu) mtp=%llu/%llu (drafts=%llu) zero_replay=%llu tail_replays=%llu engram_hits=%llu/%llu npu_dense=%llu npu_moe=%llu npu_rows=%llu/%llu\n",
                (unsigned long long) gres.target_passes,
                (unsigned long long) gres.ngram_accepted,
                (unsigned long long) gres.ngram_offered,
@@ -292,7 +298,11 @@ static int generate_speculative(const char *prompt, int max_tokens,
                (unsigned long long) gres.zero_replay_rejects,
                (unsigned long long) gres.tail_replays,
                (unsigned long long) gres.engram_hits_delta,
-               (unsigned long long) (gres.engram_hits_delta + gres.engram_misses_delta));
+               (unsigned long long) (gres.engram_hits_delta + gres.engram_misses_delta),
+               (unsigned long long) gres.npu_dense_jobs_delta,
+               (unsigned long long) gres.npu_moe_jobs_delta,
+               (unsigned long long) gres.npu_routed_rows_delta,
+               (unsigned long long) (gres.npu_routed_rows_delta + gres.cpu_routed_rows_delta));
     }
 
     free(prompt_ids);
@@ -360,7 +370,7 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
                 npu_ready = 1;
                 ctx.npu_dev = &npu_dev;
                 ctx.npu_prefill = &npu_prefill;
-                fprintf(stderr, "engine_main: Zhouyi prefill enabled (full 24-row routes only); CPU fallback active\n");
+                fprintf(stderr, "engine_main: Zhouyi NPU active (resident dense Q8_0 + 2-bit Q2_K gate/up + 4-bit Q4_K down + async CPU overlap)\n");
             } else {
                 fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
             }
@@ -393,6 +403,7 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
            prompt, prompt_n, max_tokens);
     fflush(stdout);
     double t_prefill = now_ms();
+    double c_prefill = cpu_ms();
     if (forward_pass_run(&ctx, prompt_ids, (int) prompt_n, logits) != 0) {
         fprintf(stderr, "engine_main: prompt forward pass failed\n");
         free(prompt_ids); free(logits);
@@ -400,22 +411,26 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
         return 1;
     }
     double prefill_ms = now_ms() - t_prefill;
+    double prefill_cpu = cpu_ms() - c_prefill;
 
     int rc = 0;
     int generated[4096];
     int ngenerated = 0;
     double decode_sum_ms = 0.0;
+    double decode_cpu_sum = 0.0;
     for (int i = 0; i < max_tokens; i++) {
         int token = greedy_argmax(logits, ctx.vocab_size);
         generated[ngenerated++] = token;
         if (token == tokenizer.eos_id) break;
 
         double t0 = now_ms();
+        double c0 = cpu_ms();
         if (forward_pass_run(&ctx, &token, 1, logits) != 0) {
             fprintf(stderr, "\nengine_main: decode forward pass failed\n");
             rc = 1; break;
         }
         decode_sum_ms += now_ms() - t0;
+        decode_cpu_sum += cpu_ms() - c0;
     }
     int output_tokens = ngenerated;
     if (output_tokens > 0 && generated[output_tokens - 1] == tokenizer.eos_id) output_tokens--;
@@ -446,10 +461,14 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
     for (int i = 0; i < ngenerated; i++) printf(" %d", generated[i]);
     double prefill_tps = prefill_ms > 0.0 ? (double) prompt_n * 1000.0 / prefill_ms : 0.0;
     double decode_tps = decode_sum_ms > 0.0 ? (double) ngenerated * 1000.0 / decode_sum_ms : 0.0;
-    printf("\nmetrics: prompt=%zu tokens prefill=%.3f ms (%.3f tok/s), decoded=%d tokens, decode_mean=%.3f ms/token (%.3f tok/s), eos=%d\n",
-           prompt_n, prefill_ms, prefill_tps, ngenerated,
+    printf("\nmetrics: prompt=%zu tokens prefill=%.3f ms [cpu=%.3f ms] (%.3f tok/s), decoded=%d tokens, decode_mean=%.3f ms/token [cpu=%.3f ms] (%.3f tok/s), npu_jobs=%llu (dense=%llu, moe=%llu), eos=%d\n",
+           prompt_n, prefill_ms, prefill_cpu, prefill_tps, ngenerated,
            ngenerated > 0 ? decode_sum_ms / (double) ngenerated : 0.0,
-           decode_tps, tokenizer.eos_id);
+           decode_cpu_sum, decode_tps,
+           (unsigned long long) (npu_ready ? npu_prefill.completed_jobs : 0),
+           (unsigned long long) (npu_ready ? npu_prefill.completed_dense_jobs : 0),
+           (unsigned long long) (npu_ready ? (npu_prefill.completed_gate_jobs + npu_prefill.completed_up_jobs + npu_prefill.completed_down_jobs) : 0),
+           tokenizer.eos_id);
 
     free(prompt_ids); free(logits);
     ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
@@ -460,9 +479,14 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
 }
 
 int main(int argc, char **argv) {
+    int use_npu = (getenv("QWEN4_NO_NPU") == NULL);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) use_npu = 0;
+        else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
+    }
     if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", "8", 0);
     if (!getenv("OMP_DYNAMIC")) setenv("OMP_DYNAMIC", "false", 0);
-    if (!getenv("OMP_WAIT_POLICY")) setenv("OMP_WAIT_POLICY", "active", 0);
+    if (!getenv("GOMP_SPINCOUNT")) setenv("GOMP_SPINCOUNT", use_npu ? "30000" : "300000", 0);
     if (pin_a720() != 0) fprintf(stderr, "warning: could not pin to A720 CPUs: %s\n", strerror(errno));
     if (argc == 5 && strcmp(argv[1], "--check-model") == 0) {
         const char *paths[3] = {argv[2], argv[3], argv[4]};
@@ -473,7 +497,6 @@ int main(int argc, char **argv) {
     const char *prompt_file = NULL;
     char *owned_prompt = NULL;
     int max_tokens = 16;
-    int use_npu = 0;
     int use_spec_cli = 0;
     cli_spec_opts sopts = {
         .mtp_model      = NULL,
@@ -520,6 +543,8 @@ int main(int argc, char **argv) {
             use_spec_cli = 1;
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
+        } else if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) {
+            use_npu = 0;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             char *end = NULL;
             errno = 0;

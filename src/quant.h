@@ -47,15 +47,19 @@ size_t  q4k_pack_expert_bytes(size_t N, size_t K, size_t ns);
 size_t  q4k_pack_expert(const uint8_t *w, size_t N, size_t K, size_t ns, uint8_t *out);
 int64_t q4k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst);
 
-/* Q2_K (84 B -> 256 weights) */
+/* Q2_K (84 B -> 256 weights) + Zhouyi gemm_gs native 2-bit q2k packer */
 void    q2k_deblock(const uint8_t blk[84], float out[256]);
+size_t  q2k_pack_expert_bytes(size_t N, size_t K, size_t ns);
+size_t  q2k_pack_expert(const uint8_t *w, size_t N, size_t K, size_t ns, uint8_t *out);
 int64_t q2k_dequant_tensor(const uint8_t *src, int64_t num_blocks, uint16_t *dst);
 int64_t q2k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst);
 
-/* Q8_0 (34 B -> 32 weights) */
+/* Q8_0 (34 B -> 32 weights) + Zhouyi gemm_gs native q8f packer */
 size_t  q8_size(size_t num_elements);
 int     q8_dequant(const uint8_t *src, float *dst, size_t num_elements);
 void    q8_0_quant_row(const float *x, uint8_t *out, size_t K);
+size_t  q8_0_pack_q8f_bytes(size_t N, size_t K, size_t ns);
+size_t  q8_0_pack_q8f_matrix(const uint8_t *w_q8, size_t N, size_t K, size_t ns, uint8_t *out);
 
 /* IQ4_NL (18 B -> 32 weights, used by per_layer_token_embd.weight) */
 int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
@@ -65,6 +69,8 @@ int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
 int matmul_f32(const float *A, const float *B, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant(const uint8_t *A_q8, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
+int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
+                            size_t M, size_t N, size_t K, int *out_argmax);
 int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C, size_t M, size_t N, size_t K);
 
 /* Reconstruct CPU ggml's Q8_K activation quantization, then evaluate A_q8k @ B^T.
@@ -82,14 +88,21 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
 #ifdef __ARM_FEATURE_SVE
 float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);
+void  q2k_q8k_dot_2x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out2);
 void  q2k_q8k_dot_4x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out4);
 float q4k_q8k_dot_sve128(const uint8_t *q4, const uint8_t *q8, size_t blocks);
+void  q4k_q8k_dot_2x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out2);
 void  q4k_q8k_dot_4x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out4);
 float q8_0_q8_0_dot_sve128(const uint8_t *aq, const uint8_t *bq, size_t blocks);
 void q8_0_q8_0_dot_pair_sve128(const uint8_t *aq, const uint8_t *bq0,
                                const uint8_t *bq1, size_t blocks, float *out0, float *out1);
+void q8_0_q8_0_dot_2x2_sve128(const uint8_t *aq, size_t aq_stride,
+                              const uint8_t *bq0, const uint8_t *bq1,
+                              size_t blocks, float *c0, float *c1, size_t c_col1_off);
 void q8_0_q8_0_dot_4x2_sve128(const uint8_t *aq, size_t aq_stride,
                               const uint8_t *bq0, const uint8_t *bq1,
                               size_t blocks, float *c0, float *c1, float *c2, float *c3,

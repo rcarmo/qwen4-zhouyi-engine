@@ -1,4 +1,5 @@
 #include "layers.h"
+#include "npu_prefill.h"
 #include "quant.h"
 
 #include <math.h>
@@ -304,21 +305,26 @@ void hc_cleanup(hc_ctx *ctx) {
 
 int hc_combine(const float *block_out, const float *inject, size_t n_tokens, float *streams) {
     if (!block_out || !inject || !streams || n_tokens == 0) return -1;
+    int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) reduction(|:bad) if (!omp_in_parallel() && n_tokens >= 4)
+#endif
     for (size_t t = 0; t < n_tokens; t++) {
         const float *b = block_out + t * QWEN4_N_EMBD;
         const float *inj = inject + t * QWEN4_HC_STREAMS;
         float *tok_st = streams + t * QWEN4_HC_DIM;
         for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
             float w = 2.0f * sigmoid_f32(inj[s]);
-            if (!isfinite(w)) return -1;
+            if (!isfinite(w)) { bad = 1; break; }
             float *st = tok_st + s * QWEN4_N_EMBD;
             for (int i = 0; i < QWEN4_N_EMBD; i++) {
-                if (!isfinite(b[i])) return -1;
+                if (!isfinite(b[i])) { bad = 1; break; }
                 st[i] += w * b[i];
             }
+            if (bad) break;
         }
     }
-    return 0;
+    return bad ? -1 : 0;
 }
 
 /* ============================================================================
@@ -886,37 +892,74 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
         return -1;
     }
     int rc = -1;
-    if (matmul_q8_0_f32(input, (const uint8_t *) ctx->qkv_gate_weight, qkvz,
-                        (size_t) seq_len, 12288, 2048) != 0 ||
-        matmul_bf16_f32(input, (const uint16_t *) ctx->beta_alpha_weight, ba,
-                        (size_t) seq_len, 64, 2048) != 0) goto out;
+    const int use_npu_ssm = (ctx->npu != NULL && ctx->npu->ready &&
+                             ctx->block_idx >= 0 && ctx->block_idx < 40 &&
+                             seq_len >= (int) NPU_DENSE_MIN_ROWS);
+    size_t npu_rows = 0;
+    int npu_qkv_pending = 0;
+    if (use_npu_ssm) {
+        /* Dynamic multi-row-block NPU q8f (`up to 336 rows/launch`) handles ~75% of rows
+         * in 1-2 hardware launches while the 8 A720 cores handle beta_alpha + 25% tail! */
+        size_t want = (((size_t) seq_len * 3u / 4u + 23u) / 24u) * 24u;
+        if (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len) want = (size_t) seq_len;
+        if (npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
+                                        input, (const uint8_t *) ctx->qkv_gate_weight,
+                                        qkvz, want, 12288u, 2048u) == 0) {
+            npu_rows = want;
+            npu_qkv_pending = 1;
+        }
+    }
 
-    /* Phase 1: causal conv1d + Q/K L2 norm + gate/beta scalars across t = 0..seq_len-1 */
+    /* Cooperative NPU + CPU execution: while Zhouyi NPU computes rows [0 .. npu_rows),
+     * the 8 Cortex-A720 cores compute beta_alpha AND the remaining [npu_rows .. seq_len) rows! */
+    int ba_rc = matmul_bf16_f32(input, (const uint16_t *) ctx->beta_alpha_weight, ba,
+                                (size_t) seq_len, 64, 2048);
+    int cpu_tail_rc = 0;
+    if ((size_t) seq_len > npu_rows) {
+        size_t tail_m = (size_t) seq_len - npu_rows;
+        cpu_tail_rc = matmul_q8_0_f32(input + npu_rows * 2048u,
+                                      (const uint8_t *) ctx->qkv_gate_weight,
+                                      qkvz + npu_rows * 12288u,
+                                      tail_m, 12288u, 2048u);
+    }
+    if (npu_qkv_pending) {
+        if (npu_wait_async(ctx->npu) != 0) {
+            if (matmul_q8_0_f32(input, (const uint8_t *) ctx->qkv_gate_weight, qkvz,
+                                npu_rows, 12288u, 2048u) != 0) goto out;
+        }
+    }
+    if (ba_rc != 0 || cpu_tail_rc != 0) goto out;
+
+    /* Phase 1: causal conv1d + Q/K L2 norm + gate/beta scalars across t = 0..seq_len-1.
+     * Snapshot old 3-row conv_history once so all `t` compute in a single parallel region
+     * with zero per-token OpenMP barriers or 64 KiB memmoves! */
+    float prev_hist[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
+    memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 4)
+#endif
     for (int t = 0; t < seq_len; t++) {
-        const float *qkv = qkvz + (size_t) t * 12288u;
         const float *ba_t = ba + (size_t) t * 64u;
         float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
         float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
         float *betas_t = betas + (size_t) t * QWEN4_SSM_V_HEADS;
 
+        const float *s0 = (t - 3 < 0) ? (prev_hist + (size_t)(t + 0) * QWEN4_SSM_CONV_CHANNELS)
+                                      : (qkvz + (size_t)(t - 3) * 12288u);
+        const float *s1 = (t - 2 < 0) ? (prev_hist + (size_t)(t + 1) * QWEN4_SSM_CONV_CHANNELS)
+                                      : (qkvz + (size_t)(t - 2) * 12288u);
+        const float *s2 = (t - 1 < 0) ? (prev_hist + (size_t)(t + 2) * QWEN4_SSM_CONV_CHANNELS)
+                                      : (qkvz + (size_t)(t - 1) * 12288u);
+        const float *s3 = qkvz + (size_t) t * 12288u;
+
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 2)
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 2 && seq_len < 4)
 #endif
         for (int c = 0; c < QWEN4_SSM_CONV_CHANNELS; c++) {
-            float sum = 0.0f;
-            for (int k = 0; k < 4; k++) {
-                float sample = k < 3 ? state->conv_history[(size_t) k * QWEN4_SSM_CONV_CHANNELS + c] : qkv[c];
-                sum += ctx->conv1d_weight[(size_t) c * 4 + k] * sample;
-            }
+            const float *w = ctx->conv1d_weight + (size_t) c * 4u;
+            float sum = w[0] * s0[c] + w[1] * s1[c] + w[2] * s2[c] + w[3] * s3[c];
             conv_t[c] = silu_f32(sum);
-        }
-        memmove(state->conv_history,
-                state->conv_history + QWEN4_SSM_CONV_CHANNELS,
-                2u * QWEN4_SSM_CONV_CHANNELS * sizeof(float));
-        memcpy(state->conv_history + 2u * QWEN4_SSM_CONV_CHANNELS,
-               qkv, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
-        if (out_snap && t == snap_idx) {
-            memcpy(out_snap->conv_history, state->conv_history, sizeof(state->conv_history));
         }
 
         for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
@@ -937,30 +980,50 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
         }
     }
 
-    /* Phase 2: head-outer / time-inner recurrent update — keeps each head's 64 KiB
-     * delta_state resident in private A720 L2 cache across all `seq_len` steps! */
+    if (out_snap && snap_idx >= 0 && snap_idx < seq_len) {
+        for (int k = 0; k < 3; k++) {
+            int src_t = snap_idx - 2 + k;
+            const float *row = (src_t < 0)
+                ? (prev_hist + (size_t)(src_t + 3) * QWEN4_SSM_CONV_CHANNELS)
+                : (qkvz + (size_t) src_t * 12288u);
+            memcpy(out_snap->conv_history + (size_t) k * QWEN4_SSM_CONV_CHANNELS,
+                   row, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        int src_t = (seq_len - 1) - 2 + k;
+        const float *row = (src_t < 0)
+            ? (prev_hist + (size_t)(src_t + 3) * QWEN4_SSM_CONV_CHANNELS)
+            : (qkvz + (size_t) src_t * 12288u);
+        memcpy(state->conv_history + (size_t) k * QWEN4_SSM_CONV_CHANNELS,
+               row, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+    }
+
+    /* Phase 2: head-outer, row-middle, time-inner recurrent update — keeps each 512 B
+     * delta_state row[0..127] pinned in L1 cache across ALL `seq_len` steps so the 60 MiB
+     * recurrent state is streamed from DRAM ONCE instead of `seq_len` times! */
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
+    const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(8) schedule(static)
 #endif
     for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
         int kh = h % QWEN4_SSM_K_HEADS;
         float *m = state->delta_state + (size_t) h * head_elems;
-        for (int t = 0; t < seq_len; t++) {
-            const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
-            const float *z = qkvz + (size_t) t * 12288u + 8192u;
-            const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
-            const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
-            const float *q = conv_t + kh * QWEN4_SSM_STATE_DIM;
-            const float *k = conv_t + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
-            const float *v = conv_t + (2 * QWEN4_SSM_K_HEADS) * QWEN4_SSM_STATE_DIM + h * QWEN4_SSM_STATE_DIM;
-            float *core_ht = core + (size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM;
+        float *snap_m = out_snap ? (out_snap->delta_state + (size_t) h * head_elems) : NULL;
 
-            for (int j = 0; j < QWEN4_SSM_STATE_DIM; j++) {
-                float *row = m + (size_t) j * QWEN4_SSM_STATE_DIM;
+        for (int j = 0; j < QWEN4_SSM_STATE_DIM; j++) {
+            float *row = m + (size_t) j * QWEN4_SSM_STATE_DIM;
+            for (int t = 0; t < seq_len; t++) {
+                const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
+                const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                const float *q = conv_t + kh * QWEN4_SSM_STATE_DIM;
+                const float *k = conv_t + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
+                const float vj = conv_t[(2 * QWEN4_SSM_K_HEADS + h) * QWEN4_SSM_STATE_DIM + j];
 #ifdef __ARM_FEATURE_SVE
                 float dot = gdn_scale_dot_128(row, k, gate_ht);
-                float delta = (v[j] - dot) * beta_ht;
+                float delta = (vj - dot) * beta_ht;
                 float attn = gdn_mad_dot_128(row, k, delta, q);
 #else
                 float dot = 0.0f;
@@ -968,17 +1031,21 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
                     row[i] *= gate_ht;
                     dot += row[i] * k[i];
                 }
-                float delta = (v[j] - dot) * beta_ht;
+                float delta = (vj - dot) * beta_ht;
                 for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) row[i] += delta * k[i];
                 float attn = 0.0f;
                 for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) attn += row[i] * q[i];
 #endif
-                core_ht[j] = attn / sqrtf((float) QWEN4_SSM_STATE_DIM);
+                core[(size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM + j] = attn * inv_sqrt_dim;
+                if (snap_m && t == snap_idx) {
+                    memcpy(snap_m + (size_t) j * QWEN4_SSM_STATE_DIM,
+                           row, QWEN4_SSM_STATE_DIM * sizeof(float));
+                }
             }
-            if (out_snap && t == snap_idx) {
-                memcpy(out_snap->delta_state + (size_t) h * head_elems,
-                       m, head_elems * sizeof(float));
-            }
+        }
+        for (int t = 0; t < seq_len; t++) {
+            const float *z = qkvz + (size_t) t * 12288u + 8192u;
+            float *core_ht = core + (size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM;
             rms_norm_inplace(core_ht, ctx->norm_weight, QWEN4_SSM_STATE_DIM, ctx->rms_eps);
             for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
                 core_ht[d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
@@ -1010,8 +1077,13 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
         ctx->verify_len = need;
     }
 
-    if (matmul_q8_0_f32(core, (const uint8_t *) ctx->out_weight, output,
-                        (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
+    if (!use_npu_ssm ||
+        npu_run_dense_q8_0(ctx->npu, ctx->block_idx * 2 + 1,
+                           core, (const uint8_t *) ctx->out_weight,
+                           output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) {
+        if (matmul_q8_0_f32(core, (const uint8_t *) ctx->out_weight, output,
+                            (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
+    }
     rc = 0;
 out:
     if (qkvz  != qkvz_stack)  free(qkvz);
@@ -1249,18 +1321,39 @@ static int attention_indexer_select(const attention_ctx *ctx, qwen4_attention_st
     int n_pick = (int) n_pool;
     if (n_pick > max_pools) n_pick = max_pools;
 
-    int *pool_ids = malloc((size_t) n_pool * sizeof(int));
-    float *pool_scores = malloc((size_t) n_pool * sizeof(float));
-    if ((!pool_ids || !pool_scores) && n_pool > 0) { free(pool_ids); free(pool_scores); return -1; }
+    int pool_ids_stack[2048];
+    float pool_scores_stack[2048];
+    int *pool_ids = n_pool <= 2048u ? pool_ids_stack : malloc((size_t) n_pool * sizeof(int));
+    float *pool_scores = n_pool <= 2048u ? pool_scores_stack : malloc((size_t) n_pool * sizeof(float));
+    if ((!pool_ids || !pool_scores) && n_pool > 0) {
+        if (pool_ids != pool_ids_stack) free(pool_ids);
+        if (pool_scores != pool_scores_stack) free(pool_scores);
+        return -1;
+    }
 
+    const double inv_sqrt_idx = 1.0 / sqrt((double) QWEN4_INDEXER_DIM);
     for (size_t p = 0; p < n_pool; p++) {
         double score = 0.0;
         const float *k = st->index_pooled + p * QWEN4_INDEXER_DIM;
         for (int h = 0; h < ctx->indexer_heads; h++) {
-            double dot = 0.0;
             const float *q = index_q_normed + h * QWEN4_INDEXER_DIM;
+#if defined(__aarch64__)
+            float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+            float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+            for (int d = 0; d < QWEN4_INDEXER_DIM; d += 8) {
+                float32x4_t q0 = vld1q_f32(q + d), q1 = vld1q_f32(q + d + 4);
+                float32x4_t k0 = vld1q_f32(k + d), k1 = vld1q_f32(k + d + 4);
+                a0 = vfmaq_f64(a0, vcvt_f64_f32(vget_low_f32(q0)),  vcvt_f64_f32(vget_low_f32(k0)));
+                a1 = vfmaq_f64(a1, vcvt_f64_f32(vget_high_f32(q0)), vcvt_f64_f32(vget_high_f32(k0)));
+                a2 = vfmaq_f64(a2, vcvt_f64_f32(vget_low_f32(q1)),  vcvt_f64_f32(vget_low_f32(k1)));
+                a3 = vfmaq_f64(a3, vcvt_f64_f32(vget_high_f32(q1)), vcvt_f64_f32(vget_high_f32(k1)));
+            }
+            double dot = vaddvq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
+#else
+            double dot = 0.0;
             for (int d = 0; d < QWEN4_INDEXER_DIM; d++) dot += (double) q[d] * (double) k[d];
-            if (dot > 0.0) score += dot / sqrt((double) QWEN4_INDEXER_DIM);
+#endif
+            if (dot > 0.0) score += dot * inv_sqrt_idx;
         }
         pool_ids[p] = (int) p;
         pool_scores[p] = (float) score;
@@ -1284,8 +1377,56 @@ static int attention_indexer_select(const attention_ctx *ctx, qwen4_attention_st
     int ns = 0;
     for (size_t i = 0; i <= pos; i++) if (keep[i]) selected[ns++] = (int) i;
     *out_nsel = ns;
-    free(pool_ids);
-    free(pool_scores);
+    if (pool_ids != pool_ids_stack) free(pool_ids);
+    if (pool_scores != pool_scores_stack) free(pool_scores);
+    return 0;
+}
+
+static inline float qsa_dot_256_f32(const float *q, const float *k) {
+#if defined(__aarch64__)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d += 16) {
+        a0 = vfmaq_f32(a0, vld1q_f32(q + d + 0),  vld1q_f32(k + d + 0));
+        a1 = vfmaq_f32(a1, vld1q_f32(q + d + 4),  vld1q_f32(k + d + 4));
+        a2 = vfmaq_f32(a2, vld1q_f32(q + d + 8),  vld1q_f32(k + d + 8));
+        a3 = vfmaq_f32(a3, vld1q_f32(q + d + 12), vld1q_f32(k + d + 12));
+    }
+    return vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+#else
+    float dot = 0.0f;
+    for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) dot += q[d] * k[d];
+    return dot;
+#endif
+}
+
+static int attention_ensure_scratch(attention_ctx *ctx, size_t seq_len, size_t kv_cap) {
+    if (seq_len > ctx->scratch_seq_cap) {
+        size_t cap = ctx->scratch_seq_cap ? ctx->scratch_seq_cap * 2u : 16u;
+        while (cap < seq_len) cap *= 2u;
+        float *qf = realloc(ctx->scratch_qfull,    cap * 8192u * sizeof(float));
+        float *kn = realloc(ctx->scratch_knew,     cap * 512u  * sizeof(float));
+        float *vn = realloc(ctx->scratch_vnew,     cap * 512u  * sizeof(float));
+        float *iq = realloc(ctx->scratch_iq,       cap * 512u  * sizeof(float));
+        float *ik = realloc(ctx->scratch_ik,       cap * QWEN4_INDEXER_DIM * sizeof(float));
+        float *af = realloc(ctx->scratch_attnflat, cap * 4096u * sizeof(float));
+        if (qf) ctx->scratch_qfull    = qf;
+        if (kn) ctx->scratch_knew     = kn;
+        if (vn) ctx->scratch_vnew     = vn;
+        if (iq) ctx->scratch_iq       = iq;
+        if (ik) ctx->scratch_ik       = ik;
+        if (af) ctx->scratch_attnflat = af;
+        if (!qf || !kn || !vn || !iq || !ik || !af) return -1;
+        ctx->scratch_seq_cap = cap;
+    }
+    if (kv_cap > ctx->scratch_kv_cap) {
+        uint8_t *kp = realloc(ctx->scratch_keep, kv_cap);
+        int     *sl = realloc(ctx->scratch_sel,  kv_cap * sizeof(int));
+        if (kp) ctx->scratch_keep = kp;
+        if (sl) ctx->scratch_sel  = sl;
+        if (!kp || !sl) return -1;
+        ctx->scratch_kv_cap = kv_cap;
+    }
     return 0;
 }
 
@@ -1297,32 +1438,48 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
         (size_t) pos_offset + (size_t) seq_len > st->capacity) return -1;
 
     const size_t qn = 8192, kn = 512, iqn = 512, nout = 4096;
-    float *qfull = malloc((size_t) seq_len * qn * sizeof(float));
-    float *knew  = malloc((size_t) seq_len * kn * sizeof(float));
-    float *vnew  = malloc((size_t) seq_len * kn * sizeof(float));
-    float *iq    = malloc((size_t) seq_len * iqn * sizeof(float));
-    float *ik    = malloc((size_t) seq_len * QWEN4_INDEXER_DIM * sizeof(float));
-    float *attnflat = malloc((size_t) seq_len * nout * sizeof(float));
-    float *gate_q   = malloc(qn * sizeof(float));
-    uint8_t *keep    = calloc(st->capacity, 1);
-    int *selected   = malloc(st->capacity * sizeof(int));
-    if (!qfull || !knew || !vnew || !iq || !ik || !attnflat || !gate_q || !keep || !selected) {
-        free(qfull); free(knew); free(vnew); free(iq); free(ik); free(attnflat); free(gate_q); free(keep); free(selected);
-        return -1;
-    }
+    if (attention_ensure_scratch(ctx, (size_t) seq_len, st->capacity) != 0) return -1;
+    float *qfull    = ctx->scratch_qfull;
+    float *knew     = ctx->scratch_knew;
+    float *vnew     = ctx->scratch_vnew;
+    float *iq       = ctx->scratch_iq;
+    float *ik       = ctx->scratch_ik;
+    float *attnflat = ctx->scratch_attnflat;
     int rc = -1;
+
+    const int use_npu_qsa = (ctx->npu != NULL && ctx->npu->ready &&
+                             ctx->block_idx >= 0 && ctx->block_idx <= 40 &&
+                             seq_len >= (int) NPU_DENSE_MIN_ROWS);
+    size_t npu_q_rows = 0;
+    int npu_q_pending = 0;
+    if (use_npu_qsa) {
+        size_t want = (((size_t) seq_len * 3u / 4u + 23u) / 24u) * 24u;
+        if (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len) want = (size_t) seq_len;
+        if (npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
+                                        input, (const uint8_t *) ctx->q_weight,
+                                        qfull, want, qn, 2048u) == 0) {
+            npu_q_rows = want;
+            npu_q_pending = 1;
+        }
+    }
 
     const size_t in_q8_row = (2048u / 32u) * 34u;
     uint8_t in_q8_stack[4 * (2048u / 32u) * 34u];
     uint8_t *in_q8 = (size_t) seq_len <= 4u ? in_q8_stack : malloc((size_t) seq_len * in_q8_row);
-    if (!in_q8) goto out;
+    if (!in_q8) {
+        if (npu_q_pending) (void) npu_wait_async(ctx->npu);
+        goto out;
+    }
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 16)
+#endif
     for (int t = 0; t < seq_len; t++) {
         q8_0_quant_row(input + (size_t) t * 2048u, in_q8 + (size_t) t * in_q8_row, 2048u);
     }
 
-    if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->q_weight, qfull,
-                             (size_t) seq_len, qn, 2048) != 0 ||
-        matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->k_weight, knew,
+    /* Cooperative NPU + CPU execution: Zhouyi NPU runs Q[0..npu_q_rows) while CPU runs K/V/Indexer + Q[npu_q_rows..seq_len)! */
+    int kv_rc = 0;
+    if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->k_weight, knew,
                              (size_t) seq_len, kn, 2048) != 0 ||
         matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->v_weight, vnew,
                              (size_t) seq_len, kn, 2048) != 0 ||
@@ -1330,11 +1487,29 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
                         (size_t) seq_len, iqn, 2048) != 0 ||
         matmul_bf16_f32(input, (const uint16_t *) ctx->idx_k_proj, ik,
                         (size_t) seq_len, QWEN4_INDEXER_DIM, 2048) != 0) {
-        if (in_q8 != in_q8_stack) free(in_q8);
-        goto out;
+        kv_rc = -1;
+    }
+    if ((size_t) seq_len > npu_q_rows) {
+        if (matmul_q8_0_prequant(in_q8 + npu_q_rows * in_q8_row,
+                                 (const uint8_t *) ctx->q_weight,
+                                 qfull + npu_q_rows * qn,
+                                 (size_t) seq_len - npu_q_rows, qn, 2048) != 0) {
+            kv_rc = -1;
+        }
+    }
+    if (npu_q_pending) {
+        if (npu_wait_async(ctx->npu) != 0) {
+            if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->q_weight, qfull,
+                                     npu_q_rows, qn, 2048) != 0) kv_rc = -1;
+        }
     }
     if (in_q8 != in_q8_stack) free(in_q8);
+    if (kv_rc != 0) goto out;
 
+    /* Populate Q/K/Indexer norms + RoPE and KV cache across all `seq_len` steps first */
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 4)
+#endif
     for (int t = 0; t < seq_len; t++) {
         size_t pos = (size_t) pos_offset + (size_t) t;
         float *qrow = qfull + (size_t) t * qn;
@@ -1344,9 +1519,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
         float *ikrow = ik + (size_t) t * QWEN4_INDEXER_DIM;
 
         for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
-            float *q = qrow + h * 512;
-            float *g = q + QWEN4_ATTN_HEAD_DIM;
-            memcpy(gate_q + h * QWEN4_ATTN_HEAD_DIM, g, QWEN4_ATTN_HEAD_DIM * sizeof(float));
+            float *q = qrow + h * 512; /* gate remains untouched in q[256..511]! */
             rms_norm_inplace(q, ctx->q_norm, QWEN4_ATTN_HEAD_DIM, ctx->rms_eps);
             rope_imrope_128_256(q, QWEN4_ATTN_HEAD_DIM, pos, ctx->rope_base, ctx->rope_sections);
         }
@@ -1361,95 +1534,183 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
             rope_imrope_128_256(iqrow + h * QWEN4_INDEXER_DIM, QWEN4_INDEXER_DIM,
                                 pos, ctx->rope_base, ctx->rope_sections);
         }
-
         memcpy(st->k + pos * QWEN4_ATTN_KV_WIDTH, krow, QWEN4_ATTN_KV_WIDTH * sizeof(float));
         memcpy(st->v + pos * QWEN4_ATTN_KV_WIDTH, vrow, QWEN4_ATTN_KV_WIDTH * sizeof(float));
         memcpy(st->index_raw + pos * QWEN4_INDEXER_DIM, ikrow, QWEN4_INDEXER_DIM * sizeof(float));
-        st->n_tokens = pos + 1;
+    }
 
-        if ((pos + 1) % (size_t) ctx->indexer_kpool == 0) {
-            size_t p = (pos / (size_t) ctx->indexer_kpool);
-            float *pooled = st->index_pooled + p * QWEN4_INDEXER_DIM;
-            memset(pooled, 0, QWEN4_INDEXER_DIM * sizeof(float));
-            for (int m = 0; m < ctx->indexer_kpool; m++) {
-                const float *member = st->index_raw + (p * (size_t) ctx->indexer_kpool + (size_t) m) * QWEN4_INDEXER_DIM;
-                for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] += member[d];
-            }
-            for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] /= (float) ctx->indexer_kpool;
-            rms_norm_inplace(pooled, ctx->idx_k_norm, QWEN4_INDEXER_DIM, ctx->rms_eps);
-            rope_imrope_128_256(pooled, QWEN4_INDEXER_DIM,
-                                p * (size_t) ctx->indexer_kpool,
-                                ctx->rope_base, ctx->rope_sections);
+    const size_t end_tokens = (size_t) pos_offset + (size_t) seq_len;
+    const size_t pool_start = (size_t) pos_offset / (size_t) ctx->indexer_kpool;
+    const size_t pool_end   = end_tokens / (size_t) ctx->indexer_kpool;
+    for (size_t p = pool_start; p < pool_end; p++) {
+        size_t last_member = (p + 1u) * (size_t) ctx->indexer_kpool - 1u;
+        if (last_member < (size_t) pos_offset) continue;
+        float *pooled = st->index_pooled + p * QWEN4_INDEXER_DIM;
+        memset(pooled, 0, QWEN4_INDEXER_DIM * sizeof(float));
+        for (int m = 0; m < ctx->indexer_kpool; m++) {
+            const float *member = st->index_raw + (p * (size_t) ctx->indexer_kpool + (size_t) m) * QWEN4_INDEXER_DIM;
+            for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] += member[d];
         }
+        for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] /= (float) ctx->indexer_kpool;
+        rms_norm_inplace(pooled, ctx->idx_k_norm, QWEN4_INDEXER_DIM, ctx->rms_eps);
+        rope_imrope_128_256(pooled, QWEN4_INDEXER_DIM,
+                            p * (size_t) ctx->indexer_kpool,
+                            ctx->rope_base, ctx->rope_sections);
+    }
+    st->n_tokens = end_tokens;
 
-        memset(keep, 0, st->n_tokens * sizeof(uint8_t));
-        int nsel = 0;
-        if (attention_indexer_select(ctx, st, pos, iqrow, keep, selected, &nsel) != 0 || nsel == 0)
-            goto out;
+    const float attn_scale = 1.0f / sqrtf((float) QWEN4_ATTN_HEAD_DIM);
+    int attn_fail = 0;
 
-        float *out_flat = attnflat + (size_t) t * nout;
-        float attn_scale = 1.0f / sqrtf((float) QWEN4_ATTN_HEAD_DIM);
+    if (seq_len >= 8) {
+#ifdef _OPENMP
+#pragma omp parallel num_threads(8) reduction(|:attn_fail) if (!omp_in_parallel())
+#endif
+        {
+            uint8_t *t_keep = malloc(st->capacity);
+            int *t_sel = malloc(st->capacity * sizeof(int));
+            if (!t_keep || !t_sel) {
+                attn_fail = 1;
+            } else {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int t = 0; t < seq_len; t++) {
+                    size_t pos = (size_t) pos_offset + (size_t) t;
+                    const float *qrow = qfull + (size_t) t * qn;
+                    const float *iqrow = iq + (size_t) t * iqn;
+                    memset(t_keep, 0, (pos + 1u) * sizeof(uint8_t));
+                    int nsel = 0;
+                    if (attention_indexer_select(ctx, st, pos, iqrow, t_keep, t_sel, &nsel) != 0 || nsel == 0) {
+                        attn_fail = 1;
+                        continue;
+                    }
+                    float *out_flat = attnflat + (size_t) t * nout;
+                    int score_n = nsel > 2052 ? 2052 : nsel;
+                    for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
+                        const float *q = qrow + h * 512;
+                        const float *g = q + QWEN4_ATTN_HEAD_DIM;
+                        int kh = h / (QWEN4_ATTN_Q_HEADS / QWEN4_ATTN_KV_HEADS);
+                        float max_score = -INFINITY;
+                        float score_scratch[2048 + 4];
+                        for (int j = 0; j < score_n; j++) {
+                            const float *k = st->k + (size_t) t_sel[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                            score_scratch[j] = qsa_dot_256_f32(q, k) * attn_scale;
+                            if (score_scratch[j] > max_score) max_score = score_scratch[j];
+                        }
+                        float denom = 0.0f;
+                        for (int j = 0; j < score_n; j++) {
+                            score_scratch[j] = expf(score_scratch[j] - max_score);
+                            denom += score_scratch[j];
+                        }
+                        float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+                        double acc[QWEN4_ATTN_HEAD_DIM];
+                        memset(acc, 0, sizeof(acc));
+                        for (int j = 0; j < score_n; j++) {
+                            const float *v = st->v + (size_t) t_sel[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                            double weight = (double)(score_scratch[j] * inv);
+#if defined(__aarch64__)
+                            float64x2_t wv = vdupq_n_f64(weight);
+                            for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d += 2) {
+                                float64x2_t vv = vcvt_f64_f32(vld1_f32(v + d));
+                                float64x2_t sum = vaddq_f64(vld1q_f64(acc + d), vmulq_f64(vv, wv));
+                                vst1q_f64(acc + d, sum);
+                            }
+#else
+                            for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) acc[d] += weight * (double) v[d];
+#endif
+                        }
+                        for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
+                            out_flat[h * QWEN4_ATTN_HEAD_DIM + d] = (float) acc[d] * sigmoid_f32(g[d]);
+                        }
+                    }
+                }
+            }
+            free(t_keep);
+            free(t_sel);
+        }
+    } else {
+        uint8_t *keep = ctx->scratch_keep;
+        int *selected = ctx->scratch_sel;
+        for (int t = 0; t < seq_len; t++) {
+            size_t pos = (size_t) pos_offset + (size_t) t;
+            const float *qrow = qfull + (size_t) t * qn;
+            const float *iqrow = iq + (size_t) t * iqn;
+            memset(keep, 0, (pos + 1u) * sizeof(uint8_t));
+            int nsel = 0;
+            if (attention_indexer_select(ctx, st, pos, iqrow, keep, selected, &nsel) != 0 || nsel == 0) {
+                attn_fail = 1;
+                break;
+            }
+            float *out_flat = attnflat + (size_t) t * nout;
+            int score_n = nsel > 2052 ? 2052 : nsel;
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel())
 #endif
-        for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
-            const float *q = qrow + h * 512;
-            int kh = h / (QWEN4_ATTN_Q_HEADS / QWEN4_ATTN_KV_HEADS);
-            float max_score = -INFINITY;
-            float score_scratch[2048 + 4];
-            int score_n = nsel;
-            if (score_n > 2052) score_n = 2052;
-            for (int j = 0; j < score_n; j++) {
-                const float *k = st->k + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
-                /* Match ggml's F32 QK reduction (not a double accumulator). */
-                float dot = 0.0f;
-                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) dot += q[d] * k[d];
-                score_scratch[j] = dot * attn_scale;
-                if (score_scratch[j] > max_score) max_score = score_scratch[j];
-            }
-            float denom = 0.0f;
-            for (int j = 0; j < score_n; j++) {
-                score_scratch[j] = expf(score_scratch[j] - max_score);
-                denom += score_scratch[j];
-            }
-            float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
-            double acc[QWEN4_ATTN_HEAD_DIM];
-            memset(acc, 0, sizeof(acc));
-            for (int j = 0; j < score_n; j++) {
-                const float *v = st->v + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
-                double weight = (double) (score_scratch[j] * inv);
+            for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
+                const float *q = qrow + h * 512;
+                const float *g = q + QWEN4_ATTN_HEAD_DIM;
+                int kh = h / (QWEN4_ATTN_Q_HEADS / QWEN4_ATTN_KV_HEADS);
+                float max_score = -INFINITY;
+                float score_scratch[2048 + 4];
+                for (int j = 0; j < score_n; j++) {
+                    const float *k = st->k + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                    score_scratch[j] = qsa_dot_256_f32(q, k) * attn_scale;
+                    if (score_scratch[j] > max_score) max_score = score_scratch[j];
+                }
+                float denom = 0.0f;
+                for (int j = 0; j < score_n; j++) {
+                    score_scratch[j] = expf(score_scratch[j] - max_score);
+                    denom += score_scratch[j];
+                }
+                float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+                double acc[QWEN4_ATTN_HEAD_DIM];
+                memset(acc, 0, sizeof(acc));
+                for (int j = 0; j < score_n; j++) {
+                    const float *v = st->v + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                    double weight = (double)(score_scratch[j] * inv);
 #if defined(__aarch64__)
-                /* Keep the original double multiply/add semantics while doing two lanes. */
-                float64x2_t wv = vdupq_n_f64(weight);
-                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d += 2) {
-                    float64x2_t vv = vcvt_f64_f32(vld1_f32(v + d));
-                    float64x2_t sum = vaddq_f64(vld1q_f64(acc + d), vmulq_f64(vv, wv));
-                    vst1q_f64(acc + d, sum);
-                }
+                    float64x2_t wv = vdupq_n_f64(weight);
+                    for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d += 2) {
+                        float64x2_t vv = vcvt_f64_f32(vld1_f32(v + d));
+                        float64x2_t sum = vaddq_f64(vld1q_f64(acc + d), vmulq_f64(vv, wv));
+                        vst1q_f64(acc + d, sum);
+                    }
 #else
-                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
-                    acc[d] += weight * (double) v[d];
-                }
+                    for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) acc[d] += weight * (double) v[d];
 #endif
-            }
-            for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
-                out_flat[h * QWEN4_ATTN_HEAD_DIM + d] =
-                    (float) acc[d] * sigmoid_f32(gate_q[h * QWEN4_ATTN_HEAD_DIM + d]);
+                }
+                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
+                    out_flat[h * QWEN4_ATTN_HEAD_DIM + d] = (float) acc[d] * sigmoid_f32(g[d]);
+                }
             }
         }
     }
+    if (attn_fail) goto out;
 
-    if (matmul_q8_0_f32(attnflat, (const uint8_t *) ctx->output_weight, output,
-                        (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
+    if (!use_npu_qsa ||
+        npu_run_dense_q8_0(ctx->npu, ctx->block_idx * 2 + 1,
+                           attnflat, (const uint8_t *) ctx->output_weight,
+                           output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) {
+        if (matmul_q8_0_f32(attnflat, (const uint8_t *) ctx->output_weight, output,
+                            (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
+    }
     rc = 0;
 out:
-    free(qfull); free(knew); free(vnew); free(iq); free(ik); free(attnflat);
-    free(gate_q); free(keep); free(selected);
     return rc;
 }
 
 void attention_cleanup(attention_ctx *ctx) {
-    if (ctx) memset(ctx, 0, sizeof(*ctx));
+    if (!ctx) return;
+    free(ctx->scratch_qfull);
+    free(ctx->scratch_knew);
+    free(ctx->scratch_vnew);
+    free(ctx->scratch_iq);
+    free(ctx->scratch_ik);
+    free(ctx->scratch_attnflat);
+    free(ctx->scratch_keep);
+    free(ctx->scratch_sel);
+    memset(ctx, 0, sizeof(*ctx));
 }
 
 /* ============================================================================
@@ -1660,14 +1921,86 @@ void shared_expert_cleanup(shared_expert_ctx *ctx) {
  * 7. Bounded Routed Expert Projection Cache
  * ============================================================================ */
 
+static inline int expert_cache_key(int block_idx, int expert_id, int component) {
+    return (block_idx * QWEN4_N_EXPERTS + expert_id) * 3 + component;
+}
+
+static inline size_t ptr_hash_idx(uintptr_t ptr, size_t mask) {
+    uint64_t x = (uint64_t) ptr;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t) x & mask;
+}
+
+static void ptr_map_put(expert_cache_t *cache, const void *ptr, int32_t slot) {
+    if (!cache->ptr_keys || !ptr) return;
+    size_t mask = cache->ptr_cap - 1u;
+    size_t h = ptr_hash_idx((uintptr_t) ptr, mask);
+    while (cache->ptr_keys[h] != 0 && cache->ptr_keys[h] != (uintptr_t) ptr) {
+        h = (h + 1u) & mask;
+    }
+    cache->ptr_keys[h] = (uintptr_t) ptr;
+    cache->ptr_vals[h] = slot;
+}
+
+static int32_t ptr_map_get(const expert_cache_t *cache, const void *ptr) {
+    if (!cache->ptr_keys || !ptr) return -1;
+    size_t mask = cache->ptr_cap - 1u;
+    size_t h = ptr_hash_idx((uintptr_t) ptr, mask);
+    while (cache->ptr_keys[h] != 0) {
+        if (cache->ptr_keys[h] == (uintptr_t) ptr) return cache->ptr_vals[h];
+        h = (h + 1u) & mask;
+    }
+    return -1;
+}
+
+static void ptr_map_del(expert_cache_t *cache, const void *ptr) {
+    if (!cache->ptr_keys || !ptr) return;
+    size_t mask = cache->ptr_cap - 1u;
+    size_t i = ptr_hash_idx((uintptr_t) ptr, mask);
+    while (cache->ptr_keys[i] != 0) {
+        if (cache->ptr_keys[i] == (uintptr_t) ptr) break;
+        i = (i + 1u) & mask;
+    }
+    if (cache->ptr_keys[i] == 0) return;
+
+    size_t j = i;
+    for (;;) {
+        j = (j + 1u) & mask;
+        if (cache->ptr_keys[j] == 0) break;
+        size_t r = ptr_hash_idx(cache->ptr_keys[j], mask);
+        if ((i <= j) ? (i < r && r <= j) : (i < r || r <= j)) continue;
+        cache->ptr_keys[i] = cache->ptr_keys[j];
+        cache->ptr_vals[i] = cache->ptr_vals[j];
+        i = j;
+    }
+    cache->ptr_keys[i] = 0;
+    cache->ptr_vals[i] = -1;
+}
+
 int expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t max_bytes) {
     if (!cache || max_entries == 0 || max_bytes == 0 ||
         max_entries > SIZE_MAX / sizeof(cached_expert_t)) {
         return -1;
     }
     memset(cache, 0, sizeof(*cache));
-    cache->entries = calloc(max_entries, sizeof(cached_expert_t));
-    if (!cache->entries) return -1;
+    size_t pcap = 64u;
+    while (pcap < max_entries * 4u) {
+        if (pcap > SIZE_MAX / 2u) return -1;
+        pcap *= 2u;
+    }
+    cache->entries    = calloc(max_entries, sizeof(cached_expert_t));
+    cache->slot_index = malloc((size_t) QWEN4_EXPERT_KEY_SPACE * sizeof(int32_t));
+    cache->ptr_keys   = calloc(pcap, sizeof(uintptr_t));
+    cache->ptr_vals   = malloc(pcap * sizeof(int32_t));
+    if (!cache->entries || !cache->slot_index || !cache->ptr_keys || !cache->ptr_vals) {
+        expert_cache_cleanup(cache);
+        return -1;
+    }
+    for (size_t i = 0; i < (size_t) QWEN4_EXPERT_KEY_SPACE; i++) cache->slot_index[i] = -1;
+    for (size_t i = 0; i < pcap; i++) cache->ptr_vals[i] = -1;
+    cache->ptr_cap = pcap;
     cache->max_entries = max_entries;
     cache->max_bytes = max_bytes;
     return 0;
@@ -1718,16 +2051,24 @@ size_t expert_cache_evict_lru(expert_cache_t *cache) {
     }
     if (victim == SIZE_MAX) return 0; /* All entries currently pinned */
 
-    if (!cache->entries[victim].borrowed) free(cache->entries[victim].data_ptr);
-    if (cache->used_bytes >= cache->entries[victim].data_bytes)
-        cache->used_bytes -= cache->entries[victim].data_bytes;
-    else
-        cache->used_bytes = 0;
+    cached_expert_t *ve = &cache->entries[victim];
+    int vkey = expert_cache_key(ve->block_idx, ve->expert_id, ve->component);
+    cache->slot_index[vkey] = -1;
+    ptr_map_del(cache, ve->data_ptr);
 
-    for (size_t i = victim; i + 1 < cache->num_cached; i++) {
-        cache->entries[i] = cache->entries[i + 1];
+    if (!ve->borrowed) free(ve->data_ptr);
+    if (cache->used_bytes >= ve->data_bytes) cache->used_bytes -= ve->data_bytes;
+    else cache->used_bytes = 0;
+
+    size_t last = cache->num_cached - 1u;
+    if (victim != last) {
+        cache->entries[victim] = cache->entries[last];
+        cached_expert_t *me = &cache->entries[victim];
+        int mkey = expert_cache_key(me->block_idx, me->expert_id, me->component);
+        cache->slot_index[mkey] = (int32_t) victim;
+        ptr_map_put(cache, me->data_ptr, (int32_t) victim);
     }
-    memset(&cache->entries[cache->num_cached - 1], 0, sizeof(cached_expert_t));
+    memset(&cache->entries[last], 0, sizeof(cached_expert_t));
     cache->num_cached--;
     cache->evictions++;
     return 1;
@@ -1737,7 +2078,7 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
                                   int component, const uint8_t *source_data,
                                   size_t source_size, uint32_t tensor_type) {
     size_t n_blocks = 0, n_elems = 0;
-    if (!cache || !source_data) return NULL;
+    if (!cache || !source_data || !cache->slot_index) return NULL;
     if (validate_expert_request(block_idx, expert_id, component, source_size,
                                 tensor_type, &n_blocks, &n_elems) != 0) {
         return NULL;
@@ -1746,18 +2087,17 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     if (need_bytes > cache->max_bytes) return NULL;
 
     cache->access_counter++;
-
-    for (size_t i = 0; i < cache->num_cached; i++) {
-        cached_expert_t *e = &cache->entries[i];
-        if (e->block_idx == block_idx && e->expert_id == expert_id && e->component == component) {
-            if (e->tensor_type != tensor_type || e->num_elements != n_elems) return NULL;
-            e->last_access = cache->access_counter;
-            e->access_count++;
-            if (e->access_count >= 2) e->is_hot = 1;
-            e->pin_count++;
-            cache->cache_hits++;
-            return e->data_ptr;
-        }
+    const int key = expert_cache_key(block_idx, expert_id, component);
+    const int32_t hit_idx = cache->slot_index[key];
+    if (hit_idx >= 0) {
+        cached_expert_t *e = &cache->entries[hit_idx];
+        if (e->tensor_type != tensor_type || e->num_elements != n_elems) return NULL;
+        e->last_access = cache->access_counter;
+        e->access_count++;
+        if (e->access_count >= 2) e->is_hot = 1;
+        e->pin_count++;
+        cache->cache_hits++;
+        return e->data_ptr;
     }
 
     cache->cache_misses++;
@@ -1777,7 +2117,8 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
         return NULL;
     }
 
-    cached_expert_t *slot = &cache->entries[cache->num_cached];
+    size_t idx = cache->num_cached;
+    cached_expert_t *slot = &cache->entries[idx];
     memset(slot, 0, sizeof(*slot));
     slot->block_idx = block_idx;
     slot->expert_id = expert_id;
@@ -1791,6 +2132,8 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     slot->data_bytes = need_bytes;
     slot->num_elements = n_elems;
 
+    cache->slot_index[key] = (int32_t) idx;
+    ptr_map_put(cache, buf, (int32_t) idx);
     cache->num_cached++;
     cache->used_bytes += need_bytes;
     return buf;
@@ -1800,46 +2143,67 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
                                         int component, const uint8_t *source_data,
                                         size_t source_size, uint32_t tensor_type) {
     size_t dummy_blocks = 0, dummy_elems = 0;
-    if (!cache || !source_data || validate_expert_request(block_idx, expert_id, component,
-                                                          source_size, tensor_type,
-                                                          &dummy_blocks, &dummy_elems) != 0 ||
+    if (!cache || !source_data || !cache->slot_index ||
+        validate_expert_request(block_idx, expert_id, component,
+                                source_size, tensor_type,
+                                &dummy_blocks, &dummy_elems) != 0 ||
         source_size > cache->max_bytes) return NULL;
     cache->access_counter++;
-    for (size_t i = 0; i < cache->num_cached; i++) {
-        cached_expert_t *e = &cache->entries[i];
-        if (e->block_idx == block_idx && e->expert_id == expert_id && e->component == component) {
-            if (e->tensor_type != tensor_type || e->data_bytes != source_size) return NULL;
-            e->last_access = cache->access_counter; e->access_count++; e->pin_count++;
-            if (e->access_count >= 2) e->is_hot = 1;
-            cache->cache_hits++;
-            return (const uint8_t *) e->data_ptr;
-        }
+    const int key = expert_cache_key(block_idx, expert_id, component);
+    const int32_t hit_idx = cache->slot_index[key];
+    if (hit_idx >= 0) {
+        cached_expert_t *e = &cache->entries[hit_idx];
+        if (e->tensor_type != tensor_type || e->data_bytes != source_size) return NULL;
+        e->last_access = cache->access_counter;
+        e->access_count++;
+        e->pin_count++;
+        if (e->access_count >= 2) e->is_hot = 1;
+        cache->cache_hits++;
+        return (const uint8_t *) e->data_ptr;
     }
+
     cache->cache_misses++;
     while (cache->num_cached >= cache->max_entries || cache->used_bytes + source_size > cache->max_bytes) {
         if (expert_cache_evict_lru(cache) == 0) return NULL;
     }
     uint8_t *buf = (uint8_t *) source_data;
-    cached_expert_t *e = &cache->entries[cache->num_cached];
+    size_t idx = cache->num_cached;
+    cached_expert_t *e = &cache->entries[idx];
     memset(e, 0, sizeof(*e));
     e->block_idx = block_idx; e->expert_id = expert_id; e->component = component;
     e->tensor_type = tensor_type; e->last_access = cache->access_counter;
     e->access_count = 1; e->pin_count = 1; e->data_ptr = (float *) buf;
     e->data_bytes = source_size; e->num_elements = source_size; e->borrowed = 1;
-    cache->num_cached++; cache->used_bytes += source_size;
+
+    cache->slot_index[key] = (int32_t) idx;
+    ptr_map_put(cache, buf, (int32_t) idx);
+    cache->num_cached++;
+    cache->used_bytes += source_size;
     return buf;
+}
+
+int expert_cache_release_key(expert_cache_t *cache, int block_idx, int expert_id, int component) {
+    if (!cache || !cache->slot_index || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS ||
+        expert_id < 0 || expert_id >= QWEN4_N_EXPERTS || component < 0 || component >= 3) {
+        return -1;
+    }
+    int32_t idx = cache->slot_index[expert_cache_key(block_idx, expert_id, component)];
+    if (idx < 0 || (size_t) idx >= cache->num_cached || cache->entries[idx].pin_count <= 0)
+        return -1;
+    cache->entries[idx].pin_count--;
+    return 0;
 }
 
 int expert_cache_release(expert_cache_t *cache, const void *data_ptr) {
     if (!cache || !data_ptr) return -1;
-    for (size_t i = 0; i < cache->num_cached; i++) {
-        if ((const void *) cache->entries[i].data_ptr == data_ptr) {
-            if (cache->entries[i].pin_count <= 0) return -1;
-            cache->entries[i].pin_count--;
-            return 0;
-        }
+    int32_t idx = ptr_map_get(cache, data_ptr);
+    if (idx < 0 || (size_t) idx >= cache->num_cached ||
+        (const void *) cache->entries[idx].data_ptr != data_ptr ||
+        cache->entries[idx].pin_count <= 0) {
+        return -1;
     }
-    return -1;
+    cache->entries[idx].pin_count--;
+    return 0;
 }
 
 void expert_cache_print_stats(const expert_cache_t *cache) {
@@ -1856,9 +2220,14 @@ void expert_cache_print_stats(const expert_cache_t *cache) {
 
 void expert_cache_cleanup(expert_cache_t *cache) {
     if (!cache) return;
-    for (size_t i = 0; i < cache->num_cached; i++) {
-        if (!cache->entries[i].borrowed) free(cache->entries[i].data_ptr);
+    if (cache->entries) {
+        for (size_t i = 0; i < cache->num_cached; i++) {
+            if (!cache->entries[i].borrowed) free(cache->entries[i].data_ptr);
+        }
     }
     free(cache->entries);
+    free(cache->slot_index);
+    free(cache->ptr_keys);
+    free(cache->ptr_vals);
     memset(cache, 0, sizeof(*cache));
 }

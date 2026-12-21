@@ -97,6 +97,8 @@ int zhouyi_close(zhouyi_dev *dev);
 
 int zhouyi_req_buf(zhouyi_dev *dev, zhouyi_buf *buf, size_t nbytes, int data_type);
 int zhouyi_free_buf(zhouyi_dev *dev, zhouyi_buf *buf);
+int zhouyi_cache_invalidate(zhouyi_dev *dev, const zhouyi_buf *buf);
+int zhouyi_cache_flush(zhouyi_dev *dev, const zhouyi_buf *buf);
 
 /* Checked ASID0-relative device address conversion: verifies [pa, pa + map_bytes) fits < 0xC0000000. */
 int zhouyi_dev_addr_checked(const zhouyi_dev *dev, const zhouyi_buf *buf, uint32_t *out_addr);

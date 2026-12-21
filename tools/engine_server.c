@@ -751,7 +751,13 @@ static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids
     }
     if (ethink && ethink->type == J_BOOL) {
         if (!ethink->bval) effort = "off";
-        else if (!effort || strcmp(effort, "off") == 0) effort = "high";
+        else if (!effort || strcmp(effort, "off") == 0 || strcmp(effort, "none") == 0) effort = "high";
+    }
+    if (effort) {
+        if (strcmp(effort, "none") == 0) effort = "off";
+        else if (strcmp(effort, "minimal") == 0) effort = "low";
+        else if (strcmp(effort, "medium") == 0) effort = "high";
+        else if (strcmp(effort, "max") == 0) effort = "xhigh";
     }
     if (!effort || (strcmp(effort, "off") != 0 && strcmp(effort, "low") != 0 &&
                     strcmp(effort, "high") != 0 && strcmp(effort, "xhigh") != 0)) {
@@ -999,9 +1005,12 @@ static size_t incomplete_utf8_tail(const char *buf, size_t len) {
 typedef struct {
     const qwen_tokenizer    *tok;
     const qwen4_special_ids *sp;
+    const qwen4_session     *sess;
     int                      is_chat;
     int                      stream;
     int                      timings_per_token;
+    int                      in_generation;
+    int                      sent_prompt_timings;
     int                      raw_reasoning_inline;
     int                      thinking_budget;
     int                      think_tokens_used;
@@ -1039,6 +1048,77 @@ static double srv_now_ms(void) {
     return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec * 1e-6;
 }
 
+static void append_timings_fields(jbuf *b,
+                                  size_t cache_n, size_t prompt_n, double prompt_ms,
+                                  int predicted_n, int decode_steps, double predicted_ms,
+                                  uint64_t draft_offered, uint64_t draft_accepted) {
+    const double prompt_per_tok = (prompt_n > 0 && prompt_ms > 0.0)
+                                ? prompt_ms / (double) prompt_n : 0.0;
+    const double prompt_tps     = (prompt_n > 0 && prompt_ms > 0.0)
+                                ? (double) prompt_n * 1000.0 / prompt_ms : 0.0;
+    /* Note: Llama Chat Web UI computes generation tok/s directly as `(predicted_n / predicted_ms) * 1000`.
+     * When `predicted_n >= 2`, `decode_steps = predicted_n - 1` tokens were decoded post-prefill in
+     * `predicted_ms`; scaling `ui_pred_ms = predicted_ms * predicted_n / decode_steps` makes the UI's
+     * `(predicted_n / ui_pred_ms) * 1000` equal the exact true decode tok/s (`decode_steps / predicted_ms * 1000`)
+     * even on short 2..6-token replies! */
+    double ui_pred_ms = predicted_ms;
+    double pred_per_tok = 0.0;
+    double pred_tps = 0.0;
+    if (decode_steps > 0 && predicted_ms > 0.0) {
+        pred_per_tok = predicted_ms / (double) decode_steps;
+        pred_tps     = (double) decode_steps * 1000.0 / predicted_ms;
+        ui_pred_ms   = pred_per_tok * (double) predicted_n;
+    } else if (predicted_n == 1 && prompt_per_tok > 0.0) {
+        pred_per_tok = prompt_per_tok;
+        pred_tps     = prompt_tps;
+        ui_pred_ms   = prompt_per_tok;
+    }
+    jbuf_printf(b,
+                ",\"timings\":{\"cache_n\":%zu,\"prompt_n\":%zu,\"prompt_ms\":%.3f,"
+                "\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.3f,"
+                "\"predicted_n\":%d,\"predicted_ms\":%.3f,"
+                "\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.3f",
+                cache_n, prompt_n, prompt_ms, prompt_per_tok, prompt_tps,
+                predicted_n, ui_pred_ms, pred_per_tok, pred_tps);
+    if (draft_offered > 0) {
+        jbuf_printf(b, ",\"draft_n\":%" PRIu64 ",\"draft_n_accepted\":%" PRIu64,
+                    draft_offered, draft_accepted);
+    }
+    jbuf_append_str(b, "}");
+}
+
+static void on_server_prefill_progress(size_t total_tokens, size_t cached_tokens,
+                                       size_t processed_tokens, double elapsed_ms,
+                                       void *user_data) {
+    stream_gen_state *st = (stream_gen_state *) user_data;
+    if (!st || !st->stream || st->send_failed) return;
+    jbuf chunk;
+    jbuf_init(&chunk);
+    jbuf_printf(&chunk,
+                "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                st->req_id,
+                st->is_chat ? "chat.completion.chunk" : "text_completion",
+                st->created_ts);
+    jbuf_append_json_str(&chunk, st->model_name);
+    if (st->is_chat) {
+        jbuf_append_str(&chunk, ",\"choices\":[{\"index\":0,\"delta\":{");
+        if (!st->sent_role) {
+            jbuf_append_str(&chunk, "\"role\":\"assistant\"");
+            st->sent_role = 1;
+        }
+        jbuf_append_str(&chunk, "},\"finish_reason\":null}]");
+    } else {
+        jbuf_append_str(&chunk, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":null}]");
+    }
+    jbuf_printf(&chunk,
+                ",\"prompt_progress\":{\"total\":%zu,\"cache\":%zu,\"processed\":%zu,\"time_ms\":%.0f}}\n\n",
+                total_tokens, cached_tokens, processed_tokens, elapsed_ms);
+    if (!chunk.data || send_all(st->client_fd, chunk.data, chunk.len) != 0) {
+        st->send_failed = 1;
+    }
+    jbuf_free(&chunk);
+}
+
 static int sse_send_chat_delta(stream_gen_state *st, const char *field_name,
                                const char *text, size_t text_len) {
     jbuf chunk;
@@ -1061,13 +1141,19 @@ static int sse_send_chat_delta(stream_gen_state *st, const char *field_name,
         jbuf_append_json_str_n(&chunk, text, text_len);
     }
     jbuf_append_str(&chunk, "},\"finish_reason\":null}]");
-    if (st->timings_per_token && st->tokens_emitted > 1 && st->t_gen_start_ms > 0.0) {
-        double elapsed = srv_now_ms() - st->t_gen_start_ms;
-        int pred_n = st->tokens_emitted - 1;
-        double tps = elapsed > 0.0 ? (double) pred_n * 1000.0 / elapsed : 0.0;
-        jbuf_printf(&chunk,
-                    ",\"timings\":{\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_second\":%.3f}",
-                    pred_n, elapsed, tps);
+    if (st->timings_per_token && st->in_generation && st->sess && st->sess->live_batch_rem == 0) {
+        if (st->sess->live_decode_tokens > 0 || !st->sent_prompt_timings) {
+            append_timings_fields(&chunk,
+                                  st->sess->live_cached_tokens,
+                                  st->sess->live_prompt_tokens,
+                                  st->sess->live_prefill_ms,
+                                  st->sess->live_decode_tokens > 0 ? st->sess->live_generated : 0,
+                                  st->sess->live_decode_tokens,
+                                  st->sess->live_decode_ms,
+                                  st->sess->live_draft_offered,
+                                  st->sess->live_draft_accepted);
+            st->sent_prompt_timings = 1;
+        }
     }
     jbuf_append_str(&chunk, "}\n\n");
     int rc = chunk.data ? send_all(st->client_fd, chunk.data, chunk.len) : -1;
@@ -1152,7 +1238,14 @@ static int flush_safe_content(stream_gen_state *st, int force_all) {
 static int on_server_token(int token_id, int index, void *user_data) {
     stream_gen_state *st = (stream_gen_state *) user_data;
     if (st->send_failed) return 1;
-    if (index == 0) st->t_gen_start_ms = srv_now_ms();
+    st->in_generation = 1;
+    if (index == 0) {
+        st->t_gen_start_ms = srv_now_ms();
+        /* Immediately publish prompt reading stats when prefill finishes! */
+        if (st->stream && st->is_chat && st->timings_per_token && !st->sent_prompt_timings) {
+            if (sse_send_chat_delta(st, NULL, NULL, 0) != 0) return 1;
+        }
+    }
     st->tokens_emitted = index + 1;
 
     if (st->is_chat) {
@@ -1312,6 +1405,7 @@ typedef struct {
     int                mtp_draft_max;
     qwen4_ngram_config ngram_cfg;
     uint64_t           req_seq;
+    char               active_req_id[64];
     assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS];
     int                reply_cache_next;
 } server_ctx;
@@ -1354,28 +1448,21 @@ static void record_reply_cache(server_ctx *srv, int includes_think_end,
 }
 
 static void append_usage_and_timings(jbuf *b, const qwen4_generate_result *gres) {
-    const double prompt_tps = gres->prefill_ms > 0.0
-                            ? (double) gres->evaluated_prompt_tokens * 1000.0 / gres->prefill_ms : 0.0;
-    const double pred_tps   = gres->decode_ms > 0.0 && gres->decode_tokens > 0
-                            ? (double) gres->decode_tokens * 1000.0 / gres->decode_ms : 0.0;
     jbuf_printf(b,
         ",\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
-        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
-        "\"timings\":{\"cache_n\":%zu,\"prompt_n\":%zu,\"prompt_ms\":%.3f,"
-        "\"prompt_per_second\":%.3f,\"predicted_n\":%d,\"predicted_ms\":%.3f,"
-        "\"predicted_per_second\":%.3f,\"target_passes\":%" PRIu64 ","
-        "\"ngram_offered\":%" PRIu64 ",\"ngram_accepted\":%" PRIu64 ","
-        "\"mtp_offered\":%" PRIu64 ",\"mtp_accepted\":%" PRIu64 ","
-        "\"zero_replay_rejects\":%" PRIu64 ",\"engram_hits\":%" PRIu64 "}",
+        "\"prompt_tokens_details\":{\"cached_tokens\":%zu}}",
         gres->prompt_tokens, gres->generated_tokens,
         gres->prompt_tokens + (size_t) gres->generated_tokens,
-        gres->cached_tokens,
-        gres->cached_tokens, gres->evaluated_prompt_tokens, gres->prefill_ms,
-        prompt_tps, gres->decode_tokens, gres->decode_ms,
-        pred_tps, gres->target_passes,
-        gres->ngram_offered, gres->ngram_accepted,
-        gres->mtp_offered, gres->mtp_accepted,
-        gres->zero_replay_rejects, gres->engram_hits_delta);
+        gres->cached_tokens);
+    append_timings_fields(b,
+                          gres->cached_tokens,
+                          gres->evaluated_prompt_tokens,
+                          gres->prefill_ms,
+                          gres->generated_tokens,
+                          gres->decode_tokens,
+                          gres->decode_ms,
+                          gres->ngram_offered + gres->mtp_offered,
+                          gres->ngram_accepted + gres->mtp_accepted);
 }
 
 static void parse_stop_sequences(const jval *req, stream_gen_state *st) {
@@ -1501,6 +1588,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     memset(&st, 0, sizeof(st));
     st.tok                  = &srv->tokenizer;
     st.sp                   = &srv->sp;
+    st.sess                 = &srv->session;
     st.is_chat              = is_chat;
     st.stream               = stream;
     st.timings_per_token    = timings_per_token;
@@ -1512,6 +1600,12 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     st.created_ts           = (long) time(NULL);
     st.in_think             = starts_in_think;
     parse_stop_sequences(req, &st);
+
+    snprintf(srv->active_req_id, sizeof(srv->active_req_id), "%s", req_id);
+    srv->session.end_think_id       = srv->sp.id_think_end;
+    srv->session.force_end_think    = 0;
+    srv->session.on_prefill_progress = stream ? on_server_prefill_progress : NULL;
+    srv->session.prefill_cb_user     = stream ? &st : NULL;
 
     if (stream) {
         const char *sse_hdr =
@@ -1548,7 +1642,11 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
                            gen_ids, gres.generated_tokens, srv->tokenizer.eos_id);
     }
     free(gen_ids);
-    srv->is_processing = 0;
+    srv->session.on_prefill_progress = NULL;
+    srv->session.prefill_cb_user     = NULL;
+    srv->active_req_id[0]            = '\0';
+    st.in_generation                 = 0;
+    srv->is_processing               = 0;
     pthread_mutex_unlock(&srv->infer_lock);
     if (gen_rc != 0 && !st.send_failed) {
         if (!stream) {
@@ -1735,7 +1833,8 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         jbuf_append_json_str(&b, "");
     }
     jbuf_append_str(&b,
-        ",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"off\",\"low\",\"high\",\"xhigh\"],"
+        ",\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"high\",\"xhigh\"],"
+        "\"reasoning_effort_rejected\":[\"minimal\",\"medium\",\"max\"],"
         "\"supports_object_arguments\":true,\"supports_parallel_tool_calls\":true,"
         "\"supports_preserve_reasoning\":true,\"supports_reasoning_effort\":true,"
         "\"supports_string_content\":true,\"supports_system_role\":true,"
@@ -1828,14 +1927,20 @@ static void handle_health(const server_ctx *srv, int client_fd) {
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_printf(&b,
                 ",\"webui\":%s,\"mtp_ready\":%s,\"ngram_enabled\":%s,\"ngram_rank\":%s,"
-                "\"ngram_adaptive\":%s,\"npu_prefill\":%s,\"cached_tokens\":%zu,"
-                "\"engram_hits\":%" PRIu64 ",\"engram_misses\":%" PRIu64 "}",
+                "\"ngram_adaptive\":%s,\"npu_prefill\":%s,\"npu_dense_jobs\":%" PRIu64 ","
+                "\"npu_moe_jobs\":%" PRIu64 ",\"npu_routed_rows\":%" PRIu64 ","
+                "\"cached_tokens\":%zu,\"engram_hits\":%" PRIu64 ",\"engram_misses\":%" PRIu64 "}",
                 srv->webui_enabled ? "true" : "false",
                 (srv->enable_mtp && srv->mtp_ready) ? "true" : "false",
                 srv->enable_ngram ? "true" : "false",
                 srv->ngram_cfg.rank ? "true" : "false",
                 srv->ngram_cfg.adaptive ? "true" : "false",
                 srv->npu_ready ? "true" : "false",
+                srv->npu_ready ? srv->npu_prefill.completed_dense_jobs : (uint64_t) 0,
+                srv->npu_ready ? (srv->npu_prefill.completed_gate_jobs +
+                                  srv->npu_prefill.completed_up_jobs +
+                                  srv->npu_prefill.completed_down_jobs) : (uint64_t) 0,
+                srv->npu_ready ? srv->npu_prefill.routed_npu_rows : (uint64_t) 0,
                 srv->session.n_cached, eh, em);
     if (b.data) send_json_response(client_fd, 200, "OK", b.data, b.len);
     jbuf_free(&b);
@@ -1877,6 +1982,7 @@ static void handle_slots(const server_ctx *srv, int client_fd) {
                 "\"ngram_offered\":%" PRIu64 ",\"ngram_accepted\":%" PRIu64 ","
                 "\"mtp_offered\":%" PRIu64 ",\"mtp_accepted\":%" PRIu64 ","
                 "\"engram_hits\":%" PRIu64 ",\"engram_misses\":%" PRIu64 ","
+                "\"npu_dense_jobs\":%" PRIu64 ",\"npu_moe_jobs\":%" PRIu64 ",\"npu_routed_rows\":%" PRIu64 ","
                 "\"expert_cache_hits\":%" PRIu64 ",\"expert_cache_misses\":%" PRIu64 "}}]",
                 srv->req_seq, srv->session.capacity,
                 srv->is_processing ? "true" : "false",
@@ -1894,6 +2000,11 @@ static void handle_slots(const server_ctx *srv, int client_fd) {
                 srv->session.total_ngram_offered, srv->session.total_ngram_accepted,
                 srv->session.total_mtp_offered, srv->session.total_mtp_accepted,
                 eh, em,
+                srv->npu_ready ? srv->npu_prefill.completed_dense_jobs : (uint64_t) 0,
+                srv->npu_ready ? (srv->npu_prefill.completed_gate_jobs +
+                                  srv->npu_prefill.completed_up_jobs +
+                                  srv->npu_prefill.completed_down_jobs) : (uint64_t) 0,
+                srv->npu_ready ? srv->npu_prefill.routed_npu_rows : (uint64_t) 0,
                 srv->engine.expert_cache.cache_hits, srv->engine.expert_cache.cache_misses);
     if (b.data) send_json_response(client_fd, 200, "OK", b.data, b.len);
     jbuf_free(&b);
@@ -2238,7 +2349,18 @@ static void handle_client(server_ctx *srv, int client_fd) {
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/streams/lookup") == 0) {
         send_json_response(client_fd, 200, "OK", "[]", 2);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions/control") == 0) {
-        send_json_response(client_fd, 200, "OK", "{\"ok\":true}", 11);
+        jval *creq = json_parse(body ? body : "", content_len);
+        const char *cact = creq ? jobj_str(creq, "action") : NULL;
+        const char *cid  = creq ? jobj_str(creq, "id") : NULL;
+        int matched = 0;
+        if (cact && strcmp(cact, "reasoning_end") == 0 && cid && cid[0] &&
+            srv->is_processing && strcmp(srv->active_req_id, cid) == 0) {
+            __atomic_store_n(&srv->session.force_end_think, 1, __ATOMIC_SEQ_CST);
+            matched = 1;
+        }
+        jval_free(creq);
+        const char *cresp = matched ? "{\"success\":true}" : "{\"success\":false}";
+        send_json_response(client_fd, 200, "OK", cresp, strlen(cresp));
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/tokenize") == 0 || strcmp(path, "/v1/tokenize") == 0)) {
         handle_tokenize(srv, client_fd, body ? body : "", content_len);
@@ -2322,7 +2444,7 @@ int main(int argc, char **argv) {
 
     if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", "8", 0);
     if (!getenv("OMP_DYNAMIC")) setenv("OMP_DYNAMIC", "false", 0);
-    if (!getenv("OMP_WAIT_POLICY")) setenv("OMP_WAIT_POLICY", "active", 0);
+    if (!getenv("GOMP_SPINCOUNT")) setenv("GOMP_SPINCOUNT", "30000", 0);
     if (pin_a720() != 0) {
         fprintf(stderr, "engine_server: warning: could not pin to A720 CPUs: %s\n", strerror(errno));
     }
@@ -2331,13 +2453,13 @@ int main(int argc, char **argv) {
     int port = 9932;
     const char *api_key = NULL;
     const char *model_id = "qwen4-35b-a3b";
-    const char *default_effort = "off";
+    const char *default_effort = "high";
     const char *mtp_model = NULL;
     const char *spec_type = NULL;
     const char *webui_arg = NULL;
     int enable_webui = 1;
     int ui_agent = 1;
-    int use_npu = 0;
+    int use_npu = (getenv("QWEN4_NO_NPU") == NULL);
     int ngram_n = 6;
     int ngram_m = 127;
     int ngram_adaptive = 1;
@@ -2386,6 +2508,8 @@ int main(int argc, char **argv) {
             mtp_draft_max = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
+        } else if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) {
+            use_npu = 0;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "engine_server: unknown option '%s'\n", argv[i]);
             return 2;

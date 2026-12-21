@@ -19,6 +19,8 @@
 #include <stdint.h>
 #include "gguf.h"
 
+struct prefill_ctx;
+
 #define QWEN4_N_BLOCKS    40
 #define QWEN4_N_EMBD      2048
 #define QWEN4_HC_STREAMS  4
@@ -153,6 +155,7 @@ typedef struct {
     float       *verify_conv;       /* [verify_cap * 8192] */
     float       *verify_gates;      /* [verify_cap * 32] */
     float       *verify_betas;      /* [verify_cap * 32] */
+    struct prefill_ctx *npu;
 } ssm_ctx;
 
 typedef struct {
@@ -196,6 +199,19 @@ typedef struct {
     int          indexer_heads;
     int          indexer_dim;
     int          indexer_kpool;
+    struct prefill_ctx *npu;
+
+    /* Persistent scratch buffers (zero heap allocations during decode & MTP!) */
+    size_t   scratch_seq_cap;
+    size_t   scratch_kv_cap;
+    float   *scratch_qfull;
+    float   *scratch_knew;
+    float   *scratch_vnew;
+    float   *scratch_iq;
+    float   *scratch_ik;
+    float   *scratch_attnflat;
+    uint8_t *scratch_keep;
+    int     *scratch_sel;
 } attention_ctx;
 
 #define QWEN4_ATTN_Q_HEADS        16
@@ -289,6 +305,8 @@ typedef struct {
     int      borrowed;       /* 1 when data_ptr is an mmap-backed source, not heap-owned */
 } cached_expert_t;
 
+#define QWEN4_EXPERT_KEY_SPACE (QWEN4_N_BLOCKS * QWEN4_N_EXPERTS * 3)
+
 typedef struct {
     size_t           max_entries;
     size_t           max_bytes;
@@ -296,6 +314,10 @@ typedef struct {
     size_t           used_bytes;
     uint64_t         access_counter;
     cached_expert_t *entries;
+    int32_t         *slot_index;    /* [QWEN4_EXPERT_KEY_SPACE] -> index in entries or -1 */
+    uintptr_t       *ptr_keys;      /* [ptr_cap] open-addressed data_ptr -> slot map */
+    int32_t         *ptr_vals;      /* [ptr_cap] */
+    size_t           ptr_cap;
     uint64_t         cache_hits;
     uint64_t         cache_misses;
     uint64_t         evictions;
@@ -309,6 +331,7 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
                                         int component, const uint8_t *source_data,
                                         size_t source_size, uint32_t tensor_type);
 int          expert_cache_release(expert_cache_t *cache, const void *data_ptr);
+int          expert_cache_release_key(expert_cache_t *cache, int block_idx, int expert_id, int component);
 size_t       expert_cache_evict_lru(expert_cache_t *cache);
 void         expert_cache_print_stats(const expert_cache_t *cache);
 void         expert_cache_cleanup(expert_cache_t *cache);

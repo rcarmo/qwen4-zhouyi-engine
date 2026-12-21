@@ -251,6 +251,34 @@ int zhouyi_free_buf(zhouyi_dev *dev, zhouyi_buf *buf) {
     return 0;
 }
 
+int zhouyi_cache_invalidate(zhouyi_dev *dev, const zhouyi_buf *buf) {
+    if (!dev || !buf || dev->fd < 0 || buf->pa == 0 || buf->map_bytes == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const zhouyi_ops *ops = dev->ops ? dev->ops : &DEFAULT_OPS;
+    struct aipu_buf_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.pa = buf->pa;
+    desc.dev_offset = buf->dev_offset;
+    desc.bytes = buf->map_bytes;
+    return ops->ioctl_fn(dev->fd, AIPU_IOCTL_BUF_CACHE_INVALID, &desc);
+}
+
+int zhouyi_cache_flush(zhouyi_dev *dev, const zhouyi_buf *buf) {
+    if (!dev || !buf || dev->fd < 0 || buf->pa == 0 || buf->map_bytes == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const zhouyi_ops *ops = dev->ops ? dev->ops : &DEFAULT_OPS;
+    struct aipu_buf_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.pa = buf->pa;
+    desc.dev_offset = buf->dev_offset;
+    desc.bytes = buf->map_bytes;
+    return ops->ioctl_fn(dev->fd, AIPU_IOCTL_BUF_CACHE_FLUSH, &desc);
+}
+
 int zhouyi_pin_job_buf(zhouyi_dev *dev, zhouyi_buf *buf) {
     if (!dev || !buf || buf->map_bytes == 0) {
         errno = EINVAL;
@@ -408,6 +436,12 @@ int zhouyi_submit(zhouyi_dev *dev, zhouyi_job *job, uint64_t head_pa,
     jd.first_task_tcb_pa = first_task_pa;
     jd.last_task_tcb_pa = last_task_pa;
     jd.tail_tcb_pa = last_task_pa;
+#if defined(__aarch64__)
+    /* Drain Cortex-A720 write-combining gathering buffers before NPU DMA reads TCBs/A/B/C! */
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
     if (ops->ioctl_fn(dev->fd, AIPU_IOCTL_SCHEDULE_JOB, &jd) != 0) {
         zhouyi_unpin_all_if_idle(dev);
         return -1;
@@ -456,7 +490,7 @@ int zhouyi_wait(zhouyi_dev *dev, zhouyi_job *job, double timeout_s) {
     struct aipu_job_status_query q;
     memset(&q, 0, sizeof(q));
     q.max_cnt = QUERY_SLOTS;
-    q.of_this_thread = 1;
+    q.of_this_thread = 0;
     q.status = st;
     double t0 = now_s();
     for (;;) {
@@ -484,6 +518,11 @@ int zhouyi_wait(zhouyi_dev *dev, zhouyi_job *job, double timeout_s) {
                 return -1;
             }
             job->state = ZHOUYI_JOB_COMPLETED;
+#if defined(__aarch64__)
+            __asm__ volatile("dsb sy" ::: "memory");
+#else
+            __sync_synchronize();
+#endif
             zhouyi_unpin_all_if_idle(dev);
             return 0;
         }

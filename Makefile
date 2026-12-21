@@ -1,11 +1,14 @@
 SHELL := /bin/bash
 CC ?= cc
 AIPU_INCLUDE ?= /usr/src/aipu-6.2.0-1/armchina-npu/include
-ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16 -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16 -mtune=cortex-a720' || printf '%s' '-march=native')
-CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -I$(AIPU_INCLUDE)
+ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720' || printf '%s' '-march=native')
+AIPU_INC_FLAG := $(shell [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
+CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc $(AIPU_INC_FLAG)
 LDLIBS := -lm -fopenmp -pthread
 
-PROJECT_TMP_ROOT ?= $(shell source /home/me/llama-cpp/tools/local/env.sh && printf '%s' "$$PROJECT_TMP_ROOT")
+ENV_SH := /home/me/llama-cpp/tools/local/env.sh
+RUN_ENV := if [ -f "$(ENV_SH)" ]; then source "$(ENV_SH)"; fi
+PROJECT_TMP_ROOT ?= $(shell $(RUN_ENV); printf '%s' "$${PROJECT_TMP_ROOT:-$${TMPDIR:-/tmp}}")
 BUILD ?= $(PROJECT_TMP_ROOT)/build/zhouyi-engine
 OBJDIR := $(BUILD)/obj
 
@@ -14,7 +17,7 @@ SHARD1 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf
 SHARD2 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf
 SHARD3 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
 
-CORE_SRCS := src/zhouyi.c src/npu_prefill.c src/gguf.c src/quant.c src/quant_sve.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c
+CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/gguf.c src/quant.c src/quant_sve.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c
 CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS))
 
 BINS := \
@@ -64,24 +67,28 @@ $(BUILD) $(OBJDIR):
 
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 check-offline: $(BUILD)/check_cpu
-	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/check_cpu"
+	$(RUN_ENV); "$(BUILD)/check_cpu"
 
 # Offline 3-shard checkpoint validation (read-only mmap, NEVER opens /dev/aipu)
 check-shards: $(BUILD)/check_cpu $(BUILD)/gguf_inspect
-	source /home/me/llama-cpp/tools/local/env.sh && \
+	$(RUN_ENV); \
 		"$(BUILD)/gguf_inspect" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)" --layer 36 && \
 		"$(BUILD)/check_cpu" --shards "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
 
 # Opt-in live hardware targets — run ONLY when authorized and service is confirmed inactive
 hw-m1: $(BUILD)/m1_devtest
-	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/m1_devtest" /dev/aipu
+	$(RUN_ENV); "$(BUILD)/m1_devtest" /dev/aipu
 
 hw-m2-replay: $(BUILD)/m2_replay
 	@test -n "$(DUMP_DIR)" || { echo "Usage: make hw-m2-replay DUMP_DIR=<capture-dir>" >&2; exit 2; }
-	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
+	$(RUN_ENV); "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
 
 hw-prefill: $(BUILD)/npu_prefill_test
-	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/npu_prefill_test" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+	$(RUN_ENV); "$(BUILD)/npu_prefill_test" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+
+# Bun-only offline verification of vendored UI assets and license notices.
+check-webui:
+	bun tools/webui_notices.ts --check
 
 clean:
 	@case "$(BUILD)" in \
@@ -91,4 +98,4 @@ clean:
 
 -include $(OBJDIR)/*.d
 
-.PHONY: all check-offline check-shards hw-m1 hw-m2-replay hw-prefill clean
+.PHONY: all check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill clean
