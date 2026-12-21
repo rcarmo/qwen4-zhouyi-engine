@@ -227,8 +227,21 @@ int npu_job_load_pinned_q4m(npu_job_ctx *ctx, const char *asset_dir) {
 
     uint8_t *blob = NULL, *desc = NULL;
     size_t blob_len = 0, desc_len = 0;
-    if (read_whole_file(blob_path, &blob, &blob_len) != 0 ||
-        read_whole_file(desc_path, &desc, &desc_len) != 0) {
+    if ((read_whole_file(blob_path, &blob, &blob_len) != 0 ||
+         read_whole_file(desc_path, &desc, &desc_len) != 0) &&
+        dir[0] != '/') {
+        free(blob); free(desc); blob = desc = NULL;
+        if (snprintf(blob_path, sizeof(blob_path), "/home/me/projects/qwen4-zhouyi-engine/%s/blob.bin", dir) < (int) sizeof(blob_path) &&
+            snprintf(desc_path, sizeof(desc_path), "/home/me/projects/qwen4-zhouyi-engine/%s/desc.bin", dir) < (int) sizeof(desc_path)) {
+            if (read_whole_file(blob_path, &blob, &blob_len) != 0 ||
+                read_whole_file(desc_path, &desc, &desc_len) != 0) {
+                free(blob); free(desc);
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+    } else if (!blob || !desc) {
         free(blob); free(desc);
         return -1;
     }

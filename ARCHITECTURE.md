@@ -7,24 +7,24 @@ For current task status, gates, and next steps, read [`plan.md`](plan.md).
 
 ## 1. Repository Layout (Consolidated)
 
-All runtime C sources live flat under `src/` (6 modules). All build outputs go to `$PROJECT_TMP_ROOT/build/zhouyi-engine` (never inside this folder).
+All runtime C sources live flat under `src/` (8 modules). All build outputs go to `$PROJECT_TMP_ROOT/build/zhouyi-engine` (never inside this folder).
 
 | Path | Role | Current Status |
 |---|---|---|
-| `src/zhouyi.{h,c}` | `/dev/aipu` v3 ioctl layer: `QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, checked ASID0 addresses, 128-B TCB chain builder, job submit/wait, quarantine & buffer pinning, mockable ops table | Implemented (needs compile + `check-offline` run) |
-| `src/npu_prefill.{h,c}` | 13-task `q4m` down-projection launch planner (`4/4/4/1` groups), pinned `blob.bin` + `desc.bin` loader, Q4_K down staging; routed MoE prefill hook | Q4_K down plan implemented; `TODO(A3)` for Q2_K gate/up NPU path & FP16 A/C tile pack/unpack |
-| `src/gguf.{h,c}` | GGUF v3 mmap reader, canonical GGML type table, `general.alignment`, `dims[0]` row-major byte sizing, KV queries, 3-shard `gguf_model_set` lookup | Implemented (needs compile + `check-shards` run) |
-| `src/quant.{h,c}` | IEEE-754 FP16/BF16, `q4k_pack_expert` (`q4m`), Q4_K / Q2_K / Q8_0 / IQ4_NL dequantizers, reference `matmul_f32` / `matmul_q8_0_f32` / `matmul_bf16_f32` | Implemented; `TODO(D1)` for A720 SVE2/NEON fast paths |
-| `src/layers.{h,c}` | 4-stream Hyper-Connections (`hc_ctx`), Top-8 Softmax Router, Sigmoid-Gated Shared Expert, Bounded Pinned Expert Cache; stubs for PLE, Gated Delta-Net, QSA | HC, Router, Shared Expert, Cache implemented; **`TODO(C1)`** on `ple_run`, `ssm_run`, `attention_run` |
-| `src/engine.{h,c}` | 40-block Qwen4-35B-A3B session (`forward_pass_ctx`), token embedding (`2176` B stride), 4-stream loop, output HC + 248,320-logit LM head | Implemented around `C1` mixer calls |
-| `tools/check_cpu.c` | Offline test runner (`make check-offline` / `make check-shards`): mocked `A1` driver tests, `A3` plan check, `B2` numeric probes, `C2/C3` router & cache tests, 3-shard checks | Implemented; `TODO(D2)` for ggml/llama.cpp golden fixtures |
-| `tools/gguf_inspect.c` | Multi-shard GGUF directory, span, and layer inspector (`--full`, `--layer N`, `--tensor NAME`) | Implemented |
-| `tools/m4_pack.c` | Offline byte-exact Q4_K -> `q4m` weight packer verifier | Implemented |
-| `tools/m1_devtest.c` | Opt-in hardware `/dev/aipu` allocation round-trip smoke test (`make hw-m1`) | Implemented (opt-in hardware only) |
-| `tools/m2_replay.c` | `--offline-check <dir>` TCB/manifest verifier + opt-in poisoned-C hardware replay (`make hw-m2-replay`) | Implemented; `TODO(A2)` for scaled-input pass & independent float64 dot check |
-| `tools/engine_main.c` | Engine CLI (`--check-model <s1> <s2> <s3>`); target for full text generation CLI | `TODO(D1)` for BPE tokenizer + prefill/decode loop |
-| `tools/m2_dump.py`, `m2_manifest_bin.py`, `gguf_census.py` | Offline capture & GGUF census scripts (run with `/usr/bin/python3` 3.13 when using staged worker numpy) | Implemented |
-| `assets/q4m_24x512x2048/` | Pinned Zhouyi v3 `q4m` GEMM blob (`blob.bin`), DMA descriptor (`desc.bin`), reference TCB chain (`tcbs_reference.bin`), `SHA256SUMS` | Pinned from tinygrad `35d7790` |
+| `src/zhouyi.{h,c}` | `/dev/aipu` v3 ioctl layer: `QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, checked ASID0 addresses, 128-B TCB chain builder, job submit/wait, quarantine & buffer pinning, mockable ops table | Verified (`make check-offline`, `make hw-m1`) |
+| `src/npu_prefill.{h,c}` | 13-task `q4m` Q4_K down + `gemm_f16` Q2_K gate/up launch planner (`4/4/4/1` groups), pinned `blob.bin` + `desc.bin` loader, bounded panel cache; routed MoE prefill hook | Verified (`14.361 ms` warm vs `60.253 ms` CPU) |
+| `src/gguf.{h,c}` | GGUF v3 `MAP_SHARED` mmap reader, canonical GGML type table, `general.alignment`, `dims[0]` row-major byte sizing, KV queries, 3-shard `gguf_model_set` lookup | Verified (`make check-shards`, ASan/UBSan) |
+| `src/quant.{h,c}`, `src/quant_sve.c` | Armv9.2 Cortex-A720 SVE2/NEON `4x2`/`4x1` multi-row & single-row kernels, hardware `FCVT` FP16/BF16, `q4k_pack_expert` (`q4m`), Q4_K / Q2_K / Q8_0 / IQ4_NL primitives | Verified (`9.55 tok/s` target-only, `22.49 tok/s` CPU prefill) |
+| `src/tokenizer.{h,c}` | Standalone GPT-2/Qwen4 BPE tokenizer (`parse_special=false` anti-injection + special-token ID lookup) | Verified (`check_cpu` roundtrip & llama.cpp parity) |
+| `src/layers.{h,c}` | 4-stream Hyper-Connections, Block-1 PLE + 4-way **Engram** `(key_normed, value)` cache, 30x head-outer L2-resident Gated Delta-Net, 10x 8-thread QSA + Indexer, Top-8 Router, Shared Expert, Bounded Expert Cache | Verified (bit-exact batch/incremental & golden parity) |
+| `src/engine.{h,c}` | 40-block Qwen4-35B-A3B session, 4-tile `MUL_MAT_ID` MoE batching, hybrid GDN/PLE/MTP checkpoints, and matmul-free partial-accept fast-forward | Verified (zero target replays) |
+| `src/speculative.{h,c}` | MTP (`blk.40` NextN sidecar sharing trunk `token_embd`/`output` pages) + Ranked Adaptive N-Gram (`6/127`, `8/12/31/63/127` ladder) + multi-checkpoint prefix cache (`qwen4_session`) | Verified (`13.30–14.03 tok/s`, 100% greedy parity) |
+| `tools/engine_main.c` | Standalone CLI (`--check-model`, `--prompt`, `--prompt-file`, `--npu`, `--mtp-model`, `--spec-type ngram-simple,draft-mtp`) | Verified |
+| `tools/engine_server.c` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server (`0.0.0.0:9932`) serving the vendored Llama Chat Web UI (`/`, `/props`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/slots`, `/tools`, `/tokenize`) | Verified over LAN TCP |
+| `webui/` | Vendored Llama Chat Web UI (`1cca1774b`, build `13144`) + 214 pre-compressed `_gzip/` assets (`PROVENANCE.md`) | Verified (71 linked assets + SPA + ETag 304) |
+| `tools/check_cpu.c` | Offline & 3-shard test runner (`make check-offline` / `make check-shards`, ASan/UBSan clean) | Verified |
+| `tools/gguf_inspect.c`, `m4_pack.c`, `m1_devtest.c`, `m2_replay.c`, `npu_prefill_test.c` | Inspector, packer verifier, and opt-in Zhouyi `/dev/aipu` hardware targets | Verified |
+| `assets/q4m_24x512x2048/`, `assets/gemm_f16_24x2048x512/` | Pinned Zhouyi v3 `q4m` and `gemm_f16` blobs (`blob.bin`), DMA descriptors (`desc.bin`), `SHA256SUMS` | Pinned from tinygrad `35d7790` |
 
 ---
 

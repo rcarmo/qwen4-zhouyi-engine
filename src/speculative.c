@@ -1212,6 +1212,9 @@ int qwen4_session_generate(qwen4_session *sess,
         }
         memcpy(sess->tokens + base_pos, verify_batch, n_commit * sizeof(int));
         sess->n_cached = base_pos + n_commit;
+        if (params->use_prefix_cache && (base_pos / 64u) != (sess->n_cached / 64u)) {
+            session_save_checkpoint(sess);
+        }
 
         /* Emit the accepted draft tokens + `next_tok`, honoring callbacks and `max_tokens` */
         int committed_out = 0;

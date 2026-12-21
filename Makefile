@@ -3,7 +3,7 @@ CC ?= cc
 AIPU_INCLUDE ?= /usr/src/aipu-6.2.0-1/armchina-npu/include
 ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16 -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16 -mtune=cortex-a720' || printf '%s' '-march=native')
 CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -I$(AIPU_INCLUDE)
-LDLIBS := -lm -fopenmp
+LDLIBS := -lm -fopenmp -pthread
 
 PROJECT_TMP_ROOT ?= $(shell source /home/me/llama-cpp/tools/local/env.sh && printf '%s' "$$PROJECT_TMP_ROOT")
 BUILD ?= $(PROJECT_TMP_ROOT)/build/zhouyi-engine
@@ -24,7 +24,8 @@ BINS := \
 	$(BUILD)/m1_devtest \
 	$(BUILD)/m2_replay \
 	$(BUILD)/npu_prefill_test \
-	$(BUILD)/engine_main
+	$(BUILD)/engine_main \
+	$(BUILD)/engine_server
 
 all: $(BINS)
 
@@ -38,6 +39,9 @@ $(BUILD)/check_cpu: $(OBJDIR)/check_cpu.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/engine_main: $(OBJDIR)/engine_main.tool.o $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/engine_server: $(OBJDIR)/engine_server.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o | $(BUILD)

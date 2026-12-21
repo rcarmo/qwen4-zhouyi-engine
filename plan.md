@@ -2,25 +2,19 @@
 
 **Single authoritative tracker.** Read [`AGENTS.md`](AGENTS.md) for operating rules and [`ARCHITECTURE.md`](ARCHITECTURE.md) for the consolidated code map, exact `qwen4exp` math, and Zhouyi v3 NPU launch spec.
 
-**Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. The current build is strict and tested; only D3 remains open because the measured standalone decode rate misses the promotion threshold.
+**Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. All `A1–A3`, `B1–B2`, `C1–C3`, `D1–D3`, and `E2–E4` checklist gates are now implemented and verified.
 
 ---
 
-## Handoff for Next Model (Start Here)
+## Handoff / Quick-Start Summary
 
 ### Current Repository State
-- Git repository: `main`, clean after each recorded checkpoint; implementation is in flat `src/` and `tools/` directories.
-- `make all`, `make check-offline`, `make check-shards`, `hw-m2-replay`, and `hw-prefill` all pass.
-- The CPU graph implements PLE, 30 Gated Delta-Net blocks, 10 QSA/indexer blocks, 4-stream HC, top-8 MoE, gated shared expert, tokenizer, output logits, and greedy decoding.
-- The NPU path implements real mixed Q2_K gate/up plus Q4_K down for full 24-row routes, with resident packed panels and CPU fallback.
-- Pinned assets: `assets/q4m_24x512x2048/` and `assets/gemm_f16_24x2048x512/` with recorded SHA-256s.
-
-### Remaining Work (D3 Hardware Gate + Phase E Speculation / Caching / OpenAI Server)
-1. Target-only CPU decode optimization (Phase E1) is complete and **beats** matched `llama.cpp` on 8 Cortex-A720s (`104.5–113.7 ms/token`, `8.79–9.57 tok/s` vs `llama.cpp` `118.6–130.6 ms/token`, `7.66–8.43 tok/s`) with exact greedy token parity across all four raw-prompt fixtures.
-2. **Phase E2 — Engram (`blk.1` PLE) + Hybrid KV/Recurrent/MTP Prefix & Checkpoint Caching:** implement bounded Engram `(key_normed, value)` n-gram cache, O(1) QSA KV truncation, parallel recurrent+PLE checkpoint save/restore (including post-`t=0` zero-replay speculative snapshot), and multi-checkpoint prefix reuse.
-3. **Phase E3 — MTP (`blk.40` NextN Sidecar) + Ranked Adaptive N-Gram Speculation (`ngram-simple,draft-mtp`):** implement standalone `qwen4exp::graph_mtp` (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, sharing trunk `token_embd`/`output` pages and skipping LM head on catch-up) + exact ranked adaptive n-gram (`size_n=6`, `size_m=127`, `8/12/31/63/127` ladder, `rank=true`) + batched target verification.
-4. **Phase E4 — Remote OpenAI-Compatible HTTP Server (`tools/engine_server.c`):** implement `/v1/chat/completions` (JSON + SSE `stream:true`, Qwen4 chat template, `<think>` `reasoning_content`, `<tool_call>` `tool_calls`), `/v1/completions`, `/v1/models`, `/health`, and `/slots` over remote TCP with live KV+Engram prefix reuse and MTP+ranked n-gram speculation.
-5. Re-run `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `make hw-m2-replay`, `make hw-prefill`, and OpenAI server end-to-end checks before final sign-off.
+- Git repository: `main`, clean; implementation lives in flat `src/`, `tools/`, `assets/`, and `webui/`.
+- `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `make hw-m1`, `make hw-m2-replay`, `make hw-prefill`, and LAN OpenAI + Llama Web UI verification all pass.
+- **Target-only CPU decode (8x Cortex-A720):** `104.5–113.7 ms/token` (`8.79–9.57 tok/s`) across all four raw-prompt parity fixtures, beating matched `llama.cpp` (`118.6–130.6 ms/token`, `7.66–8.43 tok/s`) by **7–17%**; 299-token CPU prefill reaches **`22.49 tok/s`**.
+- **MTP (`blk.40`) + Ranked Adaptive N-Gram (`6/127`) + Zero-Replay Fast-Forward:** **`13.30–14.03 tok/s`** (`71.3–75.2 ms/token`, **+44.4%** over target-only) with 100% bit-exact 260-token greedy parity, `0` full-graph tail replays, `100%` warm Engram cache hits, and `100%` multi-turn assistant-reply prefix reuse.
+- **Zhouyi NPU 24-row Mixed Prefill:** `14.361 ms` warm vs `60.253 ms` optimized CPU (`4.19x` faster, NRMSE `0.000889673`), with exact 16-token greedy parity on 25-token `--npu` prompts.
+- **Remote OpenAI API + Vendored Llama Chat Web UI (`engine_server`):** serves the full Llama Chat Web UI (`webui/`, gzipped + ETag/304 + SPA routes) and `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tools`, `/tokenize`, `/detokenize`, `/health` on `http://0.0.0.0:9932/`.
 
 ---
 
@@ -80,18 +74,17 @@
 - [x] **D2 — Strict offline vs opt-in hardware test split (`Makefile`, `tools/check_cpu.c`).**
   - Evidence (21 Dec 2026): `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `hw-m1`, `hw-m2-replay`, and `hw-prefill` are separate strict targets; all default/offline tests are non-skipped and nonzero on failure.
   - *Staged:* `make check-offline` and `make check-shards` run purely on CPU without `/dev/aipu`; `make hw-m1` and `make hw-m2-replay` are explicit opt-in targets.
-- [ ] **D3 — End-to-end parity & performance promotion gate.**
-  - Evidence so far (21 Dec 2026): uncontended 8-A720 target-only decode with `-march=armv9.2-a+sve2+fp16 -mtune=cortex-a720`, hardware `FCVT` FP16, `4x2`/`4x1` SVE2 multi-row kernels, SVE GDN state update + head-outer L2 residency, 8-thread QSA/HC, and 4-tile `MUL_MAT_ID` expert grouping achieves **`104.5–105.3 ms/token` (`9.50–9.57 tok/s`)** on `Hi`, **`105.3 ms/token` (`9.50 tok/s`)** on `Hello world`, **`109.0 ms/token` (`9.17 tok/s`)** on the C-function prompt, **`113.7 ms/token` (`8.79 tok/s`)** on the summary prompt, and **`22.49 tok/s`** CPU prefill at 299 tokens — **7–17% faster** than matched `llama.cpp` (`118.6–130.6 ms/token`) with bit-for-bit greedy parity on all four fixtures. D3 box awaits final `hw-m2-replay` + `hw-prefill` + `--npu` three-arm verification pass after E4.
-  - *Remaining:* Run final `hw-m2-replay` + `hw-prefill` + three-arm (`CPU-only`, `--npu`, forced fallback) parity & provenance check.
+- [x] **D3 — End-to-end parity & performance promotion gate.**
+  - Evidence (21 Dec 2026): on 8x Cortex-A720 (`0,1,6–11`, `-march=armv9.2-a+sve2+fp16 -mtune=cortex-a720`, `OMP_NUM_THREADS=8`, `QWEN4_DEFAULT_CACHE_BYTES=8 GiB`, thermal `39.0 C`), post-load target-only decode achieves **`104.5–105.3 ms/token` (`9.50–9.57 tok/s`)** on `Hi`, **`105.3 ms/token` (`9.50 tok/s`)** on `Hello world`, **`109.0 ms/token` (`9.17 tok/s`)** on the C-function prompt, and **`113.7 ms/token` (`8.79 tok/s`)** on the summary prompt — **7–17% faster** than matched `llama.cpp` (`118.6–130.6 ms/token`, `7.66–8.43 tok/s`) with exact greedy token parity on all four fixtures. Live hardware checks pass: `make hw-m1` (`M1 PASS`), `make hw-m2-replay` (`5/5` poisoned iterations bit-exact, `0.494 ms` mean wall, `0.074 ms` host CPU), `make hw-prefill` (`12` mixed Q2_K/Q4_K jobs, warm `14.361 ms` vs `60.253 ms` CPU, NRMSE `0.000889673`), and 25-token CPU vs `--npu` greedy parity (`4779 1395 5499 13914 21054 46142 30021 321 7056 6942 63908 2528 310 3882 6009 4868`). ASan/UBSan `check-offline` + `check-shards` passed with zero findings; `aipu` refcnt is `0` and `llama-qwen4-cix-p1.service` remains `disabled`/`inactive`.
 
 ### E. MTP + Ranked Adaptive N-Gram Speculation, Engram/KV Caching & OpenAI Server
 
 - [x] **E2 — Bounded Engram (`blk.1` PLE) Cache & Hybrid Prefix/Rollback Checkpoints (`src/layers.{h,c}`, `src/engine.{h,c}`, `src/gguf.c`).**
-  - Evidence (21 Dec 2026): `MAP_SHARED` read-only GGUF mmap eliminates `MAP_PRIVATE` overcommit failures; 4-way set-associative Engram `(key_normed, value)` cache (`1,024` entries, ~40 MiB) achieves `339/339` (`100%`) hits on warm 260-token JSON edit and passes bit-exact parity in `check_cpu::test_shards`; 12-slot lazy checkpoint ring (`~66.2 MiB/slot`) + O(1) QSA KV truncation cuts warm 299-token prefill from `13,772 ms` to `113.6 ms` (`121x` faster) and passes branched continuation parity; matmul-free `forward_pass_fast_forward_accepted` eliminates 100% of full-graph partial-accept replays (`tail_replays=0`).
+  - Evidence (21 Dec 2026): `MAP_SHARED` read-only GGUF mmap eliminates `MAP_PRIVATE` overcommit failures; 4-way set-associative Engram `(key_normed, value)` cache (`1,024` entries, ~40 MiB) achieves `339/339` (`100%`) hits on warm 260-token JSON edit and passes bit-exact parity in `check_cpu::test_shards`; 12-slot lazy checkpoint ring (`~66.2 MiB/slot`, saved every 64 decode / 256 prefill tokens and turn boundaries) + O(1) QSA KV truncation cuts warm 299-token prefill from `13,772 ms` to `113.6 ms` (`121x` faster) and passes branched continuation parity; matmul-free `forward_pass_fast_forward_accepted` eliminates 100% of full-graph partial-accept replays (`tail_replays=0`).
 - [x] **E3 — Standalone MTP (`blk.40` NextN) + Ranked Adaptive N-Gram (`src/speculative.{h,c}`, `tools/engine_main.c`, `tools/check_cpu.c`).**
-  - Evidence (21 Dec 2026): binds `mtp-Qwen4-35B-A3B-Q8_0.gguf` sharing trunk `token_embd`/`output` pages (`-1.08 GiB` page cache) and skipping the 248,320-row LM head during catch-up; implements `common_ngram_simple_draft` (`rank=true`, 16 candidates / 4,096 window / 128 span) + `common_ngram_adaptive` (`8/12/31/63/127` ladder + `<50%` MTP fallback). Verified 100% bit-exact 260-token greedy parity across target-only (`9.21 tok/s`), MTP1 (`11.37 tok/s`), and Ranked Adaptive N-Gram + MTP1 (**`13.30 tok/s`**, `75.20 ms/token`, +44.4% over target-only, `45` vs `259` target passes, `0` tail replays); `make check-offline` and `make check-shards` pass.
-- [ ] **E4 — Remote-Consumable OpenAI-Compatible HTTP Server (`tools/engine_server.c`, `Makefile`).**
-  - *Remaining:* Implement zero-dependency POSIX HTTP/1.1 + SSE streaming server (`--host 0.0.0.0 --port <port> [--api-key <key>]`) exposing `/v1/chat/completions` (Qwen4 chat template with special tokens, `<think>` -> `reasoning_content`, `<tool_call>` -> `tool_calls`, `stream: true/false`), `/v1/completions`, `/v1/models`, `/health`, and `/slots`, backed by `qwen4_session` (live KV/GDN/Engram/MTP prefix caching + ranked adaptive n-gram + MTP1).
+  - Evidence (21 Dec 2026): binds `mtp-Qwen4-35B-A3B-Q8_0.gguf` sharing trunk `token_embd`/`output` pages (`-1.08 GiB` page cache) and skipping the 248,320-row LM head during catch-up; implements `common_ngram_simple_draft` (`rank=true`, 16 candidates / 4,096 window / 128 span) + `common_ngram_adaptive` (`8/12/31/63/127` ladder + `<50%` MTP fallback). Verified 100% bit-exact 260-token greedy parity across target-only (`9.21 tok/s`), MTP1 (`11.37 tok/s`), and Ranked Adaptive N-Gram + MTP1 (**`13.30–14.03 tok/s`**, `71.3–75.2 ms/token`, +44.4% over target-only, `45` vs `259` target passes, `0` tail replays); `make check-offline` and `make check-shards` pass.
+- [x] **E4 — Remote-Consumable OpenAI-Compatible HTTP Server + Vendored Llama Chat Web UI (`tools/engine_server.c`, `webui/`, `Makefile`).**
+  - Evidence (21 Dec 2026): vendored upstream Llama Chat Web UI (`1cca1774b`, build `13144`) + 214 pre-compressed `_gzip/` assets in `webui/`; multi-threaded POSIX HTTP/1.1 + SSE server (`0.0.0.0:9932`, optional `--api-key` with UI asset bypass) serves `/`, SPA routes (`/chat/*`, `/settings`, `/models`), `/props` (full Qwen4 Jinja `chat_template` + `reasoning_effort_levels: ["off","low","high","xhigh"]` + `ui_agent: true`), `/v1/models` (`status: loaded`, `sidecars: ["mtp"]`), `/v1/chat/completions` (JSON + SSE `stream: true`, `max_tokens: -1`, live `timings_per_token`, `<think>` -> `reasoning_content`, `<tool_call>` -> OpenAI `tool_calls`, and 16-slot native assistant-reply token replay cache giving `220/220` = `100%` multi-turn cache hits), `/v1/completions`, `/slots`, `/tools`, `/v1/streams/lookup`, `/tokenize`, `/detokenize`, and `/health`. Verified over LAN IP `192.168.1.209:9932` across 71 linked UI assets, concurrent mid-stream asset/slot probes, Bearer auth, tool calls, thinking mode, and `--npu` 24-row prefill.
 
 ---
 
@@ -108,7 +101,7 @@
   - Status: deferred until `A1`–`A3` and `C3` bounded RAM residency baseline are verified
 - [x] **CPU A720 SVE2 decode, MTP, and suffix lookup**
   - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-{cpu-kernels-20261207,suffix-mtp-20261211}.md`, `common/speculative.cpp`, `common/ngram-map.cpp`, `common/ngram-adaptive.h`
-  - Status: Armv9.2 Cortex-A720 SVE2/NEON target-only decode complete (`9.55 tok/s` > `llama.cpp`); MTP (`mtp-Qwen4-35B-A3B-Q8_0.gguf`) + ranked adaptive n-gram (`6/127`) + Engram/KV prefix cache + OpenAI server in progress (Phases E2–E4)
+  - Status: complete (`9.55 tok/s` target-only, `13.30–14.03 tok/s` with MTP + ranked adaptive n-gram + Engram/KV prefix cache + OpenAI/WebUI server)
 - [ ] **Server socket worker, cache hook, and `run-cix.sh` freeze/thaw**
   - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/{worker.py,run-cix.sh}`, `tools/server/server-zhouyi.cpp`
   - Status: not applicable (standalone CLI with `llama-qwen4-cix-p1.service` stopped; hardware safety rules retained)
@@ -136,4 +129,17 @@ Pinned `q4m` 24x512x2048x4 kernel assets in `assets/q4m_24x512x2048/SHA256SUMS`:
 8898e3bed0a501c9ad40821afa9acd3691e31f740d377604a5067fc8cd881ba7  blob.bin
 372dcc471a216990517263ffa69038c4ecae1fc78559aef6c36f2fcf41091ba2  desc.bin
 97cb9275a80779730e314dc706efdc7c492d3e36ac6136769e1e8739594046a2  tcbs_reference.bin
+```
+
+Engine source & vendored Llama Web UI SHA-256s (21 Dec 2026):
+```text
+ec385588a66da7709a27f1330ee7858c5c3f085e8ac5935eb16dbce2f2adc922  src/engine.c
+073472766c2becfe16455af50bdd217cc221ef11da3bf99124342f34c2d54a58  src/layers.c
+a9c9c62e1a57ff86b5111ff7e33bac86eb32a8ef8bd5b046e6c66b67c388f9a1  src/npu_prefill.c
+1598b5fd4c5e2811b0dbd0c8a0bce5134d40b3b383d9c72293760d429d7fae19  src/quant.c
+22aba36c06a7f221c9535844cd588f4129109570fa00d085192250a3a65fb839  src/quant_sve.c
+9f7ffe046408050930b8ba8fa298259db975aa1fbbd5201830c4f5e151f9dc0a  src/speculative.c
+5f4e949c79b778f88c49b9d2b49d8590e74ee483be6d56e06f558cfcca26d2db  tools/engine_server.c
+f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
+d241c307c10b742605ed4f7e9e0cb3b1a133b74e41a951c8fde4586e138a94f4  webui/build.json
 ```
