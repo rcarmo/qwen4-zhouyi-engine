@@ -112,8 +112,11 @@ void forward_pass_reset(forward_pass_ctx *ctx) {
 
 void forward_pass_cleanup(forward_pass_ctx *ctx) {
     if (!ctx) return;
+    hc_cleanup(&ctx->output_hc);
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         ple_cleanup(&ctx->blocks[b].ple);
+        hc_cleanup(&ctx->blocks[b].hc_attn);
+        hc_cleanup(&ctx->blocks[b].hc_ffn);
         attention_cleanup(&ctx->blocks[b].qsa);
         ssm_cleanup(&ctx->blocks[b].ssm);
         expert_router_cleanup(&ctx->blocks[b].router);
@@ -138,22 +141,37 @@ int engine_embed_token(const forward_pass_ctx *ctx, int token_id, float *out_emb
     return q8_dequant(row_ptr, out_embd_2048, (size_t) ctx->hidden_dim);
 }
 
-static int run_packed_expert(const uint8_t *x_q8k,
-                             const uint8_t *gw, const uint8_t *uw,
-                             const uint8_t *dw, float *out_2048) {
-    float gate_out[QWEN4_FFN_EXP];
-    float up_out[QWEN4_FFN_EXP];
-    float act[QWEN4_FFN_EXP];
-    if (!gw || !uw || !dw) return -1;
-    if (matmul_q2k_q8k_prequant(x_q8k, gw, gate_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
-        matmul_q2k_q8k_prequant(x_q8k, uw, up_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) return -1;
-    for (int i = 0; i < QWEN4_FFN_EXP; i++) {
+static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
+                                  const uint8_t *gw, const uint8_t *uw,
+                                  const uint8_t *dw, float *out_rows) {
+    float gate_stack[8 * QWEN4_FFN_EXP];
+    float up_stack[8 * QWEN4_FFN_EXP];
+    float act_stack[8 * QWEN4_FFN_EXP];
+    float *gate_out = cnt <= 8 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float *up_out   = cnt <= 8 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float *act      = cnt <= 8 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    int rc = -1;
+    if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
+    if (matmul_q2k_q8k_prequant(x_q8k, gw, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
+        matmul_q2k_q8k_prequant(x_q8k, uw, up_out,   cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
+    for (size_t i = 0; i < cnt * QWEN4_FFN_EXP; i++) {
         float g = gate_out[i];
         act[i] = (g / (1.0f + expf(-g))) * up_out[i];
     }
-    if (matmul_q4k_q8k(act, dw, out_2048, 1, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) return -1;
-    for (int d = 0; d < QWEN4_N_EMBD; d++) if (!isfinite(out_2048[d])) return -1;
-    return 0;
+    if (matmul_q4k_q8k(act, dw, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
+    for (size_t d = 0; d < cnt * QWEN4_N_EMBD; d++) if (!isfinite(out_rows[d])) goto out;
+    rc = 0;
+out:
+    if (gate_out != gate_stack) free(gate_out);
+    if (up_out   != up_stack)   free(up_out);
+    if (act      != act_stack)  free(act);
+    return rc;
+}
+
+static int run_packed_expert(const uint8_t *x_q8k,
+                             const uint8_t *gw, const uint8_t *uw,
+                             const uint8_t *dw, float *out_2048) {
+    return run_packed_expert_rows(x_q8k, 1, gw, uw, dw, out_2048);
 }
 
 int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
@@ -164,10 +182,14 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     /* Full 24-row routes use the mixed Q2_K/Q4_K Zhouyi path; all other routes, missing
      * devices, and quarantined jobs continue on the verified CPU graph below. */
     const qwen4_block_ctx *blk = &ctx->blocks[block_idx];
-    float *scores  = malloc(n_rows * QWEN4_N_EXPERTS * sizeof(float));
-    int   *sel_ids = malloc(n_rows * QWEN4_TOP_K * sizeof(int));
-    float *sel_w   = malloc(n_rows * QWEN4_TOP_K * sizeof(float));
-    float *sh_out  = malloc(n_rows * QWEN4_N_EMBD * sizeof(float));
+    float scores_stack[QWEN4_N_EXPERTS];
+    int   sel_ids_stack[QWEN4_TOP_K];
+    float sel_w_stack[QWEN4_TOP_K];
+    float sh_out_stack[QWEN4_N_EMBD];
+    float *scores  = n_rows == 1 ? scores_stack  : malloc(n_rows * QWEN4_N_EXPERTS * sizeof(float));
+    int   *sel_ids = n_rows == 1 ? sel_ids_stack : malloc(n_rows * QWEN4_TOP_K * sizeof(int));
+    float *sel_w   = n_rows == 1 ? sel_w_stack   : malloc(n_rows * QWEN4_TOP_K * sizeof(float));
+    float *sh_out  = n_rows == 1 ? sh_out_stack  : malloc(n_rows * QWEN4_N_EMBD * sizeof(float));
     int rc = -1;
 
     if (!scores || !sel_ids || !sel_w || !sh_out) goto cleanup;
@@ -190,6 +212,132 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         /* Device missing, quarantined, short batches, or a contained job failure all fall
          * through to the already-verified CPU Q2_K/Q4_K graph. */
+    }
+
+    /* Multi-row MUL_MAT_ID expert grouping: stream each unique selected expert once across
+     * all routed batch rows (critical for speculative verification & prompt prefill). */
+    if (n_rows > 1) {
+        size_t counts[QWEN4_N_EXPERTS];
+        memset(counts, 0, sizeof(counts));
+        const size_t total_assign = n_rows * QWEN4_TOP_K;
+        for (size_t i = 0; i < total_assign; i++) counts[sel_ids[i]]++;
+
+        int active_eids[QWEN4_N_EXPERTS];
+        int eid_to_u[QWEN4_N_EXPERTS];
+        size_t exp_offs[QWEN4_N_EXPERTS + 1];
+        size_t n_active = 0;
+        exp_offs[0] = 0;
+        for (int e = 0; e < QWEN4_N_EXPERTS; e++) {
+            if (counts[e] > 0) {
+                eid_to_u[e] = (int) n_active;
+                active_eids[n_active] = e;
+                exp_offs[n_active + 1] = exp_offs[n_active] + counts[e];
+                n_active++;
+            } else {
+                eid_to_u[e] = -1;
+            }
+        }
+        const size_t per_exp_bytes = 2u * GATE_UP_EXPERT_BYTES + DOWN_EXPERT_BYTES;
+        if (n_active * 3u <= ctx->expert_cache.max_entries &&
+            n_active <= ctx->expert_cache.max_bytes / per_exp_bytes) {
+            const size_t q8k_row = (QWEN4_N_EMBD / 256u) * 292u;
+            uint8_t *all_q8k = malloc(n_rows * q8k_row);
+            size_t *assign_tok = malloc(total_assign * sizeof(size_t));
+            int *assign_slot = malloc(total_assign * sizeof(int));
+            float *all_exp_out = malloc(total_assign * QWEN4_N_EMBD * sizeof(float));
+            const uint8_t *agw[QWEN4_N_EXPERTS], *auw[QWEN4_N_EXPERTS], *adw[QWEN4_N_EXPERTS];
+            memset(agw, 0, sizeof(agw));
+            memset(auw, 0, sizeof(auw));
+            memset(adw, 0, sizeof(adw));
+
+            if (!all_q8k || !assign_tok || !assign_slot || !all_exp_out) {
+                free(all_q8k); free(assign_tok); free(assign_slot); free(all_exp_out);
+                goto cleanup;
+            }
+            for (size_t t = 0; t < n_rows; t++) {
+                q8k_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8k + t * q8k_row, QWEN4_N_EMBD);
+            }
+            size_t cur_pos[QWEN4_N_EXPERTS];
+            memcpy(cur_pos, exp_offs, n_active * sizeof(size_t));
+            for (size_t t = 0; t < n_rows; t++) {
+                for (int k = 0; k < QWEN4_TOP_K; k++) {
+                    int u = eid_to_u[sel_ids[t * QWEN4_TOP_K + k]];
+                    size_t p = cur_pos[u]++;
+                    assign_tok[p] = t;
+                    assign_slot[p] = k;
+                }
+            }
+            int acq_ok = 1;
+            for (size_t u = 0; u < n_active; u++) {
+                int eid = active_eids[u];
+                agw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
+                    blk->gate_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                auw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
+                    blk->up_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                adw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
+                    blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
+                if (!agw[u] || !auw[u] || !adw[u]) { acq_ok = 0; break; }
+            }
+            int any_fail = !acq_ok;
+            if (acq_ok) {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(dynamic, 1) reduction(|:any_fail)
+#endif
+                for (size_t u = 0; u < n_active; u++) {
+                    size_t off = exp_offs[u];
+                    size_t cnt = exp_offs[u + 1] - off;
+                    uint8_t sub_stack[8 * ((QWEN4_N_EMBD / 256u) * 292u)];
+                    float out_stack[8 * QWEN4_N_EMBD];
+                    uint8_t *sub_q8k = cnt <= 8 ? sub_stack : malloc(cnt * q8k_row);
+                    float *sub_out = cnt <= 8 ? out_stack : malloc(cnt * QWEN4_N_EMBD * sizeof(float));
+                    if (!sub_q8k || !sub_out) {
+                        if (sub_q8k != sub_stack) free(sub_q8k);
+                        if (sub_out != out_stack) free(sub_out);
+                        any_fail = 1;
+                        continue;
+                    }
+                    for (size_t r = 0; r < cnt; r++) {
+                        memcpy(sub_q8k + r * q8k_row,
+                               all_q8k + assign_tok[off + r] * q8k_row, q8k_row);
+                    }
+                    if (run_packed_expert_rows(sub_q8k, cnt, agw[u], auw[u], adw[u], sub_out) != 0) {
+                        any_fail = 1;
+                    } else {
+                        for (size_t r = 0; r < cnt; r++) {
+                            size_t dst_slot = assign_tok[off + r] * QWEN4_TOP_K + (size_t) assign_slot[off + r];
+                            memcpy(all_exp_out + dst_slot * QWEN4_N_EMBD,
+                                   sub_out + r * QWEN4_N_EMBD, QWEN4_N_EMBD * sizeof(float));
+                        }
+                    }
+                    if (sub_q8k != sub_stack) free(sub_q8k);
+                    if (sub_out != out_stack) free(sub_out);
+                }
+            }
+            for (size_t u = 0; u < n_active; u++) {
+                if (adw[u]) expert_cache_release(&ctx->expert_cache, adw[u]);
+                if (auw[u]) expert_cache_release(&ctx->expert_cache, auw[u]);
+                if (agw[u]) expert_cache_release(&ctx->expert_cache, agw[u]);
+            }
+            if (!any_fail) {
+                memcpy(ffn_out, sh_out, n_rows * QWEN4_N_EMBD * sizeof(float));
+                for (size_t t = 0; t < n_rows; t++) {
+                    float *dst = ffn_out + t * QWEN4_N_EMBD;
+                    for (int k = 0; k < QWEN4_TOP_K; k++) {
+                        float w = sel_w[t * QWEN4_TOP_K + k];
+                        const float *eo = all_exp_out + (t * QWEN4_TOP_K + (size_t) k) * QWEN4_N_EMBD;
+                        for (int d = 0; d < QWEN4_N_EMBD; d++) {
+                            dst[d] += w * eo[d];
+                            if (!isfinite(dst[d])) { any_fail = 1; break; }
+                        }
+                        if (any_fail) break;
+                    }
+                    if (any_fail) break;
+                }
+            }
+            free(all_q8k); free(assign_tok); free(assign_slot); free(all_exp_out);
+            if (!any_fail) rc = 0;
+            goto cleanup;
+        }
     }
 
     float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
@@ -233,10 +381,10 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     rc = 0;
 
 cleanup:
-    free(scores);
-    free(sel_ids);
-    free(sel_w);
-    free(sh_out);
+    if (scores  != scores_stack)  free(scores);
+    if (sel_ids != sel_ids_stack) free(sel_ids);
+    if (sel_w   != sel_w_stack)   free(sel_w);
+    if (sh_out  != sh_out_stack)  free(sh_out);
     return rc;
 }
 

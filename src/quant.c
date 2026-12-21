@@ -10,6 +10,10 @@
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
+#ifdef _OPENMP
+#include <omp.h>
+#define QUANT_CAN_OMP(N, K) (!omp_in_parallel() && ((N) >= 64u) && ((N) * (K) >= 262144u))
+#endif
 
 static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
@@ -326,14 +330,14 @@ int matmul_f32(const float *A, const float *B, float *C,
     if (!A || !B || !C || M == 0 || N == 0 || K == 0) return -1;
     if (C == A || C == B || M > SIZE_MAX / N || M * N > SIZE_MAX / sizeof(float)) return -1;
 
-    for (size_t m = 0; m < M; m++) {
-        const float *arow = A + m * K;
-        float *crow = C + m * N;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
-        for (size_t n = 0; n < N; n++) {
-            const float *brow = B + n * K;
+    for (size_t n = 0; n < N; n++) {
+        const float *brow = B + n * K;
+        if (n + 2 < N) __builtin_prefetch(B + (n + 2) * K, 0, 0);
+        for (size_t m = 0; m < M; m++) {
+            const float *arow = A + m * K;
 #ifdef __ARM_FEATURE_SVE
             svfloat32_t acc = svdup_f32(0.0f);
             for (size_t k = 0; k < K; k += svcntw()) {
@@ -342,69 +346,93 @@ int matmul_f32(const float *A, const float *B, float *C,
                 svfloat32_t bv = svld1_f32(p, brow + k);
                 acc = svmla_f32_x(p, acc, av, bv);
             }
-            crow[n] = svaddv_f32(svptrue_b32(), acc);
+            C[m * N + n] = svaddv_f32(svptrue_b32(), acc);
 #else
             float sum = 0.0f;
             for (size_t k = 0; k < K; k++) sum += arow[k] * brow[k];
-            crow[n] = sum;
+            C[m * N + n] = sum;
 #endif
         }
     }
     return 0;
 }
 
-int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
-                    size_t M, size_t N, size_t K) {
-    if (!A || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
-    if (C == A || M > SIZE_MAX / N || M > SIZE_MAX / (K / 32 * 34)) return -1;
+void q8_0_quant_row(const float *arow, uint8_t *qrow, size_t K) {
+    size_t nb = K / 32;
+    for (size_t b = 0; b < nb; b++) {
+        const float *x = arow + b * 32;
+#ifdef __aarch64__
+        float32x4_t s0 = vld1q_f32(x + 0),  s1 = vld1q_f32(x + 4);
+        float32x4_t s2 = vld1q_f32(x + 8),  s3 = vld1q_f32(x + 12);
+        float32x4_t s4 = vld1q_f32(x + 16), s5 = vld1q_f32(x + 20);
+        float32x4_t s6 = vld1q_f32(x + 24), s7 = vld1q_f32(x + 28);
+        float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(s0), vabsq_f32(s1)),
+                                   vmaxq_f32(vabsq_f32(s2), vabsq_f32(s3)));
+        float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(s4), vabsq_f32(s5)),
+                                   vmaxq_f32(vabsq_f32(s6), vabsq_f32(s7)));
+        float amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint16_t dh = q4k_f32_to_f16(d);
+        memcpy(qrow + b * 34, &dh, 2);
+        int8_t *qs = (int8_t *) (qrow + b * 34 + 2);
+        int16x8_t q01 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s0, id))),
+                                     vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s1, id))));
+        int16x8_t q23 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s2, id))),
+                                     vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s3, id))));
+        int16x8_t q45 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s4, id))),
+                                     vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s5, id))));
+        int16x8_t q67 = vcombine_s16(vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s6, id))),
+                                     vqmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(s7, id))));
+        vst1q_s8(qs,      vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)));
+        vst1q_s8(qs + 16, vcombine_s8(vqmovn_s16(q45), vqmovn_s16(q67)));
+#else
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float ax = fabsf(x[j]);
+            if (ax > amax) amax = ax;
+        }
+        float d = amax / 127.0f;
+        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint16_t dh = q4k_f32_to_f16(d);
+        memcpy(qrow + b * 34, &dh, 2);
+        int8_t *qs = (int8_t *) (qrow + b * 34 + 2);
+        for (int j = 0; j < 32; j++) qs[j] = (int8_t) roundf(x[j] * id);
+#endif
+    }
+}
+
+int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                         size_t M, size_t N, size_t K) {
+    if (!aq || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
+    if (M > SIZE_MAX / N) return -1;
 
     size_t nb = K / 32;
     size_t row_bytes = nb * 34;
-    uint8_t *aq = malloc(M * row_bytes);
-    if (!aq) return -1;
-
-    /* CPU ggml quantizes the F32 activation to Q8_0 before dotting a Q8_0 weight. */
-    for (size_t m = 0; m < M; m++) {
-        const float *arow = A + m * K;
-        uint8_t *qrow = aq + m * row_bytes;
-        for (size_t b = 0; b < nb; b++) {
-            const float *x = arow + b * 32;
-            float amax = 0.0f;
-            for (int j = 0; j < 32; j++) {
-                float ax = fabsf(x[j]);
-                if (ax > amax) amax = ax;
-            }
-            float d = amax / 127.0f;
-            float id = d != 0.0f ? 1.0f / d : 0.0f;
-            uint16_t dh = q4k_f32_to_f16(d);
-            memcpy(qrow + b * 34, &dh, 2);
-            int8_t *qs = (int8_t *) (qrow + b * 34 + 2);
-            for (int j = 0; j < 32; j++) qs[j] = (int8_t) roundf(x[j] * id);
-        }
-    }
-
-    for (size_t m = 0; m < M; m++) {
-        const uint8_t *arow = aq + m * row_bytes;
-        float *crow = C + m * N;
-        size_t tail = 0;
+    size_t tail = 0;
 #ifdef __ARM_FEATURE_SVE
-        if (svcntb() == 16) {
-            size_t pairs = N / 2;
+    if (svcntb() == 16) {
+        size_t pairs = N / 2;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (pairs >= 512)
+#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
-            for (size_t p = 0; p < pairs; p++) {
-                size_t nn = 2 * p;
-                if (p + 2 < pairs) __builtin_prefetch(B_q8 + (nn + 4) * row_bytes, 0, 0);
-                q8_0_q8_0_dot_pair_sve128(arow, B_q8 + nn * row_bytes,
-                                          B_q8 + (nn + 1) * row_bytes, nb,
-                                          &crow[nn], &crow[nn + 1]);
+        for (size_t p = 0; p < pairs; p++) {
+            size_t nn = 2 * p;
+            if (p + 2 < pairs) __builtin_prefetch(B_q8 + (nn + 4) * row_bytes, 0, 0);
+            const uint8_t *b0 = B_q8 + nn * row_bytes;
+            const uint8_t *b1 = B_q8 + (nn + 1) * row_bytes;
+            for (size_t m = 0; m < M; m++) {
+                q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb,
+                                          &C[m * N + nn], &C[m * N + nn + 1]);
             }
-            tail = pairs * 2;
         }
+        tail = pairs * 2;
+    }
 #endif
-        for (size_t nt = tail; nt < N; nt++) {
-            const uint8_t *brow = B_q8 + nt * row_bytes;
+    for (size_t nt = tail; nt < N; nt++) {
+        const uint8_t *brow = B_q8 + nt * row_bytes;
+        for (size_t m = 0; m < M; m++) {
+            const uint8_t *arow = aq + m * row_bytes;
             float sum = 0.0f;
             for (size_t b = 0; b < nb; b++) {
                 const uint8_t *ab = arow + b * 34;
@@ -426,11 +454,29 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
 #endif
                 sum += (q4k_f16_to_f32(rd16(ab)) * q4k_f16_to_f32(rd16(bb))) * (float) sumi;
             }
-            crow[nt] = sum;
+            C[m * N + nt] = sum;
         }
     }
-    free(aq);
     return 0;
+}
+
+int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
+                    size_t M, size_t N, size_t K) {
+    if (!A || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
+    if (C == A || M > SIZE_MAX / N || M > SIZE_MAX / (K / 32 * 34)) return -1;
+
+    size_t row_bytes = (K / 32) * 34;
+    size_t total_bytes = M * row_bytes;
+    uint8_t stack_buf[16384];
+    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
+    if (!aq) return -1;
+
+    for (size_t m = 0; m < M; m++) {
+        q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
+    }
+    int rc = matmul_q8_0_prequant(aq, B_q8, C, M, N, K);
+    if (aq != stack_buf) free(aq);
+    return rc;
 }
 
 int matmul_f32_q8k_graph(const float *A, const float *B_f32, float *C,
@@ -560,44 +606,60 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
                             float *C, size_t M, size_t N, size_t K) {
     if (!A_q8k || !B_q2k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
     size_t nb = K / 256;
-    for (size_t m = 0; m < M; m++) {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
-        for (size_t n = 0; n < N; n++) {
-            if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
-            C[m * N + n] = q2k_q8k_dot(B_q2k + n * nb * 84, A_q8k + m * nb * 292, nb);
+    for (size_t n = 0; n < N; n++) {
+        if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
+        const uint8_t *brow = B_q2k + n * nb * 84;
+        for (size_t m = 0; m < M; m++) {
+            C[m * N + n] = q2k_q8k_dot(brow, A_q8k + m * nb * 292, nb);
         }
     }
     return 0;
 }
 
 int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K) {
-    if (!A || (K % 256) != 0) return -1;
+    if (!A || !B_q2k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
     size_t nb = K / 256;
-    uint8_t *aq = malloc(M * nb * 292);
+    size_t total_bytes = M * nb * 292;
+    uint8_t stack_buf[16384];
+    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
     if (!aq) return -1;
     for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
     int rc = matmul_q2k_q8k_prequant(aq, B_q2k, C, M, N, K);
-    free(aq); return rc;
+    if (aq != stack_buf) free(aq);
+    return rc;
+}
+
+int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
+                            float *C, size_t M, size_t N, size_t K) {
+    if (!A_q8k || !B_q4k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+    size_t nb = K / 256;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#endif
+    for (size_t n = 0; n < N; n++) {
+        if (n + 2 < N) __builtin_prefetch(B_q4k + (n + 2) * nb * 144, 0, 0);
+        const uint8_t *brow = B_q4k + n * nb * 144;
+        for (size_t m = 0; m < M; m++) {
+            C[m * N + n] = q4k_q8k_dot(brow, A_q8k + m * nb * 292, nb);
+        }
+    }
+    return 0;
 }
 
 int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, size_t N, size_t K) {
     if (!A || !B_q4k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
     size_t nb = K / 256;
-    uint8_t *aq = malloc(M * nb * 292);
+    size_t total_bytes = M * nb * 292;
+    uint8_t stack_buf[16384];
+    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
     if (!aq) return -1;
     for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
-    for (size_t m = 0; m < M; m++) {
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
-#endif
-        for (size_t n = 0; n < N; n++) {
-            if (n + 2 < N) __builtin_prefetch(B_q4k + (n + 2) * nb * 144, 0, 0);
-            C[m * N + n] = q4k_q8k_dot(B_q4k + n * nb * 144, aq + m * nb * 292, nb);
-        }
-    }
-    free(aq); return 0;
+    int rc = matmul_q4k_q8k_prequant(aq, B_q4k, C, M, N, K);
+    if (aq != stack_buf) free(aq);
+    return rc;
 }
 
 int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
@@ -605,18 +667,21 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
     if (!A || !B_bf16 || !C || M == 0 || N == 0 || K == 0) return -1;
     if (C == A || M > SIZE_MAX / N || M > SIZE_MAX / K) return -1;
 
-    uint16_t *abf = malloc(M * K * sizeof(uint16_t));
+    size_t total_elems = M * K;
+    uint16_t stack_buf[8192];
+    uint16_t *abf = total_elems <= (sizeof(stack_buf) / sizeof(stack_buf[0]))
+                  ? stack_buf : malloc(total_elems * sizeof(uint16_t));
     if (!abf) return -1;
-    for (size_t i = 0; i < M * K; i++) abf[i] = f32_to_bf16(A[i]);
+    for (size_t i = 0; i < total_elems; i++) abf[i] = f32_to_bf16(A[i]);
 
-    for (size_t m = 0; m < M; m++) {
-        const uint16_t *arow = abf + m * K;
-        float *crow = C + m * N;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
-        for (size_t n = 0; n < N; n++) {
-            const uint16_t *brow = B_bf16 + n * K;
+    for (size_t n = 0; n < N; n++) {
+        const uint16_t *brow = B_bf16 + n * K;
+        if (n + 2 < N) __builtin_prefetch(B_bf16 + (n + 2) * K, 0, 0);
+        for (size_t m = 0; m < M; m++) {
+            const uint16_t *arow = abf + m * K;
 #ifdef __aarch64__
             float32x4_t c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f);
             size_t k = 0;
@@ -635,9 +700,9 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
             float sum = 0.0f;
             for (size_t k = 0; k < K; k++) sum += bf16_to_f32(arow[k]) * bf16_to_f32(brow[k]);
 #endif
-            crow[n] = sum;
+            C[m * N + n] = sum;
         }
     }
-    free(abf);
+    if (abf != stack_buf) free(abf);
     return 0;
 }

@@ -37,6 +37,7 @@ int64_t q2k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst);
 /* Q8_0 (34 B -> 32 weights) */
 size_t  q8_size(size_t num_elements);
 int     q8_dequant(const uint8_t *src, float *dst, size_t num_elements);
+void    q8_0_quant_row(const float *x, uint8_t *out, size_t K);
 
 /* IQ4_NL (18 B -> 32 weights, used by per_layer_token_embd.weight) */
 int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
@@ -44,6 +45,7 @@ int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
 /* Reference CPU matrix multiplications: C[M, N] = A[M, K] @ B[N, K]^T
  * Note: GGML weight tensor with dims [K, N] has N rows of K contiguous elements! */
 int matmul_f32(const float *A, const float *B, float *C, size_t M, size_t N, size_t K);
+int matmul_q8_0_prequant(const uint8_t *A_q8, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C, size_t M, size_t N, size_t K);
 
@@ -57,6 +59,8 @@ int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, siz
 int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, size_t N, size_t K);
 void q8k_quant_row(const float *x, uint8_t *out, size_t K);
 int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
+                            float *C, size_t M, size_t N, size_t K);
+int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
 #ifdef __ARM_FEATURE_SVE
 float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);

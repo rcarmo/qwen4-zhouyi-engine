@@ -43,14 +43,20 @@ typedef struct {
     uint32_t     down_type;
     int          has_inject;  /* 1 for block stages (260 rows), 0 for output head (256 rows) */
     float        rms_eps;
+    size_t       scratch_capacity;
+    float       *scratch_xn;
+    float       *scratch_di;
+    float       *scratch_lo;
+    float       *scratch_gate;
 } hc_ctx;
 
 int hc_bind_stage(hc_ctx *ctx, const gguf_model_set *set, int block_idx, int is_ffn, float rms_eps);
 int hc_bind_head(hc_ctx *ctx, const gguf_model_set *set, float rms_eps);
 
 /* Mix `streams` [n_tokens, 4, 2048] -> `mixed` [n_tokens, 2048] and optional `inject` [n_tokens, 4]. */
-int hc_mix(const hc_ctx *ctx, const float *streams, size_t n_tokens,
+int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
            float *mixed, float *inject);
+void hc_cleanup(hc_ctx *ctx);
 
 /* Scatter `block_out` [n_tokens, 2048] into `streams` [n_tokens, 4, 2048] scaled by 2*sigmoid(inject). */
 int hc_combine(const float *block_out, const float *inject, size_t n_tokens, float *streams);

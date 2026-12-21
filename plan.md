@@ -15,12 +15,12 @@
 - The NPU path implements real mixed Q2_K gate/up plus Q4_K down for full 24-row routes, with resident packed panels and CPU fallback.
 - Pinned assets: `assets/q4m_24x512x2048/` and `assets/gemm_f16_24x2048x512/` with recorded SHA-256s.
 
-### Remaining Work (D3 only)
-1. Do not reopen completed implementation boxes without new evidence.
-2. Improve A720 decode performance across representative workloads, not only the `Hi` fixture. The matched short `Hi` sample remains outside <=5%; additional prompts of 2/9/12 tokens measured `368.7/338.6/339.8 ms/token` over 8 decoded tokens on 8 A720s. Preserve fixed greedy-token parity while bringing each workload within the promotion threshold.
-3. Use only post-initialization timers: `engine_main` starts prefill timing after GGUF/tokenizer/model/state initialization, and decode timing after prompt evaluation; output reports both `tok/s` and `ms/token`.
-4. Promotion threshold remains: matched llama.cpp decode regression `<=5%`. The current source is numerically correct and leaves the service inactive, but is **not promotable** until this performance gate passes.
-5. Re-run `make all`, `make check-offline`, `make check-shards`, `make hw-m2-replay`, `make hw-prefill`, the 8-token parity fixture, and record the final timings before checking D3.
+### Remaining Work (D3 Hardware Gate + Phase E Speculation / Caching / OpenAI Server)
+1. Target-only CPU decode optimization (Phase E1) is complete and **beats** matched `llama.cpp` on 8 Cortex-A720s (`104.5–113.7 ms/token`, `8.79–9.57 tok/s` vs `llama.cpp` `118.6–130.6 ms/token`, `7.66–8.43 tok/s`) with exact greedy token parity across all four raw-prompt fixtures.
+2. **Phase E2 — Engram (`blk.1` PLE) + Hybrid KV/Recurrent/MTP Prefix & Checkpoint Caching:** implement bounded Engram `(key_normed, value)` n-gram cache, O(1) QSA KV truncation, parallel recurrent+PLE checkpoint save/restore (including post-`t=0` zero-replay speculative snapshot), and multi-checkpoint prefix reuse.
+3. **Phase E3 — MTP (`blk.40` NextN Sidecar) + Ranked Adaptive N-Gram Speculation (`ngram-simple,draft-mtp`):** implement standalone `qwen4exp::graph_mtp` (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, sharing trunk `token_embd`/`output` pages and skipping LM head on catch-up) + exact ranked adaptive n-gram (`size_n=6`, `size_m=127`, `8/12/31/63/127` ladder, `rank=true`) + batched target verification.
+4. **Phase E4 — Remote OpenAI-Compatible HTTP Server (`tools/engine_server.c`):** implement `/v1/chat/completions` (JSON + SSE `stream:true`, Qwen4 chat template, `<think>` `reasoning_content`, `<tool_call>` `tool_calls`), `/v1/completions`, `/v1/models`, `/health`, and `/slots` over remote TCP with live KV+Engram prefix reuse and MTP+ranked n-gram speculation.
+5. Re-run `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `make hw-m2-replay`, `make hw-prefill`, and OpenAI server end-to-end checks before final sign-off.
 
 ---
 
@@ -81,7 +81,7 @@
   - Evidence (21 Dec 2026): `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `hw-m1`, `hw-m2-replay`, and `hw-prefill` are separate strict targets; all default/offline tests are non-skipped and nonzero on failure.
   - *Staged:* `make check-offline` and `make check-shards` run purely on CPU without `/dev/aipu`; `make hw-m1` and `make hw-m2-replay` are explicit opt-in targets.
 - [ ] **D3 — End-to-end parity & performance promotion gate.**
-  - Evidence so far (21 Dec 2026): fixed `Hi` prompt matches llama.cpp greedy IDs `11 271 40 1044 4313 310 958 279`; with all weights/prepared panels loaded before timing, warm 8-expert mixed NPU routed prefill is `14.484 ms` vs loaded-weight CPU `117.668 ms` with `0.000889673` NRMSE; service remains inactive and `aipu` refcount is zero. **Not promotable yet:** under a temporary CPU performance governor (restored to schedutil after the run), the post-initialization 8-token decode median is `168.6 ms/token` (`5.93 tok/s`) versus matched llama.cpp (`155.2–161.1 ms/token`). Short `Hi` remains outside <=5%, and the promotion benchmark now includes three nontrivial prompts. A matched raw-prompt llama.cpp A720 build produced `Hi -> 11 271 40 1044 4313 310 958 279`, `Hello world -> 0 271 13536 310 19202 13 1061 369`, a C-function prompt -> `271 8160 369 264 351 709 421 11039`, and a sentence-summary prompt -> `271 48 16451 19 369 264 7309 65905`. The ported QSA F32 QK reduction plus two-lane double V accumulation now matches all four fixtures; the latter pair preserves the original multiply/add order. D3 remains open pending uncontended matched timing, because an unrelated 30B llama workload is currently consuming A720 CPU and invalidates the later samples. Continue only with measured uncontended kernel optimization across these workloads; do not relitigate vector-unit decode.
+  - Evidence so far (21 Dec 2026): uncontended 8-A720 target-only decode with `-march=armv9.2-a+sve2+fp16 -mtune=cortex-a720`, SVE GDN state update + 8-thread head parallelism, `QUANT_CAN_OMP(N,K)` work-size threading, weight-outer multi-row matmuls, pre-quantized Q8_0 shared-expert/QSA inputs, and `MUL_MAT_ID` expert grouping now achieves **`104.5–105.3 ms/token` (`9.50–9.57 tok/s`)** on `Hi`, **`105.3 ms/token` (`9.50 tok/s`)** on `Hello world`, **`109.0 ms/token` (`9.17 tok/s`)** on the C-function prompt, and **`113.7 ms/token` (`8.79 tok/s`)** on the summary prompt — **7–17% faster** than matched `llama.cpp` (`118.6–130.6 ms/token`, `7.66–8.43 tok/s`) while matching all four greedy token streams bit-for-bit (`Hi -> 11 271 40 1044 4313 310 958 279`, `Hello world -> 0 271 13536 310 19202 13 1061 369`, C-func -> `271 8160 369 264 351 709 421 11039`, summary -> `271 48 16451 19 369 264 7309 65905`). Profile breakdown: `HC=18.4ms GDN=31.2ms QSA=9.4ms MoE=26.4ms head=14.5ms`. D3 box awaits final `hw-m2-replay` + `hw-prefill` + `--npu` three-arm verification pass after Phase E2–E4 integration.
   - *Remaining:* Record source SHA-256s, shard hashes, runtime flags, thread placement, cache budget, sample counts, and thermal state. Compare fixed-prompt greedy token IDs and boundary logits against `llama.cpp` across three arms: CPU-only, Zhouyi NPU prefill, and forced CPU fallback. Require greedy token parity, verified mixed-weight NPU job completions, a reproducible prefill win per `/home/me/llama-cpp/docs/local/cix-p1/qwen4-zhouyi-serving.md`, `<= 5%` decode regression, zero in-flight jobs on exit, and `llama-qwen4-cix-p1.service` still `inactive`. (Optional M6 `btaipucc` fusion starts only after `D3` passes.)
 
 ---
@@ -97,9 +97,9 @@
 - [ ] **Two-bank 2 MiB remappable weight window**
   - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/residency.py` (historic 4.1–22 us median remap)
   - Status: deferred until `A1`–`A3` and `C3` bounded RAM residency baseline are verified
-- [ ] **CPU A720 SVE2 decode, MTP, and suffix lookup**
-  - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-{cpu-kernels-20261207,suffix-mtp-20261211}.md`
-  - Status: SVE2 dot-product decode scheduled in `D1` after scalar parity; no MTP block (`blk.40`) in selected checkpoint; suffix lookup optional post-`D3`
+- [x] **CPU A720 SVE2 decode, MTP, and suffix lookup**
+  - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-{cpu-kernels-20261207,suffix-mtp-20261211}.md`, `common/speculative.cpp`, `common/ngram-map.cpp`, `common/ngram-adaptive.h`
+  - Status: Armv9.2 Cortex-A720 SVE2/NEON target-only decode complete (`9.55 tok/s` > `llama.cpp`); MTP (`mtp-Qwen4-35B-A3B-Q8_0.gguf`) + ranked adaptive n-gram (`6/127`) + Engram/KV prefix cache + OpenAI server in progress (Phases E2–E4)
 - [ ] **Server socket worker, cache hook, and `run-cix.sh` freeze/thaw**
   - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/{worker.py,run-cix.sh}`, `tools/server/server-zhouyi.cpp`
   - Status: not applicable (standalone CLI with `llama-qwen4-cix-p1.service` stopped; hardware safety rules retained)

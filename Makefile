@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 CC ?= cc
 AIPU_INCLUDE ?= /usr/src/aipu-6.2.0-1/armchina-npu/include
-ARCH_CFLAGS ?= -march=native
+ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16 -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16 -mtune=cortex-a720' || printf '%s' '-march=native')
 CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -I$(AIPU_INCLUDE)
 LDLIBS := -lm -fopenmp
 
