@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 static float silu_f32(float x) {
     return x / (1.0f + expf(-x));
@@ -822,9 +825,10 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
             if (score_n > 2052) score_n = 2052;
             for (int j = 0; j < score_n; j++) {
                 const float *k = st->k + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
-                double dot = 0.0;
-                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) dot += (double) q[d] * (double) k[d];
-                score_scratch[j] = (float) dot * attn_scale;
+                /* Match ggml's F32 QK reduction (not a double accumulator). */
+                float dot = 0.0f;
+                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) dot += q[d] * k[d];
+                score_scratch[j] = dot * attn_scale;
                 if (score_scratch[j] > max_score) max_score = score_scratch[j];
             }
             float denom = 0.0f;
@@ -833,14 +837,28 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
                 denom += score_scratch[j];
             }
             float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
-            for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
-                double sum = 0.0;
-                for (int j = 0; j < score_n; j++) {
-                    const float *v = st->v + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
-                    sum += (double) (score_scratch[j] * inv) * (double) v[d];
+            double acc[QWEN4_ATTN_HEAD_DIM];
+            memset(acc, 0, sizeof(acc));
+            for (int j = 0; j < score_n; j++) {
+                const float *v = st->v + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                double weight = (double) (score_scratch[j] * inv);
+#if defined(__aarch64__)
+                /* Keep the original double multiply/add semantics while doing two lanes. */
+                float64x2_t wv = vdupq_n_f64(weight);
+                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d += 2) {
+                    float64x2_t vv = vcvt_f64_f32(vld1_f32(v + d));
+                    float64x2_t sum = vaddq_f64(vld1q_f64(acc + d), vmulq_f64(vv, wv));
+                    vst1q_f64(acc + d, sum);
                 }
-                float gated = (float) sum * sigmoid_f32(gate_q[h * QWEN4_ATTN_HEAD_DIM + d]);
-                out_flat[h * QWEN4_ATTN_HEAD_DIM + d] = gated;
+#else
+                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
+                    acc[d] += weight * (double) v[d];
+                }
+#endif
+            }
+            for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
+                out_flat[h * QWEN4_ATTN_HEAD_DIM + d] =
+                    (float) acc[d] * sigmoid_f32(gate_q[h * QWEN4_ATTN_HEAD_DIM + d]);
             }
         }
     }
