@@ -547,10 +547,12 @@ int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, siz
     for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
     for (size_t m = 0; m < M; m++) {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
 #endif
-        for (size_t n = 0; n < N; n++) C[m * N + n] = q2k_q8k_dot(B_q2k + n * nb * 84,
-                                                                  aq + m * nb * 292, nb);
+        for (size_t n = 0; n < N; n++) {
+            if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
+            C[m * N + n] = q2k_q8k_dot(B_q2k + n * nb * 84, aq + m * nb * 292, nb);
+        }
     }
     free(aq); return 0;
 }
@@ -563,10 +565,12 @@ int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, siz
     for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
     for (size_t m = 0; m < M; m++) {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
 #endif
-        for (size_t n = 0; n < N; n++) C[m * N + n] = q4k_q8k_dot(B_q4k + n * nb * 144,
-                                                                  aq + m * nb * 292, nb);
+        for (size_t n = 0; n < N; n++) {
+            if (n + 2 < N) __builtin_prefetch(B_q4k + (n + 2) * nb * 144, 0, 0);
+            C[m * N + n] = q4k_q8k_dot(B_q4k + n * nb * 144, aq + m * nb * 292, nb);
+        }
     }
     free(aq); return 0;
 }

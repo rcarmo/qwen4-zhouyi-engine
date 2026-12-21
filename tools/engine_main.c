@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /*
  * Standalone Qwen4-35B-A3B raw-C engine CLI.
  *
@@ -12,6 +13,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +30,28 @@ static int greedy_argmax(const float *logits, int n) {
         if (logits[i] > best_v) { best = i; best_v = logits[i]; }
     }
     return best;
+}
+
+static int pin_a720(void) {
+    const char *custom = getenv("QWEN4_CPUSET");
+    if (custom && custom[0]) {
+        cpu_set_t custom_set;
+        CPU_ZERO(&custom_set);
+        const char *p = custom;
+        while (*p) {
+            char *end = NULL;
+            long cpu = strtol(p, &end, 10);
+            if (!end || end == p || cpu < 0 || cpu > CPU_SETSIZE || (*end && *end != ',')) return -1;
+            CPU_SET(cpu, &custom_set);
+            p = (*end == ',') ? end + 1 : end;
+        }
+        return sched_setaffinity(0, sizeof(custom_set), &custom_set);
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const int cpus[] = {0, 1, 6, 7, 8, 9, 10, 11};
+    for (size_t i = 0; i < sizeof(cpus) / sizeof(cpus[0]); i++) CPU_SET(cpus[i], &set);
+    return sched_setaffinity(0, sizeof(set), &set);
 }
 
 static double now_ms(void) {
@@ -179,6 +203,7 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
 }
 
 int main(int argc, char **argv) {
+    if (pin_a720() != 0) fprintf(stderr, "warning: could not pin to A720 CPUs: %s\n", strerror(errno));
     if (argc == 5 && strcmp(argv[1], "--check-model") == 0) {
         const char *paths[3] = {argv[2], argv[3], argv[4]};
         return check_model(paths);

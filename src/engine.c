@@ -210,7 +210,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         int expert_fail[QWEN4_TOP_K] = {0};
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for num_threads(4) schedule(static)
 #endif
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             expert_fail[k] = run_packed_expert(x, gw[k], uw[k], dw[k], exp_out[k]);
