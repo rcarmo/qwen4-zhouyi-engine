@@ -138,14 +138,15 @@ int engine_embed_token(const forward_pass_ctx *ctx, int token_id, float *out_emb
     return q8_dequant(row_ptr, out_embd_2048, (size_t) ctx->hidden_dim);
 }
 
-static int run_packed_expert(const float *x, const uint8_t *gw, const uint8_t *uw,
+static int run_packed_expert(const uint8_t *x_q8k,
+                             const uint8_t *gw, const uint8_t *uw,
                              const uint8_t *dw, float *out_2048) {
     float gate_out[QWEN4_FFN_EXP];
     float up_out[QWEN4_FFN_EXP];
     float act[QWEN4_FFN_EXP];
     if (!gw || !uw || !dw) return -1;
-    if (matmul_q2k_q8k(x, gw, gate_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
-        matmul_q2k_q8k(x, uw, up_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) return -1;
+    if (matmul_q2k_q8k_prequant(x_q8k, gw, gate_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
+        matmul_q2k_q8k_prequant(x_q8k, uw, up_out, 1, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) return -1;
     for (int i = 0; i < QWEN4_FFN_EXP; i++) {
         float g = gate_out[i];
         act[i] = (g / (1.0f + expf(-g))) * up_out[i];
@@ -208,12 +209,14 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
             if (!gw[k] || !uw[k] || !dw[k]) goto cleanup;
         }
+        uint8_t x_q8k[(QWEN4_N_EMBD / 256) * 292];
+        q8k_quant_row(x, x_q8k, QWEN4_N_EMBD);
         int expert_fail[QWEN4_TOP_K] = {0};
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(4) schedule(static)
+#pragma omp parallel for num_threads(8) schedule(static)
 #endif
         for (int k = 0; k < QWEN4_TOP_K; k++) {
-            expert_fail[k] = run_packed_expert(x, gw[k], uw[k], dw[k], exp_out[k]);
+            expert_fail[k] = run_packed_expert(x_q8k, gw[k], uw[k], dw[k], exp_out[k]);
         }
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             expert_cache_release(&ctx->expert_cache, dw[k]);

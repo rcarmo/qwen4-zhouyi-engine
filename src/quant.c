@@ -386,11 +386,25 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
     for (size_t m = 0; m < M; m++) {
         const uint8_t *arow = aq + m * row_bytes;
         float *crow = C + m * N;
+        size_t tail = 0;
+#ifdef __ARM_FEATURE_SVE
+        if (svcntb() == 16) {
+            size_t pairs = N / 2;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
+#pragma omp parallel for num_threads(8) schedule(static) if (pairs >= 512)
 #endif
-        for (size_t n = 0; n < N; n++) {
-            const uint8_t *brow = B_q8 + n * row_bytes;
+            for (size_t p = 0; p < pairs; p++) {
+                size_t nn = 2 * p;
+                if (p + 2 < pairs) __builtin_prefetch(B_q8 + (nn + 4) * row_bytes, 0, 0);
+                q8_0_q8_0_dot_pair_sve128(arow, B_q8 + nn * row_bytes,
+                                          B_q8 + (nn + 1) * row_bytes, nb,
+                                          &crow[nn], &crow[nn + 1]);
+            }
+            tail = pairs * 2;
+        }
+#endif
+        for (size_t nt = tail; nt < N; nt++) {
+            const uint8_t *brow = B_q8 + nt * row_bytes;
             float sum = 0.0f;
             for (size_t b = 0; b < nb; b++) {
                 const uint8_t *ab = arow + b * 34;
@@ -412,7 +426,7 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
 #endif
                 sum += (q4k_f16_to_f32(rd16(ab)) * q4k_f16_to_f32(rd16(bb))) * (float) sumi;
             }
-            crow[n] = sum;
+            crow[nt] = sum;
         }
     }
     free(aq);
@@ -452,7 +466,7 @@ int matmul_f32_q8k_graph(const float *A, const float *B_f32, float *C,
     return rc;
 }
 
-static void q8k_quant_row(const float *x, uint8_t *out, size_t K) {
+void q8k_quant_row(const float *x, uint8_t *out, size_t K) {
     for (size_t b = 0; b < K / 256; b++) {
         const float *in = x + b * 256;
         uint8_t *blk = out + b * 292;
@@ -518,6 +532,9 @@ static float q2k_q8k_dot(const uint8_t *q2, const uint8_t *q8, size_t blocks) {
 }
 
 static float q4k_q8k_dot(const uint8_t *q4, const uint8_t *q8, size_t blocks) {
+#ifdef __ARM_FEATURE_SVE
+    if (svcntb() == 16) return q4k_q8k_dot_sve128(q4, q8, blocks);
+#endif
     double sums[8] = {0};
     double sub = 0.0;
     for (size_t ib = 0; ib < blocks; ib++) {
@@ -539,22 +556,30 @@ static float q4k_q8k_dot(const uint8_t *q4, const uint8_t *q8, size_t blocks) {
     return (float) sub;
 }
 
-int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K) {
-    if (!A || !B_q2k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
+                            float *C, size_t M, size_t N, size_t K) {
+    if (!A_q8k || !B_q2k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
     size_t nb = K / 256;
-    uint8_t *aq = malloc(M * nb * 292);
-    if (!aq) return -1;
-    for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
     for (size_t m = 0; m < M; m++) {
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(8) schedule(static) if (N >= 4096)
 #endif
         for (size_t n = 0; n < N; n++) {
             if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
-            C[m * N + n] = q2k_q8k_dot(B_q2k + n * nb * 84, aq + m * nb * 292, nb);
+            C[m * N + n] = q2k_q8k_dot(B_q2k + n * nb * 84, A_q8k + m * nb * 292, nb);
         }
     }
-    free(aq); return 0;
+    return 0;
+}
+
+int matmul_q2k_q8k(const float *A, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K) {
+    if (!A || (K % 256) != 0) return -1;
+    size_t nb = K / 256;
+    uint8_t *aq = malloc(M * nb * 292);
+    if (!aq) return -1;
+    for (size_t m = 0; m < M; m++) q8k_quant_row(A + m * K, aq + m * nb * 292, K);
+    int rc = matmul_q2k_q8k_prequant(aq, B_q2k, C, M, N, K);
+    free(aq); return rc;
 }
 
 int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, size_t N, size_t K) {

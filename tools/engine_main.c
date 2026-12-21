@@ -203,6 +203,8 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
 }
 
 int main(int argc, char **argv) {
+    if (!getenv("OMP_DYNAMIC")) setenv("OMP_DYNAMIC", "false", 0);
+    if (!getenv("OMP_WAIT_POLICY")) setenv("OMP_WAIT_POLICY", "active", 0);
     if (pin_a720() != 0) fprintf(stderr, "warning: could not pin to A720 CPUs: %s\n", strerror(errno));
     if (argc == 5 && strcmp(argv[1], "--check-model") == 0) {
         const char *paths[3] = {argv[2], argv[3], argv[4]};
