@@ -131,7 +131,6 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
     size_t prompt_cap = strlen(prompt) * 4 + 64;
     int *prompt_ids = malloc(prompt_cap * sizeof(int));
     float *logits = malloc((size_t) ctx.vocab_size * sizeof(float));
-    char piece[4096];
     if (!prompt_ids || !logits) {
         fprintf(stderr, "engine_main: allocation failed\n");
         free(prompt_ids); free(logits);
@@ -149,7 +148,7 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
     }
 
     printf("timing: begins after GGUF/tokenizer/model/state initialization\n"
-           "prompt: %s\nprompt tokens: %zu; generating up to %d token(s) with CPU fallback\noutput: ",
+           "prompt: %s\nprompt tokens: %zu; generating up to %d token(s) with CPU fallback\n",
            prompt, prompt_n, max_tokens);
     fflush(stdout);
     double t_prefill = now_ms();
@@ -170,14 +169,6 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
         generated[ngenerated++] = token;
         if (token == tokenizer.eos_id) break;
 
-        size_t piece_n = 0;
-        if (tokenizer_decode(&tokenizer, &token, 1, piece, sizeof(piece), &piece_n) != 0) {
-            fprintf(stderr, "engine_main: token decode failed for id %d\n", token);
-            rc = 1; break;
-        }
-        if (piece_n > 0) fwrite(piece, 1, piece_n, stdout);
-        fflush(stdout);
-
         double t0 = now_ms();
         if (forward_pass_run(&ctx, &token, 1, logits) != 0) {
             fprintf(stderr, "\nengine_main: decode forward pass failed\n");
@@ -185,7 +176,32 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
         }
         decode_sum_ms += now_ms() - t0;
     }
-    printf("\ntoken_ids:");
+    int output_tokens = ngenerated;
+    if (output_tokens > 0 && generated[output_tokens - 1] == tokenizer.eos_id) output_tokens--;
+    size_t output_cap = 1;
+    for (int i = 0; i < output_tokens; i++) {
+        size_t token_len = tokenizer.lengths[generated[i]];
+        if (output_cap > SIZE_MAX - token_len) {
+            fprintf(stderr, "engine_main: decoded output is too large\n");
+            rc = 1; break;
+        }
+        output_cap += token_len;
+    }
+    char *output_text = rc == 0 ? malloc(output_cap) : NULL;
+    size_t output_n = 0;
+    if (rc == 0 && (!output_text ||
+        tokenizer_decode(&tokenizer, generated, (size_t) output_tokens,
+                         output_text, output_cap, &output_n) != 0)) {
+        fprintf(stderr, "engine_main: output decode failed\n");
+        rc = 1;
+    }
+    if (rc == 0) {
+        printf("output: ");
+        if (output_n > 0) fwrite(output_text, 1, output_n, stdout);
+        printf("\n");
+    }
+    free(output_text);
+    printf("token_ids:");
     for (int i = 0; i < ngenerated; i++) printf(" %d", generated[i]);
     double prefill_tps = prefill_ms > 0.0 ? (double) prompt_n * 1000.0 / prefill_ms : 0.0;
     double decode_tps = decode_sum_ms > 0.0 ? (double) ngenerated * 1000.0 / decode_sum_ms : 0.0;

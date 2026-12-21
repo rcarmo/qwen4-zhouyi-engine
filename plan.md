@@ -75,7 +75,7 @@
 ### D. CLI Integration, Test Suite & Promotion Gate
 
 - [x] **D1 — Standalone CLI, tokenizer & A720 CPU decode (`tools/engine_main.c`, `src/tokenizer.{h,c}`, `src/quant*.c`, `src/engine.c`).**
-  - Evidence (21 Dec 2026): GPT-2/Qwen4 tokenizer IDs match llama.cpp (`Hello, world! The <|im_start|>...`); `engine_main` prints prompt/output as readable text plus token IDs and prefill/decode ms/token and tok/s; `--npu` attaches optional Zhouyi prefill with CPU fallback; 8-token greedy generation passed; full 3-shard ASan/UBSan `check-shards` passed.
+  - Evidence (21 Dec 2026): GPT-2/Qwen4 tokenizer IDs match llama.cpp (`Hello, world! The <|im_start|>...`); `engine_main` prints a separately labelled, fully decoded human-readable `output:` block plus numeric `token_ids:` diagnostics and prefill/decode ms/token and tok/s; `--npu` attaches optional Zhouyi prefill with CPU fallback; 8-token greedy generation passed; full 3-shard ASan/UBSan `check-shards` passed.
   - *Staged:* Strict `-Wall -Wextra -Werror` `Makefile` using `$PROJECT_TMP_ROOT`, safe `clean` guard, full `248,320`-logit output HC + Q8_0 LM head in `forward_pass_run`, and full `forward_pass_cleanup`.
 - [x] **D2 — Strict offline vs opt-in hardware test split (`Makefile`, `tools/check_cpu.c`).**
   - Evidence (21 Dec 2026): `make all`, `make check-offline`, `make check-shards`, ASan/UBSan `check-shards`, `hw-m1`, `hw-m2-replay`, and `hw-prefill` are separate strict targets; all default/offline tests are non-skipped and nonzero on failure.
