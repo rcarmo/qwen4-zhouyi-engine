@@ -171,7 +171,7 @@ int gguf_open(gguf_file *f, const char *path) {
     if (fstat(f->fd, &st) < 0 || st.st_size < 24) goto fail;
     f->file_size = (size_t) st.st_size;
 
-    f->base = mmap(NULL, f->file_size, PROT_READ, MAP_PRIVATE, f->fd, 0);
+    f->base = mmap(NULL, f->file_size, PROT_READ, MAP_SHARED, f->fd, 0);
     if (f->base == MAP_FAILED) {
         f->base = NULL;
         goto fail;

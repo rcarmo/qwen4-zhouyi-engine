@@ -27,6 +27,7 @@
 #include "layers.h"
 #include "npu_prefill.h"
 #include "quant.h"
+#include "speculative.h"
 #include "tokenizer.h"
 #include "zhouyi.h"
 
@@ -593,10 +594,105 @@ static int test_shards(const char *const *paths) {
                                  &tok_roundtrip_n) == 0 &&
                 tok_roundtrip_n == strlen(tok_text) && memcmp(tok_roundtrip, tok_text, tok_roundtrip_n) == 0,
                 "tokenizer encode/decode roundtrip");
+
+    /* E2/E3 check: Engram cache + multi-checkpoint prefix reuse must match cold generation bit-for-bit */
+    {
+        qwen4_session sess;
+        ASSERT_TRUE(qwen4_session_init(&sess, &ctx, NULL) == 0, "qwen4_session_init");
+        qwen4_generate_params gparams;
+        qwen4_generate_params_default(&gparams, tokenizer.eos_id);
+        gparams.max_tokens = 6;
+        gparams.enable_mtp = 0;
+        gparams.enable_ngram = 1;
+        gparams.use_prefix_cache = 1;
+
+        const int p_turn1[4] = {9419, 11, 1814, 0}; /* "Hello, world!" */
+        const int p_turn2[6] = {9419, 11, 1814, 0, 220, 16}; /* extends shared 4-token prefix */
+        int gen_cold[6] = {0}, gen_warm1[6] = {0}, gen_warm2[6] = {0}, gen_turn2_cold[6] = {0};
+        qwen4_generate_result r1, r2, r3, r4;
+
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn1, 4, &gparams, gen_cold, 6, NULL, NULL, &r1) == 0,
+                    "session cold turn1");
+        ASSERT_TRUE(r1.cached_tokens == 0 && r1.evaluated_prompt_tokens == 4, "turn1 cold counters");
+
+        /* Repeat identical prompt -> must reuse 3/4 prompt tokens via pre-end checkpoint + hit Engram cache */
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn1, 4, &gparams, gen_warm1, 6, NULL, NULL, &r2) == 0,
+                    "session warm repeat turn1");
+        ASSERT_TRUE(r2.cached_tokens == 3 && r2.evaluated_prompt_tokens == 1,
+                    "warm repeat reused n_prompt - 1 prefix checkpoint");
+        ASSERT_TRUE(r2.engram_hits_delta > 0, "Engram n-gram cache recorded hits on warm repeat");
+        ASSERT_TRUE(memcmp(gen_cold, gen_warm1, sizeof(gen_cold)) == 0,
+                    "warm prefix-cached generation matches cold token IDs bit-for-bit");
+
+        /* Branching follow-up sharing first 4 tokens -> must restore checkpoint and match cold scratch run */
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn2, 6, &gparams, gen_warm2, 6, NULL, NULL, &r3) == 0,
+                    "session branched turn2");
+        ASSERT_TRUE(r3.cached_tokens >= 3, "branched turn2 reused shared prefix checkpoint");
+
+        gparams.use_prefix_cache = 0;
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn2, 6, &gparams, gen_turn2_cold, 6, NULL, NULL, &r4) == 0,
+                    "session uncached reference turn2");
+        ASSERT_TRUE(memcmp(gen_warm2, gen_turn2_cold, sizeof(gen_warm2)) == 0,
+                    "branched prefix-cached continuation matches uncached reference bit-for-bit");
+        qwen4_session_cleanup(&sess);
+    }
+
     tokenizer_cleanup(&tokenizer);
 
     forward_pass_cleanup(&ctx);
     gguf_set_close(&set);
+    return 0;
+}
+
+static int test_e2_e3_ngram_and_adaptive(void) {
+    /* Ranked vs unranked n-gram: older match has longer backwards context (14 tokens) than
+     * newest match (only 6 tokens), so `rank=1` picks the older continuation while `rank=0`
+     * picks the newest continuation. */
+    int hist[64];
+    for (int i = 0; i < 64; i++) hist[i] = 1000 + i;
+    /* Older block at [4..17]: prefix 10..17 + 6-gram [1,2,3,4,5,6] followed by [90,91,92,93,94,95,96,97] */
+    for (int i = 0; i < 8; i++) hist[2 + i] = 10 + i;
+    const int pat[6] = {1, 2, 3, 4, 5, 6};
+    memcpy(hist + 10, pat, sizeof(pat));
+    for (int i = 0; i < 8; i++) hist[16 + i] = 90 + i;
+
+    /* Newer block at [34..39]: different prefix + same 6-gram [1,2,3,4,5,6] followed by [70..77] */
+    hist[32] = 555; hist[33] = 556;
+    memcpy(hist + 34, pat, sizeof(pat));
+    for (int i = 0; i < 8; i++) hist[40 + i] = 70 + i;
+
+    /* Current tail at [51..63]: matches older prefix 10..17 + [1,2,3,4,5], with sampled = 6 */
+    for (int i = 0; i < 8; i++) hist[51 + i] = 10 + i;
+    for (int i = 0; i < 5; i++) hist[59 + i] = pat[i];
+
+    int draft_unranked[16] = {0}, draft_ranked[16] = {0};
+    int matched = 0;
+    size_t n_un = qwen4_ngram_simple_draft(6, 8, hist, 64, 6, draft_unranked, &matched, 0);
+    ASSERT_TRUE(n_un == 8 && draft_unranked[0] == 70, "unranked picks newest 6-gram match");
+
+    size_t n_rk = qwen4_ngram_simple_draft(6, 8, hist, 64, 6, draft_ranked, &matched, 1);
+    ASSERT_TRUE(n_rk == 8 && draft_ranked[0] == 90 && matched >= 14,
+                "ranked picks older match with deeper backwards context");
+
+    /* Adaptive controller ladder: 8 -> 12 -> 31 -> fallback on <50% acceptance */
+    qwen4_ngram_config cfg;
+    qwen4_ngram_config_default(&cfg);
+    qwen4_ngram_adaptive_state st;
+    qwen4_ngram_adaptive_reset(&st);
+    ASSERT_TRUE(st.level == 0 && !st.fallback, "adaptive starts at width 8");
+    qwen4_ngram_observe(&cfg, &st, 8, 8, 1000);
+    ASSERT_TRUE(st.level == 1, "full 8-token accept promotes to 12");
+    qwen4_ngram_observe(&cfg, &st, 12, 12, 1200);
+    ASSERT_TRUE(st.level == 2, "full 12-token accept promotes to 31");
+    /* Cost backoff: if 31-token verify rate is < 0.97 of 12-token rate, step back down */
+    qwen4_ngram_observe(&cfg, &st, 31, 31, 10000);
+    ASSERT_TRUE(st.level == 1, "slower verify rate backs off from 31 to 12");
+    /* Rejecting >50% triggers 1-round fallback to MTP */
+    qwen4_ngram_observe(&cfg, &st, 12, 2, 2000);
+    ASSERT_TRUE(st.level == 0 && st.fallback == 1, "<50% accept triggers MTP fallback");
+    int dummy_out[128];
+    ASSERT_TRUE(qwen4_ngram_propose(&cfg, &st, hist, 64, 6, 32, dummy_out) == 0 && st.fallback == 0,
+                "fallback yields one round to MTP then clears");
     return 0;
 }
 
@@ -616,6 +712,9 @@ int main(int argc, char **argv) {
 
     if (test_c2_c3_router_and_cache() != 0) return 1;
     printf("  PASS [C2/C3] top-8 router & bounded pinned expert cache checks\n");
+
+    if (test_e2_e3_ngram_and_adaptive() != 0) return 1;
+    printf("  PASS [E2/E3] ranked n-gram span selection, adaptive ladder & MTP fallback\n");
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shards") == 0) {

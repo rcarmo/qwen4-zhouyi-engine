@@ -52,6 +52,7 @@ typedef struct {
 
 int hc_bind_stage(hc_ctx *ctx, const gguf_model_set *set, int block_idx, int is_ffn, float rms_eps);
 int hc_bind_head(hc_ctx *ctx, const gguf_model_set *set, float rms_eps);
+int hc_bind_mtp_head(hc_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
 
 /* Mix `streams` [n_tokens, 4, 2048] -> `mixed` [n_tokens, 2048] and optional `inject` [n_tokens, 4]. */
 int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
@@ -61,8 +62,38 @@ void hc_cleanup(hc_ctx *ctx);
 /* Scatter `block_out` [n_tokens, 2048] into `streams` [n_tokens, 4, 2048] scaled by 2*sigmoid(inject). */
 int hc_combine(const float *block_out, const float *inject, size_t n_tokens, float *streams);
 
+#define QWEN4_SSM_STATE_DIM       128
+#define QWEN4_SSM_K_HEADS         16
+#define QWEN4_SSM_V_HEADS         32
+#define QWEN4_SSM_CONV_CHANNELS   8192
+#define QWEN4_SSM_CONV_HISTORY    3
+#define QWEN4_PLE_MAX_NGRAM       8
+#define QWEN4_PLE_CONV_HISTORY    9
+#define QWEN4_PLE_ENGRAM_SETS     256u
+#define QWEN4_PLE_ENGRAM_WAYS     4u
+
+/* Bounded 4-way set-associative Engram (PLE n-gram -> normed key + value) cache (~40 MiB). */
+typedef struct {
+    uint64_t stamp;
+    int      valid;
+    int      context[QWEN4_PLE_MAX_NGRAM];
+    float    key_normed[QWEN4_HC_DIM];
+    float    value[QWEN4_N_EMBD];
+} ple_engram_entry;
+
+typedef struct {
+    float ple_conv_history[QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM];
+    int   ple_prev_tokens[QWEN4_PLE_MAX_NGRAM - 1];
+    int   ple_prev_count;
+} qwen4_ple_snapshot;
+
+typedef struct {
+    float conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
+    float delta_state[QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM * QWEN4_SSM_V_HEADS];
+} qwen4_ssm_snapshot;
+
 /* ============================================================================
- * 2. Per-Layer Embedding (PLE, active on block 1 in Qwen4-35B-A3B)
+ * 2. Per-Layer Embedding / Engram (PLE, active on block 1 in Qwen4-35B-A3B)
  * ============================================================================ */
 typedef struct {
     int enabled;
@@ -86,10 +117,21 @@ typedef struct {
     uint64_t     multipliers[32];
     uint64_t     head_offsets[128];
     uint64_t     head_vocab_sizes[128];
+    ple_engram_entry *engram_cache; /* [QWEN4_PLE_ENGRAM_SETS * QWEN4_PLE_ENGRAM_WAYS] */
+    uint64_t     engram_clock;
+    uint64_t     engram_hits;
+    uint64_t     engram_misses;
+    size_t       verify_cap;
+    float       *verify_norm_hist; /* [verify_cap * QWEN4_HC_DIM] for matmul-free partial rollback */
 } ple_ctx;
 
 int  ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx);
 int  ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, float *streams);
+int  ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
+                float *streams, int snap_idx, qwen4_ple_snapshot *out_snap);
+int  ple_fast_forward(const ple_ctx *ctx, void *conv_state,
+                      const int *tokens_after_t0, size_t count);
+void ple_engram_cache_clear(ple_ctx *ctx);
 void ple_cleanup(ple_ctx *ctx);
 
 /* ============================================================================
@@ -105,15 +147,13 @@ typedef struct {
     const float *norm_weight;       /* blk.N.ssm_norm.weight       [128] F32 */
     const void  *out_weight;        /* blk.N.ssm_out.weight        [4096, 2048] Q8_0 */
     float        rms_eps;
+    size_t       verify_cap;
+    size_t       verify_len;
+    float       *verify_qkv;        /* [verify_cap * 8192] */
+    float       *verify_conv;       /* [verify_cap * 8192] */
+    float       *verify_gates;      /* [verify_cap * 32] */
+    float       *verify_betas;      /* [verify_cap * 32] */
 } ssm_ctx;
-
-#define QWEN4_SSM_STATE_DIM       128
-#define QWEN4_SSM_K_HEADS         16
-#define QWEN4_SSM_V_HEADS         32
-#define QWEN4_SSM_CONV_CHANNELS   8192
-#define QWEN4_SSM_CONV_HISTORY    3
-#define QWEN4_PLE_MAX_NGRAM       8
-#define QWEN4_PLE_CONV_HISTORY    9
 
 typedef struct {
     float conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
@@ -129,6 +169,9 @@ void  qwen4_recurrent_state_free(void *state_cache);
 
 int  ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
 int  ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len);
+int  ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                int seq_len, int snap_idx, qwen4_ssm_snapshot *out_snap);
+int  ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count);
 void ssm_cleanup(ssm_ctx *ctx);
 
 /* ============================================================================
@@ -176,6 +219,7 @@ typedef struct {
 
 void *qwen4_attention_state_create(size_t capacity);
 void  qwen4_attention_state_reset(void *cache);
+int   qwen4_attention_state_truncate(void *cache, size_t new_n_tokens);
 void  qwen4_attention_state_free(void *cache);
 
 int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);

@@ -1,0 +1,208 @@
+#ifndef ZHOUYI_SPECULATIVE_H
+#define ZHOUYI_SPECULATIVE_H
+
+/*
+ * Standalone Qwen4-35B-A3B (`qwen4exp`) Speculative Decoding & Prefix Cache Engine:
+ *   1. MTP (`blk.40` NextN QSA + MoE + HC head) draft engine (`qwen4_mtp_ctx`),
+ *      sharing trunk embedding/LM-head pages when byte-equal and skipping the
+ *      248,320-row LM head during prompt & verification catch-up.
+ *   2. Ranked + Adaptive N-Gram Simple drafter (`qwen4_ngram_ctx`), matching
+ *      `common/ngram-map.cpp` (`--spec-ngram-simple-rank`) and
+ *      `common/ngram-adaptive.h` (`8 / 12 / 31 / 63 / 127` width controller).
+ *   3. Unified Stateful Session (`qwen4_session`) with multi-checkpoint hybrid
+ *      prefix caching (QSA KV + 30x GDN recurrent + blk.1 PLE/Engram + MTP KV)
+ *      and post-t=0 zero-replay speculative rollback.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include "engine.h"
+
+#define QWEN4_MTP_BLOCK_IDX        40
+#define QWEN4_NGRAM_MAX_DRAFT      127
+#define QWEN4_SPEC_MAX_DRAFT       127
+#define QWEN4_MAX_CHECKPOINTS      12
+#define QWEN4_CHECKPOINT_STRIDE    256
+
+/* ============================================================================
+ * 1. MTP (`blk.40` NextN) Draft Context
+ * ============================================================================ */
+typedef struct {
+    int               ready;
+    int               owns_set;
+    gguf_model_set    own_set;
+    float             rms_eps;
+    float             expert_weights_scale;
+    int               pos;
+
+    const uint8_t    *token_embd_weight; /* [2048, 248320] Q8_0 (shared with trunk when identical) */
+    const uint8_t    *output_weight;     /* [2048, 248320] Q8_0 (shared with trunk when identical) */
+    int               shares_embd;
+    int               shares_output;
+
+    const float      *enorm;             /* blk.40.nextn.enorm.weight   [2048] F32 */
+    const float      *hnorm;             /* blk.40.nextn.hnorm.weight   [8192] F32 */
+    const void       *eh_proj;           /* blk.40.nextn.eh_proj.weight [4096, 2048] Q8_0/BF16/F32 */
+    uint32_t          eh_proj_type;
+
+    hc_ctx            hc_attn;
+    attention_ctx     qsa;
+    void             *kv_cache;
+    hc_ctx            hc_ffn;
+    expert_router_ctx router;
+    shared_expert_ctx shared_expert;
+
+    const uint8_t    *gate_exps;
+    const uint8_t    *up_exps;
+    const uint8_t    *down_exps;
+    uint32_t          gate_exp_type;
+    uint32_t          up_exp_type;
+    uint32_t          down_exp_type;
+    size_t            gate_exp_stride;
+    size_t            up_exp_stride;
+    size_t            down_exp_stride;
+
+    hc_ctx            hc_head;           /* blk.40.nextn.hc_head_{norm,down,up}.weight */
+    float             pending_h[QWEN4_HC_DIM];
+} qwen4_mtp_ctx;
+
+int  qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
+                    const gguf_model_set *trunk_set, const char *mtp_gguf_path);
+void qwen4_mtp_reset(qwen4_mtp_ctx *mtp);
+int  qwen4_mtp_truncate(qwen4_mtp_ctx *mtp, int new_pos);
+void qwen4_mtp_cleanup(qwen4_mtp_ctx *mtp);
+
+/* Catch up MTP KV cache on `n_tokens` committed tokens (`tokens[0..n_tokens-1]`), where
+ * `h_after_rows` (`[n_tokens, 8192]`) holds the trunk pre-head residuals produced by those
+ * tokens (`tokens[0]` pairs with `mtp->pending_h`, `tokens[k]` pairs with `h_after_rows[k-1]`,
+ * and `mtp->pending_h` becomes `h_after_rows[n_tokens - 1]`). Skips the 248,320-row LM head. */
+int  qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
+                       const float *h_after_rows, size_t n_tokens);
+
+/* Draft up to `n_max` tokens starting from `id_last` at `mtp->pos`, then restore `mtp->pos`
+ * so the speculative KV region is clean before target verification. */
+int  qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
+                     int *out_draft, int *out_count);
+
+/* ============================================================================
+ * 2. Ranked + Adaptive N-Gram Simple Drafter (`common/ngram-map.cpp` + `ngram-adaptive.h`)
+ * ============================================================================ */
+typedef struct {
+    uint16_t size_ngram; /* default 6 */
+    uint16_t size_mgram; /* default 127 (adaptive) or 8/12 (fixed) */
+    int      adaptive;   /* 1: 8/12/31/63/127 adaptive width controller */
+    int      rank;       /* 1: rank up to 16 recent matches within 4096 tokens by backwards span */
+    int      retry;      /* 0 by production default (`qwen4-suffix-mtp-20261211.md`) */
+    int      wide_alone; /* 1 when single active sequence (enables 63 & 127 rungs) */
+} qwen4_ngram_config;
+
+typedef struct {
+    double rates[5];
+    int    retried[5];
+    int    level;
+    int    strong_copies;
+    int    retry_pending;
+    int    fallback;
+    int    last_match;
+    int    last_ceiling;
+} qwen4_ngram_adaptive_state;
+
+void   qwen4_ngram_config_default(qwen4_ngram_config *cfg);
+void   qwen4_ngram_adaptive_reset(qwen4_ngram_adaptive_state *st);
+size_t qwen4_ngram_simple_draft(uint16_t size_ngram, uint16_t size_mgram,
+                                const int *tokens, size_t n_tokens, int sampled,
+                                int *out_draft, int *out_matched, int rank);
+size_t qwen4_ngram_propose(const qwen4_ngram_config *cfg,
+                           qwen4_ngram_adaptive_state *st,
+                           const int *history, size_t n_history,
+                           int id_last, int max_draft, int *out_draft);
+void   qwen4_ngram_observe(const qwen4_ngram_config *cfg,
+                           qwen4_ngram_adaptive_state *st,
+                           int offered, int accepted, int64_t elapsed_us);
+
+/* ============================================================================
+ * 3. Unified Speculative + Prefix-Cached Session (`qwen4_session`)
+ * ============================================================================ */
+typedef struct {
+    int      max_tokens;
+    int      eos_id;
+    int      stop_on_eos;
+    float    temperature;      /* <= 0.0f -> exact greedy argmax */
+    int      top_k;            /* <= 0 -> disabled */
+    float    top_p;            /* >= 1.0f or <= 0.0f -> disabled */
+    float    min_p;            /* <= 0.0f -> disabled */
+    uint64_t seed;
+
+    int      enable_ngram;     /* 1: try ranked/adaptive n-gram drafter first */
+    int      enable_mtp;       /* 1: fall back to MTP drafter when ready */
+    int      mtp_draft_max;    /* default 1 (per CIX P1 qualification) */
+    float    mtp_p_min;        /* default 0.0f */
+    int      use_prefix_cache; /* 1: reuse QSA KV + GDN/PLE checkpoints across calls */
+    qwen4_ngram_config ngram;
+} qwen4_generate_params;
+
+typedef struct {
+    size_t   prompt_tokens;
+    size_t   cached_tokens;
+    size_t   evaluated_prompt_tokens;
+    int      generated_tokens;
+    int      stopped_eos;
+    int      stopped_callback;
+    double   prefill_ms;
+    double   decode_ms;        /* post-prefill wall time for tokens 2..generated_tokens */
+    int      decode_tokens;    /* max(0, generated_tokens - 1) */
+
+    uint64_t target_passes;
+    uint64_t ngram_drafts;
+    uint64_t ngram_offered;
+    uint64_t ngram_accepted;
+    uint64_t mtp_drafts;
+    uint64_t mtp_offered;
+    uint64_t mtp_accepted;
+    uint64_t zero_replay_rejects;
+    uint64_t tail_replays;
+    uint64_t engram_hits_delta;
+    uint64_t engram_misses_delta;
+} qwen4_generate_result;
+
+/* Return 0 to continue generation, nonzero to stop cleanly (e.g. stop string or SSE disconnect). */
+typedef int (*qwen4_token_cb)(int token_id, int index, void *user_data);
+
+typedef struct {
+    forward_pass_ctx       *engine;
+    qwen4_mtp_ctx          *mtp;        /* optional (may be NULL or !mtp->ready) */
+
+    int                    *tokens;     /* [capacity] materialized token IDs (0..n_cached-1) */
+    size_t                  capacity;
+    size_t                  n_cached;
+
+    /* Lazily allocated ring of hybrid checkpoints (~66.2 MiB per allocated slot). */
+    qwen4_state_checkpoint *ckpts[QWEN4_MAX_CHECKPOINTS];
+    uint64_t                ckpt_stamp[QWEN4_MAX_CHECKPOINTS];
+    uint64_t                ckpt_clock;
+    qwen4_state_checkpoint *step_ckpt;  /* reusable post-t=0 zero-replay buffer */
+
+    /* Cumulative session telemetry (exposed on /slots). */
+    uint64_t total_requests;
+    uint64_t total_prompt_tokens;
+    uint64_t total_cached_tokens;
+    uint64_t total_generated_tokens;
+    uint64_t total_ngram_offered;
+    uint64_t total_ngram_accepted;
+    uint64_t total_mtp_offered;
+    uint64_t total_mtp_accepted;
+} qwen4_session;
+
+void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id);
+int  qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_ctx *mtp);
+void qwen4_session_reset(qwen4_session *sess);
+void qwen4_session_cleanup(qwen4_session *sess);
+
+int  qwen4_session_generate(qwen4_session *sess,
+                            const int *prompt_tokens, size_t n_prompt,
+                            const qwen4_generate_params *params,
+                            int *out_tokens, int out_cap,
+                            qwen4_token_cb on_token, void *cb_user,
+                            qwen4_generate_result *result);
+
+#endif /* ZHOUYI_SPECULATIVE_H */

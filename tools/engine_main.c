@@ -21,6 +21,7 @@
 
 #include "engine.h"
 #include "gguf.h"
+#include "speculative.h"
 #include "tokenizer.h"
 
 static int greedy_argmax(const float *logits, int n) {
@@ -80,6 +81,246 @@ static int check_model(const char *const paths[3]) {
     forward_pass_cleanup(&ctx);
     gguf_set_close(&set);
     return rc == 0 ? 0 : 1;
+}
+
+typedef struct {
+    const char *mtp_model;
+    const char *spec_type;
+    int         ngram_n;
+    int         ngram_m;
+    int         ngram_adaptive;
+    int         ngram_rank;
+    int         mtp_draft_max;
+    int         repeat_warm;
+} cli_spec_opts;
+
+static int generate_speculative(const char *prompt, int max_tokens,
+                                const char *const paths[3], int use_npu,
+                                const cli_spec_opts *sopts) {
+    if (!prompt || max_tokens < 1 || max_tokens > 4096 || !sopts) {
+        fprintf(stderr, "engine_main: invalid prompt or --max-tokens (expected 1..4096)\n");
+        return 2;
+    }
+    gguf_model_set set;
+    if (gguf_set_open(&set, paths, 3) != 0) {
+        fprintf(stderr, "engine_main: failed to open GGUF shards\n");
+        return 1;
+    }
+
+    qwen_tokenizer tokenizer;
+    forward_pass_ctx ctx;
+    qwen4_mtp_ctx mtp;
+    qwen4_session sess;
+    zhouyi_dev npu_dev;
+    prefill_ctx npu_prefill;
+    int npu_opened = 0, npu_ready = 0;
+    int mtp_ok = 0;
+    memset(&mtp, 0, sizeof(mtp));
+    memset(&sess, 0, sizeof(sess));
+    memset(&npu_dev, 0, sizeof(npu_dev));
+    memset(&npu_prefill, 0, sizeof(npu_prefill));
+
+    if (tokenizer_init(&tokenizer, &set) != 0) {
+        fprintf(stderr, "engine_main: tokenizer_init failed\n");
+        gguf_set_close(&set);
+        return 1;
+    }
+    if (forward_pass_init(&ctx, &set, 0, 0) != 0) {
+        fprintf(stderr, "engine_main: forward_pass_init failed\n");
+        tokenizer_cleanup(&tokenizer);
+        gguf_set_close(&set);
+        return 1;
+    }
+
+    int want_ngram = 1;
+    int want_mtp = (sopts->mtp_model && sopts->mtp_model[0]) ? 1 : 0;
+    if (sopts->spec_type && sopts->spec_type[0]) {
+        want_ngram = strstr(sopts->spec_type, "ngram") != NULL;
+        want_mtp   = strstr(sopts->spec_type, "mtp") != NULL;
+        if (strcmp(sopts->spec_type, "none") == 0) {
+            want_ngram = 0;
+            want_mtp = 0;
+        }
+    }
+
+    if (want_mtp) {
+        if (qwen4_mtp_init(&mtp, &ctx, &set, sopts->mtp_model) != 0) {
+            fprintf(stderr, "engine_main: failed to initialize MTP draft model '%s'\n",
+                    sopts->mtp_model ? sopts->mtp_model : "(inline)");
+            forward_pass_cleanup(&ctx);
+            tokenizer_cleanup(&tokenizer);
+            gguf_set_close(&set);
+            return 1;
+        }
+        mtp_ok = 1;
+        fprintf(stderr, "engine_main: MTP blk.40 ready (shares_embd=%d, shares_output=%d, gate_type=%s)\n",
+                mtp.shares_embd, mtp.shares_output, ggml_type_name(mtp.gate_exp_type));
+    }
+
+    if (use_npu) {
+        if (zhouyi_open(&npu_dev, "/dev/aipu") == 0) {
+            npu_opened = 1;
+            if (prefill_init(&npu_prefill, &npu_dev, 0, "assets/q4m_24x512x2048") == 0) {
+                npu_ready = 1;
+                ctx.npu_dev = &npu_dev;
+                ctx.npu_prefill = &npu_prefill;
+                fprintf(stderr, "engine_main: Zhouyi prefill enabled (full 24-row routes only); CPU fallback active\n");
+            } else {
+                fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
+            }
+        } else {
+            fprintf(stderr, "engine_main: /dev/aipu unavailable (%s); using CPU fallback\n", strerror(errno));
+        }
+    }
+
+    if (qwen4_session_init(&sess, &ctx, mtp_ok ? &mtp : NULL) != 0) {
+        fprintf(stderr, "engine_main: session init failed\n");
+        if (npu_ready) prefill_cleanup(&npu_prefill);
+        if (npu_opened) zhouyi_close(&npu_dev);
+        qwen4_mtp_cleanup(&mtp);
+        forward_pass_cleanup(&ctx);
+        tokenizer_cleanup(&tokenizer);
+        gguf_set_close(&set);
+        return 1;
+    }
+
+    size_t prompt_cap = strlen(prompt) * 4 + 64;
+    int *prompt_ids = malloc(prompt_cap * sizeof(int));
+    int *generated = malloc((size_t) max_tokens * sizeof(int));
+    if (!prompt_ids || !generated) {
+        free(prompt_ids); free(generated);
+        qwen4_session_cleanup(&sess);
+        if (npu_ready) prefill_cleanup(&npu_prefill);
+        if (npu_opened) zhouyi_close(&npu_dev);
+        qwen4_mtp_cleanup(&mtp);
+        forward_pass_cleanup(&ctx);
+        tokenizer_cleanup(&tokenizer);
+        gguf_set_close(&set);
+        return 1;
+    }
+
+    size_t prompt_n = 0;
+    if (tokenizer_encode(&tokenizer, prompt, prompt_ids, prompt_cap, &prompt_n) != 0 ||
+        prompt_n == 0 || prompt_n + (size_t) max_tokens > QWEN4_DEFAULT_CONTEXT) {
+        fprintf(stderr, "engine_main: tokenization failed or prompt exceeds context\n");
+        free(prompt_ids); free(generated);
+        qwen4_session_cleanup(&sess);
+        if (npu_ready) prefill_cleanup(&npu_prefill);
+        if (npu_opened) zhouyi_close(&npu_dev);
+        qwen4_mtp_cleanup(&mtp);
+        forward_pass_cleanup(&ctx);
+        tokenizer_cleanup(&tokenizer);
+        gguf_set_close(&set);
+        return 1;
+    }
+
+    qwen4_generate_params gparams;
+    qwen4_generate_params_default(&gparams, tokenizer.eos_id);
+    gparams.max_tokens        = max_tokens;
+    gparams.enable_ngram      = want_ngram;
+    gparams.enable_mtp        = want_mtp && mtp_ok;
+    gparams.mtp_draft_max     = sopts->mtp_draft_max;
+    gparams.ngram.size_ngram  = (uint16_t) sopts->ngram_n;
+    gparams.ngram.size_mgram  = (uint16_t) sopts->ngram_m;
+    gparams.ngram.adaptive    = sopts->ngram_adaptive;
+    gparams.ngram.rank        = sopts->ngram_rank;
+
+    int rc = 0;
+    int rounds = sopts->repeat_warm > 0 ? (1 + sopts->repeat_warm) : 1;
+    for (int r = 0; r < rounds; r++) {
+        qwen4_generate_result gres;
+        printf("timing: begins after GGUF/tokenizer/model/state initialization\n"
+               "prompt tokens: %zu; generating up to %d token(s) (ngram=%d[n=%u,m=%u,adaptive=%d,rank=%d], mtp=%d[max=%d])\n",
+               prompt_n, max_tokens,
+               gparams.enable_ngram, gparams.ngram.size_ngram, gparams.ngram.size_mgram,
+               gparams.ngram.adaptive, gparams.ngram.rank,
+               gparams.enable_mtp, gparams.mtp_draft_max);
+        fflush(stdout);
+
+        if (qwen4_session_generate(&sess, prompt_ids, prompt_n, &gparams,
+                                   generated, max_tokens, NULL, NULL, &gres) != 0) {
+            fprintf(stderr, "engine_main: speculative generation failed\n");
+            rc = 1;
+            break;
+        }
+
+        int ngenerated = gres.generated_tokens;
+        int output_tokens = ngenerated;
+        if (output_tokens > 0 && generated[output_tokens - 1] == tokenizer.eos_id) output_tokens--;
+        size_t output_cap = 1;
+        for (int i = 0; i < output_tokens; i++) {
+            size_t token_len = tokenizer.lengths[generated[i]];
+            if (output_cap > SIZE_MAX - token_len) { rc = 1; break; }
+            output_cap += token_len;
+        }
+        char *output_text = rc == 0 ? malloc(output_cap) : NULL;
+        size_t output_n = 0;
+        if (rc == 0 && (!output_text ||
+            tokenizer_decode(&tokenizer, generated, (size_t) output_tokens,
+                             output_text, output_cap, &output_n) != 0)) {
+            fprintf(stderr, "engine_main: output decode failed\n");
+            rc = 1;
+        }
+        if (rc == 0) {
+            printf("output: ");
+            if (output_n > 0) fwrite(output_text, 1, output_n, stdout);
+            printf("\n");
+        }
+        free(output_text);
+        if (rc != 0) break;
+
+        printf("token_ids:");
+        for (int i = 0; i < ngenerated; i++) printf(" %d", generated[i]);
+        double prefill_tps = gres.prefill_ms > 0.0
+                           ? (double) gres.evaluated_prompt_tokens * 1000.0 / gres.prefill_ms : 0.0;
+        double decode_tps  = gres.decode_ms > 0.0 && gres.decode_tokens > 0
+                           ? (double) gres.decode_tokens * 1000.0 / gres.decode_ms : 0.0;
+        double decode_mean = gres.decode_tokens > 0
+                           ? gres.decode_ms / (double) gres.decode_tokens : 0.0;
+        printf("\nmetrics: prompt=%zu tokens (cached=%zu, eval=%zu) prefill=%.3f ms (%.3f tok/s), decoded=%d tokens (post_prefill=%d), decode_mean=%.3f ms/token (%.3f tok/s), eos=%d\n",
+               gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
+               gres.prefill_ms, prefill_tps, ngenerated, gres.decode_tokens,
+               decode_mean, decode_tps, tokenizer.eos_id);
+        printf("speculative: target_passes=%llu ngram=%llu/%llu (drafts=%llu) mtp=%llu/%llu (drafts=%llu) zero_replay=%llu tail_replays=%llu engram_hits=%llu/%llu\n",
+               (unsigned long long) gres.target_passes,
+               (unsigned long long) gres.ngram_accepted,
+               (unsigned long long) gres.ngram_offered,
+               (unsigned long long) gres.ngram_drafts,
+               (unsigned long long) gres.mtp_accepted,
+               (unsigned long long) gres.mtp_offered,
+               (unsigned long long) gres.mtp_drafts,
+               (unsigned long long) gres.zero_replay_rejects,
+               (unsigned long long) gres.tail_replays,
+               (unsigned long long) gres.engram_hits_delta,
+               (unsigned long long) (gres.engram_hits_delta + gres.engram_misses_delta));
+    }
+
+    free(prompt_ids);
+    free(generated);
+    ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
+    qwen4_session_cleanup(&sess);
+    if (npu_ready) prefill_cleanup(&npu_prefill);
+    if (npu_opened && zhouyi_close(&npu_dev) != 0) rc = 1;
+    qwen4_mtp_cleanup(&mtp);
+    forward_pass_cleanup(&ctx);
+    tokenizer_cleanup(&tokenizer);
+    gguf_set_close(&set);
+    return rc;
+}
+
+static char *read_prompt_file(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0 || sz > 8 * 1024 * 1024L || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    char *buf = malloc((size_t) sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t got = fread(buf, 1, (size_t) sz, fp);
+    fclose(fp);
+    if (got != (size_t) sz) { free(buf); return NULL; }
+    buf[sz] = '\0';
+    return buf;
 }
 
 static int generate(const char *prompt, int max_tokens, const char *const paths[3], int use_npu) {
@@ -229,13 +470,54 @@ int main(int argc, char **argv) {
     }
 
     const char *prompt = NULL;
+    const char *prompt_file = NULL;
+    char *owned_prompt = NULL;
     int max_tokens = 16;
     int use_npu = 0;
+    int use_spec_cli = 0;
+    cli_spec_opts sopts = {
+        .mtp_model      = NULL,
+        .spec_type      = NULL,
+        .ngram_n        = 6,
+        .ngram_m        = 127,
+        .ngram_adaptive = 1,
+        .ngram_rank     = 1,
+        .mtp_draft_max  = 1,
+        .repeat_warm    = 0,
+    };
     const char *paths[3] = {NULL, NULL, NULL};
     int npaths = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
             prompt = argv[++i];
+        } else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) {
+            prompt_file = argv[++i];
+        } else if ((strcmp(argv[i], "--mtp-model") == 0 ||
+                    strcmp(argv[i], "--spec-draft-model") == 0 ||
+                    strcmp(argv[i], "-md") == 0) && i + 1 < argc) {
+            sopts.mtp_model = argv[++i];
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--spec-type") == 0 && i + 1 < argc) {
+            sopts.spec_type = argv[++i];
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--ngram-n") == 0 && i + 1 < argc) {
+            sopts.ngram_n = atoi(argv[++i]);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--ngram-m") == 0 && i + 1 < argc) {
+            sopts.ngram_m = atoi(argv[++i]);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--no-ngram-adaptive") == 0) {
+            sopts.ngram_adaptive = 0;
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--no-ngram-rank") == 0) {
+            sopts.ngram_rank = 0;
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--mtp-draft-max") == 0 && i + 1 < argc) {
+            sopts.mtp_draft_max = atoi(argv[++i]);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--repeat-warm") == 0 && i + 1 < argc) {
+            sopts.repeat_warm = atoi(argv[++i]);
+            use_spec_cli = 1;
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
@@ -257,12 +539,27 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (prompt && npaths == 3) return generate(prompt, max_tokens, paths, use_npu);
+    if (prompt_file) {
+        owned_prompt = read_prompt_file(prompt_file);
+        if (!owned_prompt) {
+            fprintf(stderr, "failed to read --prompt-file '%s'\n", prompt_file);
+            return 2;
+        }
+        prompt = owned_prompt;
+    }
+    if (prompt && npaths == 3) {
+        int rc = use_spec_cli
+               ? generate_speculative(prompt, max_tokens, paths, use_npu, &sopts)
+               : generate(prompt, max_tokens, paths, use_npu);
+        free(owned_prompt);
+        return rc;
+    }
+    free(owned_prompt);
 
     fprintf(stderr,
             "usage:\n"
             "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
-            "  %s --prompt \"text\" [--max-tokens N] [--npu] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+            "  %s --prompt \"text\" [--max-tokens N] [--npu] [--mtp-model <mtp.gguf>] [--spec-type ngram-simple,draft-mtp] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
             argv[0], argv[0]);
     return 2;
 }

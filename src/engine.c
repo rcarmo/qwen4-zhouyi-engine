@@ -101,6 +101,10 @@ fail:
     return -1;
 }
 
+static inline int qwen4_ssm_slot(int b) {
+    return b - (b / 4);
+}
+
 void forward_pass_reset(forward_pass_ctx *ctx) {
     if (!ctx) return;
     ctx->pos = 0;
@@ -108,6 +112,158 @@ void forward_pass_reset(forward_pass_ctx *ctx) {
         if (ctx->blocks[b].is_qsa) qwen4_attention_state_reset(ctx->kv_cache[b]);
         else qwen4_recurrent_state_reset(ctx->ssm_state[b]);
     }
+}
+
+int forward_pass_truncate_kv(forward_pass_ctx *ctx, int new_pos) {
+    if (!ctx || new_pos < 0 || new_pos > ctx->pos) return -1;
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (ctx->blocks[b].is_qsa) {
+            if (qwen4_attention_state_truncate(ctx->kv_cache[b], (size_t) new_pos) != 0)
+                return -1;
+        }
+    }
+    ctx->pos = new_pos;
+    return 0;
+}
+
+int qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_h,
+                          qwen4_state_checkpoint *ckpt) {
+    if (!ctx || !ckpt || ctx->pos < 0) return -1;
+    int ssm_blocks[QWEN4_N_SSM_BLOCKS];
+    int n_ssm = 0;
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (!ctx->blocks[b].is_qsa) ssm_blocks[n_ssm++] = b;
+    }
+    if (n_ssm != QWEN4_N_SSM_BLOCKS) return -1;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static)
+#endif
+    for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
+        int b = ssm_blocks[s];
+        const qwen4_recurrent_state *st = (const qwen4_recurrent_state *) ctx->ssm_state[b];
+        memcpy(ckpt->ssm[s].conv_history, st->conv_history, sizeof(st->conv_history));
+        memcpy(ckpt->ssm[s].delta_state, st->delta_state, sizeof(st->delta_state));
+    }
+    memset(&ckpt->ple, 0, sizeof(ckpt->ple));
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (ctx->blocks[b].ple.enabled && ctx->ssm_state[b]) {
+            const qwen4_recurrent_state *st = (const qwen4_recurrent_state *) ctx->ssm_state[b];
+            memcpy(ckpt->ple.ple_conv_history, st->ple_conv_history, sizeof(st->ple_conv_history));
+            memcpy(ckpt->ple.ple_prev_tokens, st->ple_prev_tokens, sizeof(st->ple_prev_tokens));
+            ckpt->ple.ple_prev_count = st->ple_prev_count;
+            break;
+        }
+    }
+    if (mtp_pending_h) {
+        memcpy(ckpt->mtp_pending_h, mtp_pending_h, QWEN4_HC_DIM * sizeof(float));
+    } else {
+        memset(ckpt->mtp_pending_h, 0, sizeof(ckpt->mtp_pending_h));
+    }
+    ckpt->pos = ctx->pos;
+    ckpt->valid = 1;
+    return 0;
+}
+
+int qwen4_checkpoint_restore(forward_pass_ctx *ctx, float *mtp_pending_h_out,
+                             const qwen4_state_checkpoint *ckpt) {
+    if (!ctx || !ckpt || !ckpt->valid || ckpt->pos < 0 || ckpt->pos > ctx->pos) return -1;
+    if (forward_pass_truncate_kv(ctx, ckpt->pos) != 0) return -1;
+
+    int ssm_blocks[QWEN4_N_SSM_BLOCKS];
+    int n_ssm = 0;
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (!ctx->blocks[b].is_qsa) ssm_blocks[n_ssm++] = b;
+    }
+    if (n_ssm != QWEN4_N_SSM_BLOCKS) return -1;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static)
+#endif
+    for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
+        int b = ssm_blocks[s];
+        qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
+        memcpy(st->conv_history, ckpt->ssm[s].conv_history, sizeof(st->conv_history));
+        memcpy(st->delta_state, ckpt->ssm[s].delta_state, sizeof(st->delta_state));
+    }
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (ctx->blocks[b].ple.enabled && ctx->ssm_state[b]) {
+            qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
+            memcpy(st->ple_conv_history, ckpt->ple.ple_conv_history, sizeof(st->ple_conv_history));
+            memcpy(st->ple_prev_tokens, ckpt->ple.ple_prev_tokens, sizeof(st->ple_prev_tokens));
+            st->ple_prev_count = ckpt->ple.ple_prev_count;
+            break;
+        }
+    }
+    if (mtp_pending_h_out) {
+        memcpy(mtp_pending_h_out, ckpt->mtp_pending_h, QWEN4_HC_DIM * sizeof(float));
+    }
+    return 0;
+}
+
+int forward_pass_fast_forward_accepted(forward_pass_ctx *ctx,
+                                       const qwen4_state_checkpoint *post_t0_ckpt,
+                                       const int *draft_tokens, int accepted) {
+    if (!ctx || !post_t0_ckpt || !post_t0_ckpt->valid || !draft_tokens || accepted <= 0)
+        return -1;
+    const int target_pos = post_t0_ckpt->pos + accepted;
+    if (post_t0_ckpt->pos < 0 || target_pos > ctx->pos) return -1;
+
+    /* 1. Truncate QSA KV/indexer caches directly to `target_pos` (already computed causally!) */
+    if (forward_pass_truncate_kv(ctx, target_pos) != 0) return -1;
+
+    /* 2. Restore recurrent + PLE state to post-t=0 (`post_t0_ckpt->pos`), then fast-forward
+     *    only the L2-resident GDN states + PLE history across `accepted` verified steps! */
+    int ssm_blocks[QWEN4_N_SSM_BLOCKS];
+    int n_ssm = 0;
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (!ctx->blocks[b].is_qsa) ssm_blocks[n_ssm++] = b;
+    }
+    if (n_ssm != QWEN4_N_SSM_BLOCKS) return -1;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static)
+#endif
+    for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
+        int b = ssm_blocks[s];
+        qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
+        memcpy(st->conv_history, post_t0_ckpt->ssm[s].conv_history, sizeof(st->conv_history));
+        memcpy(st->delta_state, post_t0_ckpt->ssm[s].delta_state, sizeof(st->delta_state));
+    }
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (ctx->blocks[b].ple.enabled && ctx->ssm_state[b]) {
+            qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
+            memcpy(st->ple_conv_history, post_t0_ckpt->ple.ple_conv_history,
+                   sizeof(st->ple_conv_history));
+            memcpy(st->ple_prev_tokens, post_t0_ckpt->ple.ple_prev_tokens,
+                   sizeof(st->ple_prev_tokens));
+            st->ple_prev_count = post_t0_ckpt->ple.ple_prev_count;
+            if (ple_fast_forward(&ctx->blocks[b].ple, st, draft_tokens, (size_t) accepted) != 0)
+                return -1;
+            break;
+        }
+    }
+    for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
+        int b = ssm_blocks[s];
+        if (ssm_fast_forward(&ctx->blocks[b].ssm, ctx->ssm_state[b], accepted) != 0)
+            return -1;
+    }
+    ctx->pos = target_pos;
+    return 0;
+}
+
+void forward_pass_engram_stats(const forward_pass_ctx *ctx, uint64_t *hits, uint64_t *misses) {
+    uint64_t h = 0, m = 0;
+    if (ctx) {
+        for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+            if (ctx->blocks[b].ple.enabled) {
+                h += ctx->blocks[b].ple.engram_hits;
+                m += ctx->blocks[b].ple.engram_misses;
+            }
+        }
+    }
+    if (hits) *hits = h;
+    if (misses) *misses = m;
 }
 
 void forward_pass_cleanup(forward_pass_ctx *ctx) {
@@ -240,22 +396,28 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         const size_t per_exp_bytes = 2u * GATE_UP_EXPERT_BYTES + DOWN_EXPERT_BYTES;
         if (n_active * 3u <= ctx->expert_cache.max_entries &&
             n_active <= ctx->expert_cache.max_bytes / per_exp_bytes) {
-            const size_t q8k_row = (QWEN4_N_EMBD / 256u) * 292u;
-            uint8_t *all_q8k = malloc(n_rows * q8k_row);
-            size_t *assign_tok = malloc(total_assign * sizeof(size_t));
-            int *assign_slot = malloc(total_assign * sizeof(int));
-            float *all_exp_out = malloc(total_assign * QWEN4_N_EMBD * sizeof(float));
+            const size_t q8k_in_row  = (QWEN4_N_EMBD / 256u) * 292u;
+            const size_t q8k_act_row = (QWEN4_FFN_EXP / 256u) * 292u;
+            uint8_t *all_q8k     = malloc(n_rows * q8k_in_row);
+            uint8_t *grouped_q8k = malloc(total_assign * q8k_in_row);
+            float   *act_all     = malloc(total_assign * QWEN4_FFN_EXP * sizeof(float));
+            uint8_t *act_q8k     = malloc(total_assign * q8k_act_row);
+            size_t  *assign_tok  = malloc(total_assign * sizeof(size_t));
+            int     *assign_slot = malloc(total_assign * sizeof(int));
+            float   *all_exp_out = malloc(total_assign * QWEN4_N_EMBD * sizeof(float));
             const uint8_t *agw[QWEN4_N_EXPERTS], *auw[QWEN4_N_EXPERTS], *adw[QWEN4_N_EXPERTS];
             memset(agw, 0, sizeof(agw));
             memset(auw, 0, sizeof(auw));
             memset(adw, 0, sizeof(adw));
 
-            if (!all_q8k || !assign_tok || !assign_slot || !all_exp_out) {
-                free(all_q8k); free(assign_tok); free(assign_slot); free(all_exp_out);
+            if (!all_q8k || !grouped_q8k || !act_all || !act_q8k ||
+                !assign_tok || !assign_slot || !all_exp_out) {
+                free(all_q8k); free(grouped_q8k); free(act_all); free(act_q8k);
+                free(assign_tok); free(assign_slot); free(all_exp_out);
                 goto cleanup;
             }
             for (size_t t = 0; t < n_rows; t++) {
-                q8k_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8k + t * q8k_row, QWEN4_N_EMBD);
+                q8k_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8k + t * q8k_in_row, QWEN4_N_EMBD);
             }
             size_t cur_pos[QWEN4_N_EXPERTS];
             memcpy(cur_pos, exp_offs, n_active * sizeof(size_t));
@@ -265,6 +427,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                     size_t p = cur_pos[u]++;
                     assign_tok[p] = t;
                     assign_slot[p] = k;
+                    memcpy(grouped_q8k + p * q8k_in_row, all_q8k + t * q8k_in_row, q8k_in_row);
                 }
             }
             int acq_ok = 1;
@@ -279,38 +442,86 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 if (!agw[u] || !auw[u] || !adw[u]) { acq_ok = 0; break; }
             }
             int any_fail = !acq_ok;
+            const size_t n_tiles = n_active * 4u;
             if (acq_ok) {
+                /* Stage 1: 4x128 gate/up + SwiGLU tiles per active expert across all 8 cores */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(dynamic, 1) reduction(|:any_fail)
+#pragma omp parallel for num_threads(8) schedule(static) reduction(|:any_fail)
 #endif
-                for (size_t u = 0; u < n_active; u++) {
+                for (size_t tile = 0; tile < n_tiles; tile++) {
+                    size_t u = tile / 4u;
+                    size_t s = tile % 4u;
                     size_t off = exp_offs[u];
                     size_t cnt = exp_offs[u + 1] - off;
-                    uint8_t sub_stack[8 * ((QWEN4_N_EMBD / 256u) * 292u)];
-                    float out_stack[8 * QWEN4_N_EMBD];
-                    uint8_t *sub_q8k = cnt <= 8 ? sub_stack : malloc(cnt * q8k_row);
-                    float *sub_out = cnt <= 8 ? out_stack : malloc(cnt * QWEN4_N_EMBD * sizeof(float));
-                    if (!sub_q8k || !sub_out) {
-                        if (sub_q8k != sub_stack) free(sub_q8k);
-                        if (sub_out != out_stack) free(sub_out);
+                    const size_t slice_n = QWEN4_FFN_EXP / 4u; /* 128 */
+                    const size_t r0 = s * slice_n;
+                    const size_t q2_row_bytes = (QWEN4_N_EMBD / 256u) * 84u;
+                    float gs_stack[8 * 128], us_stack[8 * 128];
+                    float *gs = cnt <= 8 ? gs_stack : malloc(cnt * slice_n * sizeof(float));
+                    float *us = cnt <= 8 ? us_stack : malloc(cnt * slice_n * sizeof(float));
+                    if (!gs || !us) {
+                        if (gs != gs_stack) free(gs);
+                        if (us != us_stack) free(us);
                         any_fail = 1;
                         continue;
                     }
-                    for (size_t r = 0; r < cnt; r++) {
-                        memcpy(sub_q8k + r * q8k_row,
-                               all_q8k + assign_tok[off + r] * q8k_row, q8k_row);
-                    }
-                    if (run_packed_expert_rows(sub_q8k, cnt, agw[u], auw[u], adw[u], sub_out) != 0) {
+                    if (matmul_q2k_q8k_prequant(grouped_q8k + off * q8k_in_row,
+                                                agw[u] + r0 * q2_row_bytes,
+                                                gs, cnt, slice_n, QWEN4_N_EMBD) != 0 ||
+                        matmul_q2k_q8k_prequant(grouped_q8k + off * q8k_in_row,
+                                                auw[u] + r0 * q2_row_bytes,
+                                                us, cnt, slice_n, QWEN4_N_EMBD) != 0) {
                         any_fail = 1;
                     } else {
                         for (size_t r = 0; r < cnt; r++) {
-                            size_t dst_slot = assign_tok[off + r] * QWEN4_TOP_K + (size_t) assign_slot[off + r];
-                            memcpy(all_exp_out + dst_slot * QWEN4_N_EMBD,
-                                   sub_out + r * QWEN4_N_EMBD, QWEN4_N_EMBD * sizeof(float));
+                            float *dst_act = act_all + (off + r) * QWEN4_FFN_EXP + r0;
+                            for (size_t i = 0; i < slice_n; i++) {
+                                float g = gs[r * slice_n + i];
+                                dst_act[i] = (g / (1.0f + expf(-g))) * us[r * slice_n + i];
+                            }
                         }
                     }
-                    if (sub_q8k != sub_stack) free(sub_q8k);
-                    if (sub_out != out_stack) free(sub_out);
+                    if (gs != gs_stack) free(gs);
+                    if (us != us_stack) free(us);
+                }
+
+                if (!any_fail) {
+                    for (size_t p = 0; p < total_assign; p++) {
+                        q8k_quant_row(act_all + p * QWEN4_FFN_EXP,
+                                      act_q8k + p * q8k_act_row, QWEN4_FFN_EXP);
+                    }
+                    /* Stage 2: 4x512 Q4_K down tiles per active expert across all 8 cores */
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) reduction(|:any_fail)
+#endif
+                    for (size_t tile = 0; tile < n_tiles; tile++) {
+                        size_t u = tile / 4u;
+                        size_t s = tile % 4u;
+                        size_t off = exp_offs[u];
+                        size_t cnt = exp_offs[u + 1] - off;
+                        const size_t slice_n = QWEN4_N_EMBD / 4u; /* 512 */
+                        const size_t r0 = s * slice_n;
+                        const size_t q4_row_bytes = (QWEN4_FFN_EXP / 256u) * 144u;
+                        float ds_stack[8 * 512];
+                        float *ds = cnt <= 8 ? ds_stack : malloc(cnt * slice_n * sizeof(float));
+                        if (!ds) {
+                            any_fail = 1;
+                            continue;
+                        }
+                        if (matmul_q4k_q8k_prequant(act_q8k + off * q8k_act_row,
+                                                    adw[u] + r0 * q4_row_bytes,
+                                                    ds, cnt, slice_n, QWEN4_FFN_EXP) != 0) {
+                            any_fail = 1;
+                        } else {
+                            for (size_t r = 0; r < cnt; r++) {
+                                size_t dst_slot = assign_tok[off + r] * QWEN4_TOP_K +
+                                                  (size_t) assign_slot[off + r];
+                                memcpy(all_exp_out + dst_slot * QWEN4_N_EMBD + r0,
+                                       ds + r * slice_n, slice_n * sizeof(float));
+                            }
+                        }
+                        if (ds != ds_stack) free(ds);
+                    }
                 }
             }
             for (size_t u = 0; u < n_active; u++) {
@@ -334,7 +545,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                     if (any_fail) break;
                 }
             }
-            free(all_q8k); free(assign_tok); free(assign_slot); free(all_exp_out);
+            free(all_q8k); free(grouped_q8k); free(act_all); free(act_q8k);
+            free(assign_tok); free(assign_slot); free(all_exp_out);
             if (!any_fail) rc = 0;
             goto cleanup;
         }
@@ -388,21 +600,30 @@ cleanup:
     return rc;
 }
 
-int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
-                     int seq_len, float *output_logits) {
-    if (!ctx || !input_tokens || !output_logits || seq_len <= 0) return -1;
+int forward_pass_run_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                        int seq_len, int logits_all, float *output_logits,
+                        float *out_h_nextn, int snap_idx,
+                        qwen4_state_checkpoint *out_ckpt) {
+    if (!ctx || !input_tokens || seq_len <= 0) return -1;
     const size_t T = (size_t) seq_len;
+    const size_t logit_rows = output_logits ? (logits_all ? T : 1u) : 0u;
+    const int do_snap = (out_ckpt != NULL && snap_idx >= 0 && snap_idx < seq_len);
 
-    float *streams  = malloc(T * QWEN4_HC_DIM * sizeof(float));
-    float *mixed    = malloc(T * QWEN4_N_EMBD * sizeof(float));
-    float *inject   = malloc(T * QWEN4_HC_STREAMS * sizeof(float));
-    float *blk_out  = malloc(T * QWEN4_N_EMBD * sizeof(float));
-    float *last_norm = malloc(QWEN4_N_EMBD * sizeof(float));
+    float *streams   = malloc(T * QWEN4_HC_DIM * sizeof(float));
+    float *mixed     = malloc(T * QWEN4_N_EMBD * sizeof(float));
+    float *inject    = malloc(T * QWEN4_HC_STREAMS * sizeof(float));
+    float *blk_out   = malloc(T * QWEN4_N_EMBD * sizeof(float));
+    float *last_norm = logit_rows > 0 ? malloc(logit_rows * QWEN4_N_EMBD * sizeof(float)) : NULL;
     int rc = -1;
     int do_profile = getenv("QWEN4_PROFILE") != NULL;
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
 
-    if (!streams || !mixed || !inject || !blk_out || !last_norm) goto cleanup;
+    if (!streams || !mixed || !inject || !blk_out || (logit_rows > 0 && !last_norm)) goto cleanup;
+    if (out_ckpt) {
+        out_ckpt->valid = 0;
+        memset(&out_ckpt->ple, 0, sizeof(out_ckpt->ple));
+        memset(out_ckpt->mtp_pending_h, 0, sizeof(out_ckpt->mtp_pending_h));
+    }
 
     /* 1. Embed each token and replicate across the 4 hyper-connection streams [T, 4, 2048] */
     for (size_t t = 0; t < T; t++) {
@@ -419,7 +640,10 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
         qwen4_block_ctx *blk = &ctx->blocks[b];
 
         if (blk->ple.enabled) {
-            if (ple_run(&blk->ple, input_tokens, T, ctx->ssm_state[b], streams) != 0) goto cleanup;
+            qwen4_ple_snapshot *psnap = do_snap ? &out_ckpt->ple : NULL;
+            if (ple_run_ex(&blk->ple, input_tokens, T, ctx->ssm_state[b], streams,
+                           do_snap ? snap_idx : -1, psnap) != 0)
+                goto cleanup;
         }
 
         tb = profile_now_ms();
@@ -431,7 +655,9 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
             if (attention_run(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len) != 0)
                 goto cleanup;
         } else {
-            if (ssm_run(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len) != 0)
+            qwen4_ssm_snapshot *ssnap = do_snap ? &out_ckpt->ssm[qwen4_ssm_slot(b)] : NULL;
+            if (ssm_run_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
+                           do_snap ? snap_idx : -1, ssnap) != 0)
                 goto cleanup;
         }
         if (do_profile) {
@@ -453,22 +679,34 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
     }
 
-    /* 3. Final output HC on the last token's 4 streams -> Q8_0 LM head [2048 -> 248320] */
-    tb = profile_now_ms();
-    const float *last_streams = streams + (T - 1) * QWEN4_HC_DIM;
-    if (hc_mix(&ctx->output_hc, last_streams, 1, last_norm, NULL) != 0) goto cleanup;
-    if (matmul_q8_0_f32(last_norm, ctx->output_weight, output_logits,
-                        1, (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
-        goto cleanup;
+    if (out_h_nextn) {
+        memcpy(out_h_nextn, streams, T * QWEN4_HC_DIM * sizeof(float));
     }
-    for (int v = 0; v < ctx->vocab_size; v++) {
-        if (!isfinite(output_logits[v])) goto cleanup;
+    if (do_snap) {
+        memcpy(out_ckpt->mtp_pending_h, streams + (size_t) snap_idx * QWEN4_HC_DIM,
+               QWEN4_HC_DIM * sizeof(float));
+        out_ckpt->pos = ctx->pos + snap_idx + 1;
+        out_ckpt->valid = 1;
+    }
+
+    /* 3. Final output HC -> Q8_0 LM head [2048 -> 248320] when logits are requested */
+    if (logit_rows > 0) {
+        tb = profile_now_ms();
+        const float *head_streams = logits_all ? streams : (streams + (T - 1) * QWEN4_HC_DIM);
+        if (hc_mix(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL) != 0) goto cleanup;
+        if (matmul_q8_0_f32(last_norm, ctx->output_weight, output_logits,
+                            logit_rows, (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
+            goto cleanup;
+        }
+        for (size_t v = 0; v < logit_rows * (size_t) ctx->vocab_size; v++) {
+            if (!isfinite(output_logits[v])) goto cleanup;
+        }
+        if (do_profile) t_head += profile_now_ms() - tb;
     }
 
     if (do_profile) {
-        t_head += profile_now_ms() - tb;
-        fprintf(stderr, "profile forward: HC=%.3fms GDN=%.3fms QSA=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
-                t_hc, t_ssm, t_qsa, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
+        fprintf(stderr, "profile forward(T=%d): HC=%.3fms GDN=%.3fms QSA=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
+                seq_len, t_hc, t_ssm, t_qsa, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
     }
     ctx->pos += seq_len;
     rc = 0;
@@ -480,4 +718,10 @@ cleanup:
     free(blk_out);
     free(last_norm);
     return rc;
+}
+
+int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
+                     int seq_len, float *output_logits) {
+    if (!output_logits) return -1;
+    return forward_pass_run_ex(ctx, input_tokens, seq_len, 0, output_logits, NULL, -1, NULL);
 }

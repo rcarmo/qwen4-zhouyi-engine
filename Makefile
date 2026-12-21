@@ -14,7 +14,7 @@ SHARD1 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf
 SHARD2 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf
 SHARD3 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
 
-CORE_SRCS := src/zhouyi.c src/npu_prefill.c src/gguf.c src/quant.c src/quant_sve.c src/tokenizer.c src/layers.c src/engine.c
+CORE_SRCS := src/zhouyi.c src/npu_prefill.c src/gguf.c src/quant.c src/quant_sve.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c
 CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS))
 
 BINS := \

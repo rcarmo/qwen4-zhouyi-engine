@@ -19,6 +19,7 @@
 #include "npu_prefill.h"
 
 #define QWEN4_VOCAB_SIZE          248320
+#define QWEN4_N_SSM_BLOCKS        30
 #define QWEN4_DEFAULT_RMS_EPS     1e-6f
 /* Decode cache: packed Q2_K/Q4_K panels for 40 blocks x 8 active experts x 3 projections
  * (960 panels, ~1.22 GiB). Retain a bounded 8 GiB window for multi-token continuation hot sets
@@ -68,9 +69,28 @@ typedef struct {
     prefill_ctx *npu_prefill;
 } forward_pass_ctx;
 
+/* Compact ~66.2 MiB hybrid state checkpoint (30 GDN states + blk.1 PLE conv/ngram + MTP h).
+ * QSA KV/indexer caches truncate in O(1) via forward_pass_truncate_kv(). */
+typedef struct {
+    int                valid;
+    int                pos;
+    qwen4_ssm_snapshot ssm[QWEN4_N_SSM_BLOCKS];
+    qwen4_ple_snapshot ple;
+    float              mtp_pending_h[QWEN4_HC_DIM];
+} qwen4_state_checkpoint;
+
 int  forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
                        size_t cache_slots, size_t cache_bytes);
 void forward_pass_reset(forward_pass_ctx *ctx);
+int  forward_pass_truncate_kv(forward_pass_ctx *ctx, int new_pos);
+int  qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_h,
+                           qwen4_state_checkpoint *ckpt);
+int  qwen4_checkpoint_restore(forward_pass_ctx *ctx, float *mtp_pending_h_out,
+                              const qwen4_state_checkpoint *ckpt);
+int  forward_pass_fast_forward_accepted(forward_pass_ctx *ctx,
+                                        const qwen4_state_checkpoint *post_t0_ckpt,
+                                        const int *draft_tokens, int accepted);
+void forward_pass_engram_stats(const forward_pass_ctx *ctx, uint64_t *hits, uint64_t *misses);
 void forward_pass_cleanup(forward_pass_ctx *ctx);
 
 /* Production helpers exposed for deterministic offline unit/integration testing in check_cpu */
@@ -81,5 +101,14 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 /* Full 40-block forward pass -> writes `vocab_size` (248,320) finite logits for the final token. */
 int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
                      int seq_len, float *output_logits);
+
+/* Extended forward pass supporting head-free prefill/catchup, batched speculative verification
+ * (`logits_all=1`), pre-head 4-stream `h_nextn` export for MTP, and an optional in-pass snapshot
+ * right after token `snap_idx` (`0 <= snap_idx < seq_len`, e.g. `0` for zero-replay speculative
+ * rejection or `seq_len - 2` for single-pass prompt prefix checkpointing). */
+int forward_pass_run_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                        int seq_len, int logits_all, float *output_logits,
+                        float *out_h_nextn, int snap_idx,
+                        qwen4_state_checkpoint *out_ckpt);
 
 #endif /* ZHOUYI_ENGINE_H */

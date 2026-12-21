@@ -16,12 +16,30 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* IEEE-754 half / bfloat16 conversions (exact subnormals, round-to-nearest-even, NaN preserving) */
 uint16_t q4k_f32_to_f16(float f);
 float    q4k_f16_to_f32(uint16_t h);
 float    bf16_to_f32(uint16_t b);
 uint16_t f32_to_bf16(float f);
+
+static inline float f16_to_f32_fast(uint16_t h) {
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 x;
+    memcpy(&x, &h, 2);
+    return (float) x;
+#else
+    return q4k_f16_to_f32(h);
+#endif
+}
+
+static inline float bf16_to_f32_fast(uint16_t b) {
+    uint32_t u = ((uint32_t) b) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
 
 /* Q4_K (144 B -> 256 weights) + Zhouyi gemm_gs q4m packer */
 void    q4k_superblock(const uint8_t blk[144], uint8_t u[256], float a[8], float b[8]);
@@ -64,10 +82,18 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
 #ifdef __ARM_FEATURE_SVE
 float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);
+void  q2k_q8k_dot_4x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out4);
 float q4k_q8k_dot_sve128(const uint8_t *q4, const uint8_t *q8, size_t blocks);
+void  q4k_q8k_dot_4x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out4);
 float q8_0_q8_0_dot_sve128(const uint8_t *aq, const uint8_t *bq, size_t blocks);
 void q8_0_q8_0_dot_pair_sve128(const uint8_t *aq, const uint8_t *bq0,
                                const uint8_t *bq1, size_t blocks, float *out0, float *out1);
+void q8_0_q8_0_dot_4x2_sve128(const uint8_t *aq, size_t aq_stride,
+                              const uint8_t *bq0, const uint8_t *bq1,
+                              size_t blocks, float *c0, float *c1, float *c2, float *c3,
+                              size_t c_col1_off);
 #endif
 
 #endif /* ZHOUYI_QUANT_H */

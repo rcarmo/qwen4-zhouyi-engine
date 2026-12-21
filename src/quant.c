@@ -421,7 +421,13 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
             if (p + 2 < pairs) __builtin_prefetch(B_q8 + (nn + 4) * row_bytes, 0, 0);
             const uint8_t *b0 = B_q8 + nn * row_bytes;
             const uint8_t *b1 = B_q8 + (nn + 1) * row_bytes;
-            for (size_t m = 0; m < M; m++) {
+            size_t m = 0;
+            for (; m + 3 < M; m += 4) {
+                q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
+                                         &C[(m + 0) * N + nn], &C[(m + 1) * N + nn],
+                                         &C[(m + 2) * N + nn], &C[(m + 3) * N + nn], 1);
+            }
+            for (; m < M; m++) {
                 q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb,
                                           &C[m * N + nn], &C[m * N + nn + 1]);
             }
@@ -452,7 +458,7 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
 #else
                 for (int j = 0; j < 32; j++) sumi += (int) aqs[j] * (int) bqs[j];
 #endif
-                sum += (q4k_f16_to_f32(rd16(ab)) * q4k_f16_to_f32(rd16(bb))) * (float) sumi;
+                sum += (f16_to_f32_fast(rd16(ab)) * f16_to_f32_fast(rd16(bb))) * (float) sumi;
             }
             C[m * N + nt] = sum;
         }
@@ -612,7 +618,20 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
     for (size_t n = 0; n < N; n++) {
         if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
         const uint8_t *brow = B_q2k + n * nb * 84;
-        for (size_t m = 0; m < M; m++) {
+        size_t m = 0;
+#ifdef __ARM_FEATURE_SVE
+        if (svcntb() == 16) {
+            for (; m + 3 < M; m += 4) {
+                float out4[4];
+                q2k_q8k_dot_4x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out4);
+                C[(m + 0) * N + n] = out4[0];
+                C[(m + 1) * N + n] = out4[1];
+                C[(m + 2) * N + n] = out4[2];
+                C[(m + 3) * N + n] = out4[3];
+            }
+        }
+#endif
+        for (; m < M; m++) {
             C[m * N + n] = q2k_q8k_dot(brow, A_q8k + m * nb * 292, nb);
         }
     }
@@ -642,7 +661,20 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
     for (size_t n = 0; n < N; n++) {
         if (n + 2 < N) __builtin_prefetch(B_q4k + (n + 2) * nb * 144, 0, 0);
         const uint8_t *brow = B_q4k + n * nb * 144;
-        for (size_t m = 0; m < M; m++) {
+        size_t m = 0;
+#ifdef __ARM_FEATURE_SVE
+        if (svcntb() == 16) {
+            for (; m + 3 < M; m += 4) {
+                float out4[4];
+                q4k_q8k_dot_4x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out4);
+                C[(m + 0) * N + n] = out4[0];
+                C[(m + 1) * N + n] = out4[1];
+                C[(m + 2) * N + n] = out4[2];
+                C[(m + 3) * N + n] = out4[3];
+            }
+        }
+#endif
+        for (; m < M; m++) {
             C[m * N + n] = q4k_q8k_dot(brow, A_q8k + m * nb * 292, nb);
         }
     }
@@ -680,7 +712,51 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
     for (size_t n = 0; n < N; n++) {
         const uint16_t *brow = B_bf16 + n * K;
         if (n + 2 < N) __builtin_prefetch(B_bf16 + (n + 2) * K, 0, 0);
-        for (size_t m = 0; m < M; m++) {
+        size_t m = 0;
+#ifdef __aarch64__
+        for (; m + 3 < M; m += 4) {
+            const uint16_t *a0 = abf + (m + 0) * K;
+            const uint16_t *a1 = abf + (m + 1) * K;
+            const uint16_t *a2 = abf + (m + 2) * K;
+            const uint16_t *a3 = abf + (m + 3) * K;
+            float32x4_t c0a = vdupq_n_f32(0.0f), c0b = vdupq_n_f32(0.0f);
+            float32x4_t c1a = vdupq_n_f32(0.0f), c1b = vdupq_n_f32(0.0f);
+            float32x4_t c2a = vdupq_n_f32(0.0f), c2b = vdupq_n_f32(0.0f);
+            float32x4_t c3a = vdupq_n_f32(0.0f), c3b = vdupq_n_f32(0.0f);
+            size_t k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const uint16x8_t vy = vld1q_u16(brow + k);
+                const float32x4_t yf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy), 16));
+                const float32x4_t yf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy), 16));
+#define BF16_ROW_ACC(APTR, CA, CB) do { \
+                    const uint16x8_t vx = vld1q_u16((APTR) + k); \
+                    CA = vfmaq_f32(CA, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16)), yf0); \
+                    CB = vfmaq_f32(CB, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16)), yf1); \
+                } while (0)
+                BF16_ROW_ACC(a0, c0a, c0b);
+                BF16_ROW_ACC(a1, c1a, c1b);
+                BF16_ROW_ACC(a2, c2a, c2b);
+                BF16_ROW_ACC(a3, c3a, c3b);
+#undef BF16_ROW_ACC
+            }
+            float s0 = vaddvq_f32(vaddq_f32(c0a, c0b));
+            float s1 = vaddvq_f32(vaddq_f32(c1a, c1b));
+            float s2 = vaddvq_f32(vaddq_f32(c2a, c2b));
+            float s3 = vaddvq_f32(vaddq_f32(c3a, c3b));
+            for (; k < K; k++) {
+                float yv = bf16_to_f32_fast(brow[k]);
+                s0 += bf16_to_f32_fast(a0[k]) * yv;
+                s1 += bf16_to_f32_fast(a1[k]) * yv;
+                s2 += bf16_to_f32_fast(a2[k]) * yv;
+                s3 += bf16_to_f32_fast(a3[k]) * yv;
+            }
+            C[(m + 0) * N + n] = s0;
+            C[(m + 1) * N + n] = s1;
+            C[(m + 2) * N + n] = s2;
+            C[(m + 3) * N + n] = s3;
+        }
+#endif
+        for (; m < M; m++) {
             const uint16_t *arow = abf + m * K;
 #ifdef __aarch64__
             float32x4_t c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f);
@@ -695,7 +771,7 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
                 c1 = vfmaq_f32(c1, xf0, yf0); c2 = vfmaq_f32(c2, xf1, yf1);
             }
             float sum = vaddvq_f32(vaddq_f32(c1, c2));
-            for (; k < K; k++) sum += bf16_to_f32(arow[k]) * bf16_to_f32(brow[k]);
+            for (; k < K; k++) sum += bf16_to_f32_fast(arow[k]) * bf16_to_f32_fast(brow[k]);
 #else
             float sum = 0.0f;
             for (size_t k = 0; k < K; k++) sum += bf16_to_f32(arow[k]) * bf16_to_f32(brow[k]);
