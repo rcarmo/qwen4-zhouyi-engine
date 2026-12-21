@@ -1,0 +1,528 @@
+/*
+ * Consolidated offline CPU & mocked-driver test suite (`make check-offline`).
+ *
+ * NEVER opens `/dev/aipu` or submits hardware jobs.
+ * Covers:
+ *   - [A1] Mocked `aipu` ioctl ownership, unwind, quarantine & timeout buffer pinning
+ *   - [A3] Offline 13-task q4m parameter planner & bounds checks
+ *   - [B2] Q8_0 subnormal/NaN scales, Q8_0/BF16 matmul parity, IQ4_NL, Q2_K, Q4_K
+ *   - [C1] 4-stream Hyper-Connection mix/combine & head-only mix invariants
+ *   - [C2] Top-8 router normalization, tie-breaking & nonfinite rejection
+ *   - [C3] Expert cache nonzero-block hits, component isolation, pin protection & byte cap
+ *   - [B1/C2/C3] Optional `--shards <s1> <s2> <s3>`: 882-tensor inventory, split blk.36,
+ *                token 42 embedding stride, block 0 cold/warm MoE parity
+ */
+
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include "engine.h"
+#include "gguf.h"
+#include "layers.h"
+#include "npu_prefill.h"
+#include "quant.h"
+#include "tokenizer.h"
+#include "zhouyi.h"
+
+#define ASSERT_TRUE(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+/* ============================================================================
+ * [A1] Mocked /dev/aipu driver fixture (purely in-memory, never touches /dev)
+ * ============================================================================ */
+typedef struct {
+    int      open_ok;
+    int      fail_mmap;
+    int      high_pa;
+    int      wait_mode; /* 0 = DONE, 1 = EXCEPTION, 2 = TIMEOUT */
+    uint64_t next_pa;
+    int      alloc_live;
+    uint64_t last_submitted_id;
+} mock_aipu_state;
+
+static mock_aipu_state g_mock;
+
+static int mock_open(const char *path, int flags) {
+    (void) path; (void) flags;
+    if (!g_mock.open_ok) { errno = ENOENT; return -1; }
+    return 42;
+}
+
+static int mock_close(int fd) {
+    return (fd == 42) ? 0 : -1;
+}
+
+static void *mock_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    (void) addr; (void) prot; (void) flags; (void) fd; (void) off;
+    if (g_mock.fail_mmap) { errno = ENOMEM; return MAP_FAILED; }
+    void *p = calloc(1, len);
+    return p ? p : MAP_FAILED;
+}
+
+static int mock_munmap(void *addr, size_t len) {
+    (void) len;
+    free(addr);
+    return 0;
+}
+
+static int mock_ioctl(int fd, unsigned long req, void *arg) {
+    if (fd != 42) { errno = EBADF; return -1; }
+    if (req == AIPU_IOCTL_QUERY_CAP) {
+        struct aipu_cap *cap = (struct aipu_cap *) arg;
+        memset(cap, 0, sizeof(*cap));
+        cap->partition_cnt = 1;
+        cap->asid_base[0] = 0x100000000ULL;
+        cap->partition_cap.version = AIPU_ISA_VERSION_ZHOUYI_V3;
+        cap->partition_cap.cluster_cnt = 1;
+        cap->partition_cap.clusters[0].core_cnt = 3;
+        cap->partition_cap.clusters[0].tec_cnt = 4;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_ALLOC_GRID_ID) {
+        *(int *) arg = 7;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_REQ_BUF) {
+        struct aipu_buf_request *rq = (struct aipu_buf_request *) arg;
+        rq->desc.bytes = rq->bytes;
+        rq->desc.pa = g_mock.high_pa ? (0x100000000ULL + ZHOUYI_ASID0_LIMIT) : g_mock.next_pa;
+        rq->desc.dev_offset = rq->desc.pa;
+        g_mock.next_pa += rq->bytes;
+        g_mock.alloc_live++;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_FREE_BUF) {
+        g_mock.alloc_live--;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_SCHEDULE_JOB) {
+        struct aipu_job_desc *jd = (struct aipu_job_desc *) arg;
+        g_mock.last_submitted_id = jd->job_id;
+        return 0;
+    }
+    if (req == AIPU_IOCTL_QUERY_STATUS) {
+        struct aipu_job_status_query *q = (struct aipu_job_status_query *) arg;
+        if (g_mock.wait_mode == 2) {
+            q->poll_cnt = 0; /* Timeout simulation */
+            return 0;
+        }
+        q->poll_cnt = 1;
+        q->status[0].job_id = g_mock.last_submitted_id;
+        q->status[0].state = (g_mock.wait_mode == 0) ? AIPU_JOB_STATE_DONE : AIPU_JOB_STATE_EXCEPTION;
+        return 0;
+    }
+    errno = ENOTTY;
+    return -1;
+}
+
+static const zhouyi_ops MOCK_OPS = {
+    .open_fn = mock_open,
+    .close_fn = mock_close,
+    .ioctl_fn = mock_ioctl,
+    .mmap_fn = mock_mmap,
+    .munmap_fn = mock_munmap,
+};
+
+static int test_a1_ownership(void) {
+    zhouyi_dev dev;
+    zhouyi_buf tcbs, data_buf;
+    zhouyi_job job;
+
+    /* 1. Missing device fails cleanly */
+    memset(&g_mock, 0, sizeof(g_mock));
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) != 0, "missing dev must fail");
+
+    /* 2. Normal completion + unwind on mmap failure + ASID0 ceiling check */
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.open_ok = 1;
+    g_mock.next_pa = 0x100100000ULL;
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) == 0, "mock open");
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 0, AIPU_MM_DATA_TYPE_TCB) != 0, "zero-byte alloc rejected");
+
+    g_mock.fail_mmap = 1;
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 4096, AIPU_MM_DATA_TYPE_TCB) != 0, "mmap fail handled");
+    ASSERT_TRUE(g_mock.alloc_live == 0, "failed mmap unwound kernel REQ_BUF");
+    g_mock.fail_mmap = 0;
+
+    g_mock.high_pa = 1;
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 4096, AIPU_MM_DATA_TYPE_TCB) != 0, "ASID0 ceiling enforced");
+    ASSERT_TRUE(g_mock.alloc_live == 0, "out-of-window REQ_BUF unwound");
+    g_mock.high_pa = 0;
+
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 2048, AIPU_MM_DATA_TYPE_TCB) == 0, "alloc tcbs");
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &data_buf, 8192, AIPU_MM_DATA_TYPE_REUSE) == 0, "alloc data");
+    ASSERT_TRUE(zhouyi_pin_job_buf(&dev, &data_buf) == 0, "pin data_buf");
+    ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 13) == 0, "submit 13-task job");
+    ASSERT_TRUE(zhouyi_wait(&dev, &job, 0.05) == 0 && job.state == ZHOUYI_JOB_COMPLETED, "wait DONE");
+    ASSERT_TRUE(zhouyi_free_buf(&dev, &data_buf) == 0, "free data after DONE");
+    ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) == 0, "free tcbs after DONE");
+    ASSERT_TRUE(g_mock.alloc_live == 0 && zhouyi_close(&dev) == 0, "clean close");
+
+    /* 3. Device exception quarantines device, blocks resubmit, but allows freeing retired buffers */
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.open_ok = 1;
+    g_mock.wait_mode = 1; /* EXCEPTION */
+    g_mock.next_pa = 0x100100000ULL;
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) == 0, "open exc");
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 2048, AIPU_MM_DATA_TYPE_TCB) == 0, "alloc exc tcbs");
+    ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) == 0, "submit exc");
+    ASSERT_TRUE(zhouyi_wait(&dev, &job, 0.05) != 0 && job.state == ZHOUYI_JOB_FAILED, "wait FAILED");
+    ASSERT_TRUE(dev.quarantined == 1, "quarantined on exception");
+    ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) != 0, "resubmit denied when quarantined");
+    ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) == 0 && zhouyi_close(&dev) == 0, "free after retired fault");
+
+    /* 4. Timeout -> ZHOUYI_JOB_UNKNOWN: quarantines AND refuses free_buf / close / resubmit */
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.open_ok = 1;
+    g_mock.wait_mode = 2; /* TIMEOUT */
+    g_mock.next_pa = 0x100100000ULL;
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) == 0, "open timeout");
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 2048, AIPU_MM_DATA_TYPE_TCB) == 0, "alloc timeout tcbs");
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &data_buf, 8192, AIPU_MM_DATA_TYPE_REUSE) == 0, "alloc timeout data");
+    ASSERT_TRUE(zhouyi_pin_job_buf(&dev, &data_buf) == 0, "pin timeout data");
+    ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) == 0, "submit timeout");
+    ASSERT_TRUE(zhouyi_wait(&dev, &job, 0.001) != 0 && errno == ETIMEDOUT, "wait ETIMEDOUT");
+    ASSERT_TRUE(job.state == ZHOUYI_JOB_UNKNOWN && dev.quarantined == 1, "UNKNOWN + quarantined");
+    ASSERT_TRUE(zhouyi_free_buf(&dev, &data_buf) != 0 && errno == EBUSY, "pinned data held on timeout");
+    ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) != 0 && errno == EBUSY, "pinned tcbs held on timeout");
+    ASSERT_TRUE(zhouyi_close(&dev) != 0 && errno == EBUSY, "close refused while job UNKNOWN");
+    ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) != 0, "retry refused after timeout");
+
+    /* Release mock heap allocations after verifying rejection */
+    free(data_buf.va);
+    free(tcbs.va);
+    return 0;
+}
+
+/* ============================================================================
+ * [A3] Offline 13-task q4m launch plan check
+ * ============================================================================ */
+static int test_a3_plan(void) {
+    npu_q4m_plan p;
+    /* Undersized C buffer (old M5 bug: 49152 B instead of 792576 B) must be rejected */
+    ASSERT_TRUE(npu_build_q4m_down_plan(&p, 0x10000, NPU_Q4M_DOWN_A_BYTES,
+                                        0x40000, NPU_Q4M_DOWN_B_BYTES,
+                                        0x400000, 49152, 0x500000) != 0,
+                "undersized 49152 B C buffer rejected");
+
+    /* Exact M2 captured device addresses must reproduce M2 task 1 & task 12 words */
+    ASSERT_TRUE(npu_build_q4m_down_plan(&p,
+                                        0xbee0b000u, NPU_Q4M_DOWN_A_BYTES,
+                                        0xbee60000u, NPU_Q4M_DOWN_B_BYTES,
+                                        0xbed49000u, NPU_Q4M_DOWN_C_BYTES,
+                                        0xbee5f000u) == 0,
+                "valid M2 down plan");
+    ASSERT_TRUE(p.words[1][1] - 0xbee60000u == 0x038400u, "task 1 B prefix sum = 15 * 0x3C00");
+    ASSERT_TRUE(p.words[1][2] - 0xbed49000u == 0x010e00u, "task 1 C prefix sum = 15 * 0x1200");
+    ASSERT_TRUE(p.words[3][0] - 0xbee0b000u == 0x006000u, "task 3 A head 1 offset = 0x6000");
+    ASSERT_TRUE(p.words[4][7] == 0xF8000000u && p.words[7][7] == 0xF8030000u, "GSRAM by TEC slot");
+    ASSERT_TRUE(p.words[12][4] == 0 && p.words[12][8] == 0, "task 12 drain barrier");
+    return 0;
+}
+
+/* ============================================================================
+ * [B2] Numerical primitive checks (subnormals, NaNs, Q8_0, IQ4_NL, matmuls)
+ * ============================================================================ */
+static int test_b2_numerics(void) {
+    /* Audit probe from plan.md: Q8_0 block with fp16 0x0001 (2^-24) and code 1 */
+    uint8_t blk[34];
+    memset(blk, 0, sizeof(blk));
+    blk[0] = 0x01; blk[1] = 0x00; /* fp16 smallest positive subnormal = 2^-24 */
+    blk[2] = 1;
+    blk[3] = (uint8_t) -2;
+    float out[32];
+    ASSERT_TRUE(q8_dequant(blk, out, 32) == 0, "q8_dequant subnormal");
+    float want_sub = ldexpf(1.0f, -24);
+    ASSERT_TRUE(out[0] == want_sub && out[1] == -2.0f * want_sub,
+                "fp16 0x0001 subnormal decoded as exact 2^-24 (not 1/1024)");
+
+    /* NaN scale must stay NaN (not turn into +Inf) */
+    blk[0] = 0x01; blk[1] = 0x7E; /* quiet NaN */
+    blk[2] = 1;
+    ASSERT_TRUE(q8_dequant(blk, out, 32) == 0 && isnan(out[0]), "fp16 NaN preserved");
+
+    /* Signed zero scale */
+    blk[0] = 0x00; blk[1] = 0x80;
+    blk[2] = 1;
+    ASSERT_TRUE(q8_dequant(blk, out, 32) == 0 && out[0] == 0.0f && signbit(out[0]), "fp16 -0.0 preserved");
+
+    /* Q8_0 row size for 2048 must be 2176 bytes */
+    ASSERT_TRUE(q8_size(2048) == 2176 && q8_size(31) == 0, "q8_size(2048) == 2176");
+
+    /* matmul_q8_0_f32 must match q8_dequant + matmul_f32 */
+    uint8_t w_q8[2 * 34];
+    memset(w_q8, 0, sizeof(w_q8));
+    uint16_t h_half = q4k_f32_to_f16(0.5f);
+    memcpy(w_q8, &h_half, 2);
+    memcpy(w_q8 + 34, &h_half, 2);
+    for (int i = 0; i < 32; i++) {
+        w_q8[2 + i] = (uint8_t) (i - 10);
+        w_q8[34 + 2 + i] = (uint8_t) (15 - i);
+    }
+    float w_f32[64], x[32], xd[32], c_ref[2], c_q8[2];
+    for (int i = 0; i < 32; i++) x[i] = 0.25f * (float) (i + 1);
+    uint8_t ax_q8[34];
+    float axmax = 0.0f;
+    for (int i = 0; i < 32; i++) if (fabsf(x[i]) > axmax) axmax = fabsf(x[i]);
+    uint16_t axd = q4k_f32_to_f16(axmax / 127.0f);
+    memcpy(ax_q8, &axd, 2);
+    for (int i = 0; i < 32; i++) ax_q8[2 + i] = (int8_t) roundf(x[i] / (axmax / 127.0f));
+    ASSERT_TRUE(q8_dequant(w_q8, w_f32, 64) == 0 && q8_dequant(ax_q8, xd, 32) == 0,
+                "dequant 2 weight rows and Q8_0 activation");
+    ASSERT_TRUE(matmul_f32(xd, w_f32, c_ref, 1, 2, 32) == 0, "matmul_f32 over quantized activation");
+    ASSERT_TRUE(matmul_q8_0_f32(x, w_q8, c_q8, 1, 2, 32) == 0, "matmul_q8_0_f32");
+    ASSERT_TRUE(fabsf(c_ref[0] - c_q8[0]) < 1e-5f && fabsf(c_ref[1] - c_q8[1]) < 1e-5f,
+                "matmul_q8_0_f32 matches F32 reference");
+
+    /* IQ4_NL codebook sanity: nibble 0 -> -127, nibble 15 -> 113 */
+    uint8_t iq_blk[18];
+    memset(iq_blk, 0, sizeof(iq_blk));
+    uint16_t h_one = q4k_f32_to_f16(1.0f);
+    memcpy(iq_blk, &h_one, 2);
+    iq_blk[2] = 0xF0u; /* low nibble = 0 (-127), high nibble = 15 (113) */
+    ASSERT_TRUE(iq4_nl_dequant_row(iq_blk, out, 32) == 0, "iq4_nl_dequant_row");
+    ASSERT_TRUE(out[0] == -127.0f && out[16] == 113.0f, "iq4_nl nibble layout matches ggml");
+    return 0;
+}
+
+/* ============================================================================
+ * [C2 & C3] Router & Expert Cache unit checks (including audit probes)
+ * ============================================================================ */
+static int test_c2_c3_router_and_cache(void) {
+    /* Router top-8 normalization, tie-breaking, and NaN rejection */
+    float *rw = calloc(QWEN4_N_EMBD * QWEN4_N_EXPERTS, sizeof(float));
+    ASSERT_TRUE(rw != NULL, "alloc router weights");
+    for (int e = 0; e < QWEN4_N_EXPERTS; e++) rw[e * QWEN4_N_EMBD + 0] = (float) e * 0.01f;
+    expert_router_ctx rctx;
+    ASSERT_TRUE(expert_router_init(&rctx, rw, 0, 2.0f) == 0, "router init");
+
+    float xin[QWEN4_N_EMBD];
+    memset(xin, 0, sizeof(xin));
+    xin[0] = 1.0f;
+    float scores[QWEN4_N_EXPERTS], sel_w[QWEN4_TOP_K];
+    int sel_ids[QWEN4_TOP_K];
+    ASSERT_TRUE(expert_router_select(&rctx, xin, scores, sel_ids, sel_w) == 0, "router select");
+    ASSERT_TRUE(sel_ids[0] == 255 && sel_ids[7] == 248, "top-8 expert IDs descending");
+    float wsum = 0.0f;
+    for (int k = 0; k < QWEN4_TOP_K; k++) wsum += sel_w[k];
+    ASSERT_TRUE(fabsf(wsum - 2.0f) < 1e-5f, "top-8 weights sum to weights_scale");
+
+    xin[0] = NAN;
+    ASSERT_TRUE(expert_router_select(&rctx, xin, scores, sel_ids, sel_w) != 0, "NaN input rejected");
+    free(rw);
+
+    /* Expert cache audit probe: two identical block 3 requests -> 1 miss + 1 hit,
+     * projection isolation (gate vs up vs down), pin protection, byte cap eviction */
+    expert_cache_t cache;
+    uint8_t q2_dummy[84], q4_dummy[144];
+    memset(q2_dummy, 0, sizeof(q2_dummy));
+    memset(q4_dummy, 0, sizeof(q4_dummy));
+    uint16_t h1 = q4k_f32_to_f16(0.25f);
+    memcpy(q2_dummy + 80, &h1, 2);
+    q2_dummy[0] = 0x02; q2_dummy[16] = 0x01;
+    memcpy(q4_dummy, &h1, 2);
+    q4_dummy[4] = 2; q4_dummy[16] = 3;
+
+    /* Cap at 3 panels (3 * 1024 B = 3072 B) */
+    ASSERT_TRUE(expert_cache_init(&cache, 4, 3 * 256 * sizeof(float)) == 0, "cache init");
+
+    /* Reject wrong quant types (audit bug: Q6_K=14, Q4_0=2, Q8_0=8 were accepted) */
+    ASSERT_TRUE(expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q6_K) == NULL,
+                "Q6_K rejected for gate");
+    ASSERT_TRUE(expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_DOWN, q4_dummy, 144, GGML_T_Q4_0) == NULL,
+                "Q4_0 rejected for down");
+
+    const float *g1 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K);
+    ASSERT_TRUE(g1 != NULL && cache.cache_misses == 1 && cache.cache_hits == 0, "block 3 first miss");
+    ASSERT_TRUE(expert_cache_release(&cache, g1) == 0, "release g1");
+
+    const float *g2 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K);
+    ASSERT_TRUE(g2 == g1 && cache.cache_hits == 1 && cache.cache_misses == 1, "block 3 second hit");
+
+    /* Keep g2 pinned, acquire up and down (filling 3/3 byte budget), then a 4th while all 3 pinned must fail */
+    const float *u1 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_UP,   q2_dummy, 84,  GGML_T_Q2_K);
+    const float *d1 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_DOWN, q4_dummy, 144, GGML_T_Q4_K);
+    ASSERT_TRUE(u1 != NULL && d1 != NULL && u1 != g2 && d1 != g2, "component isolation");
+    ASSERT_TRUE(expert_cache_acquire(&cache, 3, 6, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K) == NULL,
+                "all-pinned cache refuses eviction");
+
+    /* Release u1 (cold, 1 access) while g2 is hot (2 accesses): evicting for expert 6 must evict u1, not hot g2 */
+    ASSERT_TRUE(expert_cache_release(&cache, u1) == 0, "release cold u1");
+    ASSERT_TRUE(expert_cache_release(&cache, g2) == 0, "release hot g2");
+    const float *g6 = expert_cache_acquire(&cache, 3, 6, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K);
+    ASSERT_TRUE(g6 != NULL && cache.evictions == 1, "byte-cap evicted cold entry");
+    const float *g2_check = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K);
+    ASSERT_TRUE(g2_check == g2 && cache.cache_hits == 2, "hot entry retained over cold entry");
+
+    expert_cache_release(&cache, d1);
+    expert_cache_release(&cache, g6);
+    expert_cache_release(&cache, g2_check);
+    expert_cache_cleanup(&cache);
+    return 0;
+}
+
+/* ============================================================================
+ * [B1/C1/C2/C3] Optional 3-shard checkpoint checks (`--shards s1 s2 s3`)
+ * ============================================================================ */
+static int test_shards(const char *const *paths) {
+    gguf_model_set set;
+    ASSERT_TRUE(gguf_set_open(&set, paths, 3) == 0, "open 3 GGUF shards");
+    ASSERT_TRUE(set.shards[0].n_tensors == 0 &&
+                set.shards[1].n_tensors == 118 &&
+                set.shards[2].n_tensors == 764 &&
+                set.total_tensors == 882,
+                "exact 0 + 118 + 764 = 882 unique tensors");
+    ASSERT_TRUE(gguf_set_find_tensor(&set, "blk.40.ffn_gate_inp.weight", NULL) == NULL,
+                "no MTP block 40 in checkpoint");
+
+    forward_pass_ctx ctx;
+    /* Small 24-slot (96 MiB) cache to exercise bounded residency */
+    ASSERT_TRUE(forward_pass_init(&ctx, &set, 24, 96ULL * 1024ULL * 1024ULL) == 0,
+                "forward_pass_init across all 40 blocks (including split blk.36)");
+
+    /* Audit baseline check: token 42 first float at stride 2176 B (~0.000403821, NOT 0.0074327) */
+    float emb42[QWEN4_N_EMBD];
+    ASSERT_TRUE(engine_embed_token(&ctx, 42, emb42) == 0, "embed token 42");
+    ASSERT_TRUE(fabsf(emb42[0] - 0.000403821f) < 1e-6f,
+                "token 42 embedding[0] == 0.000403821 at 2176-byte Q8_0 stride");
+    /* Final vocab row (248319) must also decode cleanly within shard bounds */
+    ASSERT_TRUE(engine_embed_token(&ctx, QWEN4_VOCAB_SIZE - 1, emb42) == 0, "embed final token 248319");
+
+    /* Exercise 4-stream HC mix + combine + Block 0 cached MoE (cold vs warm bit-identical) */
+    float streams[QWEN4_HC_DIM], mixed[QWEN4_N_EMBD], inject[QWEN4_HC_STREAMS];
+    float moe_cold[QWEN4_N_EMBD], moe_warm[QWEN4_N_EMBD];
+    ASSERT_TRUE(engine_embed_token(&ctx, 42, mixed) == 0, "re-embed token 42");
+    for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+        memcpy(streams + s * QWEN4_N_EMBD, mixed, QWEN4_N_EMBD * sizeof(float));
+    }
+    ASSERT_TRUE(hc_mix(&ctx.blocks[0].hc_ffn, streams, 1, mixed, inject) == 0, "blk.0 hc_ffn mix");
+    ASSERT_TRUE(engine_run_block_moe(&ctx, 0, mixed, 1, moe_cold) == 0, "blk.0 MoE cold");
+    ASSERT_TRUE(ctx.expert_cache.cache_misses == 24 && ctx.expert_cache.cache_hits == 0, "24 cold misses (8x3)");
+    ASSERT_TRUE(engine_run_block_moe(&ctx, 0, mixed, 1, moe_warm) == 0, "blk.0 MoE warm");
+    ASSERT_TRUE(ctx.expert_cache.cache_hits == 24, "24 warm hits (8x3)");
+    ASSERT_TRUE(memcmp(moe_cold, moe_warm, sizeof(moe_cold)) == 0, "cold vs warm MoE bit-exact");
+    ASSERT_TRUE(hc_combine(moe_warm, inject, 1, streams) == 0, "blk.0 hc_combine");
+    ASSERT_TRUE(hc_mix(&ctx.output_hc, streams, 1, mixed, NULL) == 0, "output_hc head mix");
+
+    /* C1 mixer execution and sequence-state checks on real checkpoint tensors. */
+    float emb2[2 * QWEN4_N_EMBD];
+    ASSERT_TRUE(engine_embed_token(&ctx, 42, emb2) == 0 &&
+                engine_embed_token(&ctx, 43, emb2 + QWEN4_N_EMBD) == 0,
+                "embed C1 smoke tokens");
+
+    void *ssm_state_b = qwen4_recurrent_state_create();
+    void *ssm_state_i = qwen4_recurrent_state_create();
+    float ssm_batch[2 * QWEN4_N_EMBD], ssm_inc0[QWEN4_N_EMBD], ssm_inc1[QWEN4_N_EMBD];
+    ASSERT_TRUE(ssm_state_b && ssm_state_i, "allocate recurrent smoke states");
+    ASSERT_TRUE(ssm_run(&ctx.blocks[0].ssm, emb2, ssm_batch, ssm_state_b, 2) == 0,
+                "blk.0 Gated Delta-Net batch");
+    ASSERT_TRUE(ssm_run(&ctx.blocks[0].ssm, emb2, ssm_inc0, ssm_state_i, 1) == 0 &&
+                ssm_run(&ctx.blocks[0].ssm, emb2 + QWEN4_N_EMBD, ssm_inc1, ssm_state_i, 1) == 0,
+                "blk.0 Gated Delta-Net incremental");
+    for (int d = 0; d < QWEN4_N_EMBD; d++) {
+        ASSERT_TRUE(isfinite(ssm_batch[d]) && isfinite(ssm_batch[QWEN4_N_EMBD + d]), "finite SSM output");
+        ASSERT_TRUE(fabsf(ssm_batch[d] - ssm_inc0[d]) < 1e-5f &&
+                    fabsf(ssm_batch[QWEN4_N_EMBD + d] - ssm_inc1[d]) < 1e-5f,
+                    "SSM batch/incremental parity");
+    }
+    qwen4_recurrent_state_free(ssm_state_b);
+    qwen4_recurrent_state_free(ssm_state_i);
+
+    float ple_streams[2 * QWEN4_HC_DIM];
+    for (int t = 0; t < 2; t++)
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++)
+            memcpy(ple_streams + (size_t) t * QWEN4_HC_DIM + s * QWEN4_N_EMBD,
+                   emb2 + t * QWEN4_N_EMBD, QWEN4_N_EMBD * sizeof(float));
+    void *ple_state = qwen4_recurrent_state_create();
+    int ple_tokens[2] = {42, 43};
+    ASSERT_TRUE(ple_state != NULL && ple_run(&ctx.blocks[1].ple, ple_tokens, 2, ple_state, ple_streams) == 0,
+                "blk.1 PLE n-gram / dilated conv");
+    for (size_t i = 0; i < 2u * QWEN4_HC_DIM; i++) ASSERT_TRUE(isfinite(ple_streams[i]), "finite PLE output");
+    qwen4_recurrent_state_free(ple_state);
+
+    void *qsa_state_b = qwen4_attention_state_create(64);
+    void *qsa_state_i = qwen4_attention_state_create(64);
+    float qsa_batch[2 * QWEN4_N_EMBD], qsa_inc0[QWEN4_N_EMBD], qsa_inc1[QWEN4_N_EMBD];
+    ASSERT_TRUE(qsa_state_b && qsa_state_i, "allocate QSA smoke states");
+    ASSERT_TRUE(attention_run(&ctx.blocks[3].qsa, emb2, qsa_batch, qsa_state_b, 0, 2) == 0,
+                "blk.3 QSA batch");
+    ASSERT_TRUE(attention_run(&ctx.blocks[3].qsa, emb2, qsa_inc0, qsa_state_i, 0, 1) == 0 &&
+                attention_run(&ctx.blocks[3].qsa, emb2 + QWEN4_N_EMBD, qsa_inc1, qsa_state_i, 1, 1) == 0,
+                "blk.3 QSA incremental");
+    for (int d = 0; d < QWEN4_N_EMBD; d++) {
+        ASSERT_TRUE(isfinite(qsa_batch[d]) && isfinite(qsa_batch[QWEN4_N_EMBD + d]), "finite QSA output");
+        ASSERT_TRUE(fabsf(qsa_batch[d] - qsa_inc0[d]) < 2e-5f &&
+                    fabsf(qsa_batch[QWEN4_N_EMBD + d] - qsa_inc1[d]) < 2e-5f,
+                    "QSA batch/incremental parity");
+    }
+    qwen4_attention_state_free(qsa_state_b);
+    qwen4_attention_state_free(qsa_state_i);
+
+    qwen_tokenizer tokenizer;
+    ASSERT_TRUE(tokenizer_init(&tokenizer, &set) == 0, "initialize Qwen4 GPT-2 tokenizer");
+    const char *tok_text = "Hello, world! The <|im_start|> token says 123.'s";
+    int tok_ids[512];
+    size_t tok_n = 0;
+    char tok_roundtrip[1024];
+    size_t tok_roundtrip_n = 0;
+    const int tok_ref[] = {9419, 11, 1814, 0, 561, 79790, 316, 4747, 91, 29,
+                           3817, 2640, 220, 16, 17, 18, 3058, 82};
+    ASSERT_TRUE(tokenizer_encode(&tokenizer, tok_text, tok_ids, 512, &tok_n) == 0 &&
+                tok_n == sizeof(tok_ref) / sizeof(tok_ref[0]) &&
+                memcmp(tok_ids, tok_ref, sizeof(tok_ref)) == 0,
+                "token IDs match llama.cpp Qwen4 vocabulary on mixed ASCII/special prompt");
+    ASSERT_TRUE(tokenizer_decode(&tokenizer, tok_ids, tok_n, tok_roundtrip, sizeof(tok_roundtrip),
+                                 &tok_roundtrip_n) == 0 &&
+                tok_roundtrip_n == strlen(tok_text) && memcmp(tok_roundtrip, tok_text, tok_roundtrip_n) == 0,
+                "tokenizer encode/decode roundtrip");
+    tokenizer_cleanup(&tokenizer);
+
+    forward_pass_cleanup(&ctx);
+    gguf_set_close(&set);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    printf("[check_cpu] Running offline unit checks (no /dev/aipu access)...\n");
+    if (test_a1_ownership() != 0) return 1;
+    printf("  PASS [A1] mocked driver ownership, unwind, quarantine & timeout pinning\n");
+
+    if (test_a3_plan() != 0) return 1;
+    printf("  PASS [A3] 13-task q4m down parameter plan & bounds validation\n");
+
+    if (test_b2_numerics() != 0) return 1;
+    printf("  PASS [B2] Q8_0 subnormal/NaN, Q8_0 matmul, IQ4_NL & stride checks\n");
+
+    if (test_c2_c3_router_and_cache() != 0) return 1;
+    printf("  PASS [C2/C3] top-8 router & bounded pinned expert cache checks\n");
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--shards") == 0) {
+            if (i + 3 >= argc) {
+                fprintf(stderr, "usage: %s [--shards <shard1.gguf> <shard2.gguf> <shard3.gguf>]\n", argv[0]);
+                return 2;
+            }
+            const char *paths[3] = { argv[i + 1], argv[i + 2], argv[i + 3] };
+            printf("[check_cpu] Running 3-shard offline checkpoint checks...\n");
+            if (test_shards(paths) != 0) return 1;
+            printf("  PASS [B1/C1/C2/C3] 882-tensor bind, token 42 stride, HC & cold/warm MoE\n");
+            i += 3;
+        }
+    }
+
+    /* TODO(D2): Add offline ggml reference fixture comparisons for:
+     *   - Q2_K / Q4_K / BF16 / IQ4_NL boundary blocks (experts 0 and 255)
+     *   - Block 0 Gated Delta-Net, Block 1 PLE, Block 3 QSA + Indexer (once C1 lands)
+     *   - Full 40-block finite 248,320-logit parity against llama.cpp (once C1/D1 land) */
+    printf("[check_cpu] ALL OFFLINE CHECKS PASSED\n");
+    return 0;
+}

@@ -1,0 +1,193 @@
+/*
+ * Standalone Qwen4-35B-A3B raw-C engine CLI.
+ *
+ * Modes:
+ *   --check-model <shard1> <shard2> <shard3>
+ *   --prompt TEXT [--max-tokens N] <shard1> <shard2> <shard3>
+ *
+ * Runtime dependencies: none beyond libc/libm, the three mapped GGUF shards,
+ * and (optionally) /dev/aipu once A3 NPU prefill is attached. Decode and the
+ * current fallback graph run wholly on the A720 CPU.
+ */
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "engine.h"
+#include "gguf.h"
+#include "tokenizer.h"
+
+static int greedy_argmax(const float *logits, int n) {
+    int best = 0;
+    float best_v = logits[0];
+    for (int i = 1; i < n; i++) {
+        if (logits[i] > best_v) { best = i; best_v = logits[i]; }
+    }
+    return best;
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec * 1e-6;
+}
+
+static int check_model(const char *const paths[3]) {
+    gguf_model_set set;
+    if (gguf_set_open(&set, paths, 3) != 0) {
+        fprintf(stderr, "engine_main: failed to open GGUF shards\n");
+        return 1;
+    }
+    forward_pass_ctx ctx;
+    if (forward_pass_init(&ctx, &set, 0, 0) != 0) {
+        fprintf(stderr, "engine_main: forward_pass_init failed\n");
+        gguf_set_close(&set);
+        return 1;
+    }
+    float emb[QWEN4_N_EMBD];
+    int rc = engine_embed_token(&ctx, 42, emb);
+    printf("Initialized Qwen4-35B-A3B (%llu tensors, %d blocks, vocab=%d); token[42][0]=%.9f\n",
+           (unsigned long long) set.total_tensors, ctx.num_blocks, ctx.vocab_size,
+           rc == 0 ? emb[0] : 0.0f);
+    forward_pass_cleanup(&ctx);
+    gguf_set_close(&set);
+    return rc == 0 ? 0 : 1;
+}
+
+static int generate(const char *prompt, int max_tokens, const char *const paths[3]) {
+    if (!prompt || max_tokens < 1 || max_tokens > 4096) {
+        fprintf(stderr, "engine_main: invalid prompt or --max-tokens (expected 1..4096)\n");
+        return 2;
+    }
+    gguf_model_set set;
+    if (gguf_set_open(&set, paths, 3) != 0) {
+        fprintf(stderr, "engine_main: failed to open GGUF shards\n");
+        return 1;
+    }
+
+    qwen_tokenizer tokenizer;
+    forward_pass_ctx ctx;
+    int tokenizer_ok = tokenizer_init(&tokenizer, &set);
+    if (tokenizer_ok != 0) {
+        fprintf(stderr, "engine_main: tokenizer_init failed\n");
+        gguf_set_close(&set);
+        return 1;
+    }
+    if (forward_pass_init(&ctx, &set, 0, 0) != 0) {
+        fprintf(stderr, "engine_main: forward_pass_init failed\n");
+        tokenizer_cleanup(&tokenizer);
+        gguf_set_close(&set);
+        return 1;
+    }
+
+    size_t prompt_cap = strlen(prompt) * 4 + 64;
+    int *prompt_ids = malloc(prompt_cap * sizeof(int));
+    float *logits = malloc((size_t) ctx.vocab_size * sizeof(float));
+    char piece[4096];
+    if (!prompt_ids || !logits) {
+        fprintf(stderr, "engine_main: allocation failed\n");
+        free(prompt_ids); free(logits);
+        forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
+        return 1;
+    }
+
+    size_t prompt_n = 0;
+    if (tokenizer_encode(&tokenizer, prompt, prompt_ids, prompt_cap, &prompt_n) != 0 ||
+        prompt_n == 0 || prompt_n > QWEN4_DEFAULT_CONTEXT) {
+        fprintf(stderr, "engine_main: tokenization failed or prompt exceeds context\n");
+        free(prompt_ids); free(logits);
+        forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
+        return 1;
+    }
+
+    printf("prompt tokens: %zu; generating up to %d token(s) with CPU fallback\n", prompt_n, max_tokens);
+    double t_prefill = now_ms();
+    if (forward_pass_run(&ctx, prompt_ids, (int) prompt_n, logits) != 0) {
+        fprintf(stderr, "engine_main: prompt forward pass failed\n");
+        free(prompt_ids); free(logits);
+        forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
+        return 1;
+    }
+    double prefill_ms = now_ms() - t_prefill;
+
+    int rc = 0;
+    int generated[4096];
+    int ngenerated = 0;
+    double decode_sum_ms = 0.0;
+    for (int i = 0; i < max_tokens; i++) {
+        int token = greedy_argmax(logits, ctx.vocab_size);
+        generated[ngenerated++] = token;
+        if (token == tokenizer.eos_id) break;
+
+        size_t piece_n = 0;
+        if (tokenizer_decode(&tokenizer, &token, 1, piece, sizeof(piece), &piece_n) != 0) {
+            fprintf(stderr, "engine_main: token decode failed for id %d\n", token);
+            rc = 1; break;
+        }
+        if (piece_n > 0) fwrite(piece, 1, piece_n, stdout);
+        fflush(stdout);
+
+        double t0 = now_ms();
+        if (forward_pass_run(&ctx, &token, 1, logits) != 0) {
+            fprintf(stderr, "\nengine_main: decode forward pass failed\n");
+            rc = 1; break;
+        }
+        decode_sum_ms += now_ms() - t0;
+    }
+    printf("\ntoken_ids:");
+    for (int i = 0; i < ngenerated; i++) printf(" %d", generated[i]);
+    printf("\nmetrics: prompt=%zu tokens prefill=%.3f ms, decoded=%d tokens, decode_mean=%.3f ms/token, eos=%d\n",
+           prompt_n, prefill_ms, ngenerated,
+           ngenerated > 0 ? decode_sum_ms / (double) ngenerated : 0.0,
+           tokenizer.eos_id);
+
+    free(prompt_ids); free(logits);
+    forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 5 && strcmp(argv[1], "--check-model") == 0) {
+        const char *paths[3] = {argv[2], argv[3], argv[4]};
+        return check_model(paths);
+    }
+
+    const char *prompt = NULL;
+    int max_tokens = 16;
+    const char *paths[3] = {NULL, NULL, NULL};
+    int npaths = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(argv[++i], &end, 10);
+            if (errno || !end || *end || v < 1 || v > 4096) {
+                fprintf(stderr, "invalid --max-tokens: %s\n", argv[i]);
+                return 2;
+            }
+            max_tokens = (int) v;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 2;
+        } else if (npaths < 3) {
+            paths[npaths++] = argv[i];
+        } else {
+            fprintf(stderr, "too many shard paths\n");
+            return 2;
+        }
+    }
+    if (prompt && npaths == 3) return generate(prompt, max_tokens, paths);
+
+    fprintf(stderr,
+            "usage:\n"
+            "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
+            "  %s --prompt \"text\" [--max-tokens N] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+            argv[0], argv[0]);
+    return 2;
+}

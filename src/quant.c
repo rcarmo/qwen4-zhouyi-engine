@@ -1,0 +1,456 @@
+#include "quant.h"
+
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __ARM_FEATURE_SVE
+#include <arm_sve.h>
+#endif
+
+static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+uint16_t q4k_f32_to_f16(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t) ((x >> 23) & 0xFFu) - 127;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 128) {
+        uint16_t h = (uint16_t) (sign | 0x7C00u);
+        if (mant) h |= (uint16_t) ((mant >> 13) | 1u);
+        return h;
+    }
+    exp += 15;
+    if (exp >= 0x1F) return (uint16_t) (sign | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        uint32_t m = mant | 0x800000u;
+        uint32_t shift = (uint32_t) (14 - exp);
+        uint32_t hi = m >> shift;
+        uint32_t rem = m & ((1u << shift) - 1u);
+        uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (hi & 1u))) hi++;
+        return (uint16_t) (sign | hi);
+    }
+    uint32_t m = mant >> 13;
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) m++;
+    if (m == 0x400u) {
+        m = 0;
+        exp++;
+        if (exp >= 0x1F) return (uint16_t) (sign | 0x7C00u);
+    }
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | m);
+}
+
+float q4k_f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) {
+            u = sign;
+        } else {
+            uint32_t shift = (uint32_t) (__builtin_clz(m) - 8);
+            uint32_t efield = (uint32_t) (32 - __builtin_clz(m)) + 102u;
+            u = sign | (efield << 23) | ((m << shift) & 0x7FFFFFu);
+        }
+    } else if (e == 0x1F) {
+        u = sign | 0x7F800000u | (m << 13);
+    } else {
+        u = sign | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t) b) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 64u);
+    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+void q4k_superblock(const uint8_t blk[144], uint8_t u[256], float a[8], float b[8]) {
+    float d = q4k_f16_to_f32(rd16(blk));
+    float dmin = q4k_f16_to_f32(rd16(blk + 2));
+    const uint8_t *sc = blk + 4;
+    const uint8_t *qs = blk + 16;
+    int s[8], m[8];
+    for (int i = 0; i < 4; i++) {
+        s[i] = sc[i] & 63;
+        m[i] = sc[4 + i] & 63;
+    }
+    for (int i = 0; i < 4; i++) {
+        s[4 + i] = (sc[8 + i] & 0xF) | ((sc[i] >> 6) << 4);
+        m[4 + i] = (sc[8 + i] >> 4) | ((sc[4 + i] >> 6) << 4);
+    }
+    for (int c = 0; c < 4; c++) {
+        for (int j = 0; j < 32; j++) {
+            uint8_t byte = qs[c * 32 + j];
+            u[(2 * c) * 32 + j] = byte & 0xF;
+            u[(2 * c + 1) * 32 + j] = byte >> 4;
+        }
+    }
+    for (int sb = 0; sb < 8; sb++) {
+        a[sb] = d * (float) s[sb];
+        b[sb] = -dmin * (float) m[sb];
+    }
+}
+
+static void pack_group(const uint8_t *u, const float *a, const float *b,
+                       size_t N, size_t K, size_t group, size_t ns, uint8_t *out) {
+    size_t nsl = K / 128;
+    size_t rows = 16 * ns;
+    size_t r0 = rows * group;
+    size_t nr = N > r0 ? (N - r0 < rows ? N - r0 : rows) : 0;
+    size_t nib_bytes = rows * 64;
+    size_t sc_bytes = 2 * rows * 4 * 2;
+    size_t slice_bytes = nib_bytes + sc_bytes;
+    memset(out, 0, nsl * slice_bytes);
+    for (size_t slice = 0; slice < nsl; slice++) {
+        uint8_t *nib = out + slice * slice_bytes;
+        uint16_t *sc = (uint16_t *) (nib + nib_bytes);
+        for (size_t r = 0; r < rows; r++) {
+            size_t d0 = r / 16, d1 = (r % 16) / 4, d2 = r % 4;
+            const uint8_t *ur = r < nr ? u + (r0 + r) * K : NULL;
+            for (size_t d4 = 0; d4 < 16; d4++) {
+                for (size_t d6 = 0; d6 < 4; d6++) {
+                    size_t c0 = slice * 128 + d4 * 8 + d6;
+                    uint8_t byte = 0;
+                    if (ur) byte = (uint8_t) ((ur[c0] & 0xF) | ((ur[c0 + 4] & 0xF) << 4));
+                    nib[(((d0 * 16 + d4) * 4 + d1) * 4 + d2) * 4 + d6] = byte;
+                }
+            }
+        }
+        if (nr == 0) continue;
+        for (size_t s = 0; s < ns; s++) {
+            for (size_t y = 0; y < 16; y++) {
+                size_t r = s * 16 + y;
+                if (r >= nr) continue;
+                const float *ar = a + (r0 + r) * (K / 32);
+                for (size_t x = 0; x < 4; x++)
+                    sc[((s * 4 + x) * 16 + y)] = q4k_f32_to_f16(ar[slice * 4 + x]);
+            }
+            for (size_t j = 0; j < 4; j++) {
+                for (size_t n = 0; n < 4; n++) {
+                    size_t r = s * 16 + j * 4 + n;
+                    if (r >= nr) continue;
+                    const float *br = b + (r0 + r) * (K / 32);
+                    for (size_t sb2 = 0; sb2 < 4; sb2++)
+                        sc[4 * rows + (((s * 4 + j) * 4 + n) * 4 + sb2)] =
+                            q4k_f32_to_f16(br[slice * 4 + sb2]);
+                }
+            }
+        }
+    }
+}
+
+size_t q4k_pack_expert_bytes(size_t N, size_t K, size_t ns) {
+    if (N == 0 || K == 0 || ns == 0 || (K % 256) != 0 || ns > SIZE_MAX / 16) return 0;
+    size_t rows = 16 * ns;
+    if (N > SIZE_MAX - (rows - 1)) return 0;
+    size_t ngroups = (N + rows - 1) / rows;
+    size_t nsl = K / 128;
+    if (rows > SIZE_MAX / 80) return 0;
+    size_t slice_bytes = rows * 80;
+    if (nsl > SIZE_MAX / slice_bytes) return 0;
+    size_t group_bytes = nsl * slice_bytes;
+    if (ngroups > SIZE_MAX / group_bytes) return 0;
+    return ngroups * group_bytes;
+}
+
+size_t q4k_pack_expert(const uint8_t *w, size_t N, size_t K, size_t ns, uint8_t *out) {
+    if (!w || !out) return 0;
+    size_t total_out = q4k_pack_expert_bytes(N, K, ns);
+    if (total_out == 0 || N > SIZE_MAX / K) return 0;
+
+    size_t nsb = K / 256;
+    size_t rows = 16 * ns;
+    size_t ngroups = (N + rows - 1) / rows;
+    size_t nsl = K / 128;
+    size_t group_bytes = nsl * (rows * 80);
+
+    uint8_t *u = malloc(N * K);
+    float *a = malloc(N * (K / 32) * sizeof(float));
+    float *b = malloc(N * (K / 32) * sizeof(float));
+    if (!u || !a || !b) {
+        free(u); free(a); free(b);
+        return 0;
+    }
+    for (size_t r = 0; r < N; r++) {
+        for (size_t sbk = 0; sbk < nsb; sbk++) {
+            q4k_superblock(w + (r * nsb + sbk) * 144,
+                           u + r * K + sbk * 256,
+                           a + r * (K / 32) + sbk * 8,
+                           b + r * (K / 32) + sbk * 8);
+        }
+    }
+    for (size_t g = 0; g < ngroups; g++)
+        pack_group(u, a, b, N, K, g, ns, out + g * group_bytes);
+    free(u); free(a); free(b);
+    return total_out;
+}
+
+int64_t q4k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst) {
+    if (!src || !dst || num_blocks < 0) return -1;
+    if ((uint64_t) num_blocks > SIZE_MAX / (256 * sizeof(float))) return -1;
+
+    uint8_t u[256];
+    float a[8], b[8];
+    for (int64_t blk = 0; blk < num_blocks; blk++) {
+        q4k_superblock(src + (size_t) blk * 144, u, a, b);
+        for (int i = 0; i < 256; i++) {
+            dst[(size_t) blk * 256 + (size_t) i] = a[i / 32] * (float) u[i] + b[i / 32];
+        }
+    }
+    return num_blocks;
+}
+
+void q2k_deblock(const uint8_t blk[84], float out[256]) {
+    const uint8_t *scales = blk;
+    const uint8_t *qs = blk + 16;
+    float d = q4k_f16_to_f32(rd16(blk + 80));
+    float dmin = q4k_f16_to_f32(rd16(blk + 82));
+
+    int is = 0;
+    for (int n = 0; n < 2; n++) {
+        const uint8_t *q = qs + n * 32;
+        for (int j = 0; j < 4; j++) {
+            int shift = j * 2;
+            uint8_t sc = scales[is++];
+            float dl = d * (float) (sc & 0xF);
+            float ml = dmin * (float) (sc >> 4);
+            int base_first = n * 128 + j * 32;
+            for (int l = 0; l < 16; l++) {
+                out[base_first + l] = dl * (float) ((q[l] >> shift) & 3) - ml;
+            }
+            sc = scales[is++];
+            dl = d * (float) (sc & 0xF);
+            ml = dmin * (float) (sc >> 4);
+            int base_second = n * 128 + j * 32 + 16;
+            for (int l = 0; l < 16; l++) {
+                out[base_second + l] = dl * (float) ((q[l + 16] >> shift) & 3) - ml;
+            }
+        }
+    }
+}
+
+int64_t q2k_dequant_tensor(const uint8_t *src, int64_t num_blocks, uint16_t *dst) {
+    if (!src || !dst || num_blocks < 0) return -1;
+    if ((uint64_t) num_blocks > SIZE_MAX / (256 * sizeof(uint16_t))) return -1;
+
+    float tmp[256];
+    for (int64_t i = 0; i < num_blocks; i++) {
+        q2k_deblock(src + (size_t) i * 84, tmp);
+        for (int j = 0; j < 256; j++) {
+            dst[(size_t) i * 256 + (size_t) j] = q4k_f32_to_f16(tmp[j]);
+        }
+    }
+    return num_blocks;
+}
+
+int64_t q2k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst) {
+    if (!src || !dst || num_blocks < 0) return -1;
+    if ((uint64_t) num_blocks > SIZE_MAX / (256 * sizeof(float))) return -1;
+
+    for (int64_t b = 0; b < num_blocks; b++) {
+        q2k_deblock(src + (size_t) b * 84, dst + (size_t) b * 256);
+    }
+    return num_blocks;
+}
+
+size_t q8_size(size_t num_elements) {
+    if (num_elements == 0 || (num_elements % 32) != 0) return 0;
+    size_t nb = num_elements / 32;
+    if (nb > SIZE_MAX / 34) return 0;
+    return nb * 34;
+}
+
+int q8_dequant(const uint8_t *src, float *dst, size_t num_elements) {
+    if (!src || !dst || num_elements == 0 || (num_elements % 32) != 0) return -1;
+    if (num_elements > SIZE_MAX / sizeof(float)) return -1;
+
+    size_t num_blocks = num_elements / 32;
+    if (num_blocks > SIZE_MAX / 34) return -1;
+
+    for (size_t b = 0; b < num_blocks; b++) {
+        const uint8_t *blk = src + b * 34;
+        float scale = q4k_f16_to_f32(rd16(blk));
+        const int8_t *qs = (const int8_t *) (blk + 2);
+        float *out = dst + b * 32;
+        for (size_t i = 0; i < 32; i++) {
+            out[i] = scale * (float) qs[i];
+        }
+    }
+    return 0;
+}
+
+static const int8_t KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+int iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements) {
+    if (!src || !dst || num_elements == 0 || (num_elements % 32) != 0) return -1;
+    size_t nb = num_elements / 32;
+    if (nb > SIZE_MAX / 18) return -1;
+
+    for (size_t i = 0; i < nb; i++) {
+        const uint8_t *blk = src + i * 18;
+        float d = q4k_f16_to_f32(rd16(blk));
+        const uint8_t *qs = blk + 2;
+        float *y = dst + i * 32;
+        for (int j = 0; j < 16; j++) {
+            y[j]      = d * (float) KVALUES_IQ4NL[qs[j] & 0x0F];
+            y[j + 16] = d * (float) KVALUES_IQ4NL[qs[j] >> 4];
+        }
+    }
+    return 0;
+}
+
+int matmul_f32(const float *A, const float *B, float *C,
+               size_t M, size_t N, size_t K) {
+    if (!A || !B || !C || M == 0 || N == 0 || K == 0) return -1;
+    if (C == A || C == B || M > SIZE_MAX / N || M * N > SIZE_MAX / sizeof(float)) return -1;
+
+    for (size_t m = 0; m < M; m++) {
+        const float *arow = A + m * K;
+        float *crow = C + m * N;
+        for (size_t n = 0; n < N; n++) {
+            const float *brow = B + n * K;
+#ifdef __ARM_FEATURE_SVE
+            svfloat32_t acc = svdup_f32(0.0f);
+            for (size_t k = 0; k < K; k += svcntw()) {
+                svbool_t p = svwhilelt_b32((uint64_t) k, (uint64_t) K);
+                svfloat32_t av = svld1_f32(p, arow + k);
+                svfloat32_t bv = svld1_f32(p, brow + k);
+                acc = svmla_f32_x(p, acc, av, bv);
+            }
+            crow[n] = svaddv_f32(svptrue_b32(), acc);
+#else
+            float sum = 0.0f;
+            for (size_t k = 0; k < K; k++) sum += arow[k] * brow[k];
+            crow[n] = sum;
+#endif
+        }
+    }
+    return 0;
+}
+
+int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
+                    size_t M, size_t N, size_t K) {
+    if (!A || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
+    if (C == A || M > SIZE_MAX / N || M > SIZE_MAX / (K / 32 * 34)) return -1;
+
+    size_t nb = K / 32;
+    size_t row_bytes = nb * 34;
+    uint8_t *aq = malloc(M * row_bytes);
+    if (!aq) return -1;
+
+    /* CPU ggml quantizes the F32 activation to Q8_0 before dotting a Q8_0 weight. */
+    for (size_t m = 0; m < M; m++) {
+        const float *arow = A + m * K;
+        uint8_t *qrow = aq + m * row_bytes;
+        for (size_t b = 0; b < nb; b++) {
+            const float *x = arow + b * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                float ax = fabsf(x[j]);
+                if (ax > amax) amax = ax;
+            }
+            float d = amax / 127.0f;
+            float id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint16_t dh = q4k_f32_to_f16(d);
+            memcpy(qrow + b * 34, &dh, 2);
+            int8_t *qs = (int8_t *) (qrow + b * 34 + 2);
+            for (int j = 0; j < 32; j++) qs[j] = (int8_t) roundf(x[j] * id);
+        }
+    }
+
+    for (size_t m = 0; m < M; m++) {
+        const uint8_t *arow = aq + m * row_bytes;
+        float *crow = C + m * N;
+        for (size_t n = 0; n < N; n++) {
+            const uint8_t *brow = B_q8 + n * row_bytes;
+            float sum = 0.0f;
+            for (size_t b = 0; b < nb; b++) {
+                const uint8_t *ab = arow + b * 34;
+                const uint8_t *bb = brow + b * 34;
+                int sumi = 0;
+                const int8_t *aqs = (const int8_t *) (ab + 2);
+                const int8_t *bqs = (const int8_t *) (bb + 2);
+                for (int j = 0; j < 32; j++) sumi += (int) aqs[j] * (int) bqs[j];
+                sum += (q4k_f16_to_f32(rd16(ab)) * q4k_f16_to_f32(rd16(bb))) * (float) sumi;
+            }
+            crow[n] = sum;
+        }
+    }
+    free(aq);
+    return 0;
+}
+
+int matmul_f32_q8k_graph(const float *A, const float *B_f32, float *C,
+                         size_t M, size_t N, size_t K) {
+    if (!A || !B_f32 || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+    if (C == A || C == B_f32 || M > SIZE_MAX / K) return -1;
+    float *aq = malloc(M * K * sizeof(float));
+    if (!aq) return -1;
+    for (size_t m = 0; m < M; m++) {
+        const float *src = A + m * K;
+        float *dst = aq + m * K;
+        for (size_t b = 0; b < K / 256; b++) {
+            const float *x = src + b * 256;
+            float *y = dst + b * 256;
+            float amax = 0.0f, vmax = 0.0f;
+            for (int j = 0; j < 256; j++) {
+                float ax = fabsf(x[j]);
+                if (ax > amax) { amax = ax; vmax = x[j]; }
+            }
+            if (amax == 0.0f) { memset(y, 0, 256 * sizeof(float)); continue; }
+            float iscale = -127.0f / vmax;
+            float d = 1.0f / iscale;
+            for (int j = 0; j < 256; j++) {
+                int q = (int) roundf(iscale * x[j]);
+                if (q > 127) q = 127;
+                if (q < -128) q = -128;
+                y[j] = d * (float) q;
+            }
+        }
+    }
+    int rc = matmul_f32(aq, B_f32, C, M, N, K);
+    free(aq);
+    return rc;
+}
+
+int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
+                    size_t M, size_t N, size_t K) {
+    if (!A || !B_bf16 || !C || M == 0 || N == 0 || K == 0) return -1;
+    if (C == A || M > SIZE_MAX / N || M > SIZE_MAX / K) return -1;
+
+    uint16_t *abf = malloc(M * K * sizeof(uint16_t));
+    if (!abf) return -1;
+    for (size_t i = 0; i < M * K; i++) abf[i] = f32_to_bf16(A[i]);
+
+    for (size_t m = 0; m < M; m++) {
+        const uint16_t *arow = abf + m * K;
+        float *crow = C + m * N;
+        for (size_t n = 0; n < N; n++) {
+            const uint16_t *brow = B_bf16 + n * K;
+            float sum = 0.0f;
+            for (size_t k = 0; k < K; k++) sum += bf16_to_f32(arow[k]) * bf16_to_f32(brow[k]);
+            crow[n] = sum;
+        }
+    }
+    free(abf);
+    return 0;
+}

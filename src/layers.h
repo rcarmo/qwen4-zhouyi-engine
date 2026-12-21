@@ -1,0 +1,262 @@
+#ifndef ZHOUYI_LAYERS_H
+#define ZHOUYI_LAYERS_H
+
+/*
+ * Consolidated Qwen4-35B-A3B (`qwen4exp`) block components:
+ *   1. Hyper-Connections (`hc_ctx`): 4 parallel 2048-wide streams (8192 total),
+ *      grouped RMSNorm + 1/4 low-rank (256) & inject (4) mix + 2*sigmoid scatter.
+ *   2. Per-Layer Embeddings (`ple_ctx`): Block 1 n-gram hash into IQ4_NL table + dilated conv.
+ *   3. Recurrent Gated Delta-Net (`ssm_ctx`): 30 blocks ((b + 1) % 4 != 0).
+ *   4. Causal Gated QSA + Indexer (`attention_ctx`): 10 blocks (3, 7, ..., 39).
+ *   5. Top-8 Softmax Router (`expert_router_ctx`): [2048, 256] F32.
+ *   6. Sigmoid-Gated Shared Expert (`shared_expert_ctx`): Q8_0 SwiGLU + F32 scalar gate.
+ *   7. Bounded Routed Expert Cache (`expert_cache_t`): pinned acquire/release + byte cap.
+ *
+ * Reference oracle: /home/me/llama-cpp/src/models/qwen4exp.cpp
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include "gguf.h"
+
+#define QWEN4_N_BLOCKS    40
+#define QWEN4_N_EMBD      2048
+#define QWEN4_HC_STREAMS  4
+#define QWEN4_HC_DIM      (QWEN4_N_EMBD * QWEN4_HC_STREAMS)  /* 8192 */
+#define QWEN4_HC_LOW_RANK 256
+#define QWEN4_FFN_EXP     512
+#define QWEN4_N_EXPERTS   256
+#define QWEN4_TOP_K       8
+
+static inline int qwen4_is_qsa_block(int block_idx) {
+    return (block_idx >= 0 && block_idx < QWEN4_N_BLOCKS) && (((block_idx + 1) % 4) == 0);
+}
+
+/* ============================================================================
+ * 1. Hyper-Connection Stage (attn HC, ffn HC, or output head HC)
+ * ============================================================================ */
+typedef struct {
+    const float *norm;        /* [2048, 4] F32 folded gamma (1 + w) */
+    const void  *up;          /* [256, 8192] Q8_0 (attn) or BF16 (ffn / head) */
+    uint32_t     up_type;
+    const void  *down_inject; /* [8192, 260] for block stages, or [8192, 256] for head */
+    uint32_t     down_type;
+    int          has_inject;  /* 1 for block stages (260 rows), 0 for output head (256 rows) */
+    float        rms_eps;
+} hc_ctx;
+
+int hc_bind_stage(hc_ctx *ctx, const gguf_model_set *set, int block_idx, int is_ffn, float rms_eps);
+int hc_bind_head(hc_ctx *ctx, const gguf_model_set *set, float rms_eps);
+
+/* Mix `streams` [n_tokens, 4, 2048] -> `mixed` [n_tokens, 2048] and optional `inject` [n_tokens, 4]. */
+int hc_mix(const hc_ctx *ctx, const float *streams, size_t n_tokens,
+           float *mixed, float *inject);
+
+/* Scatter `block_out` [n_tokens, 2048] into `streams` [n_tokens, 4, 2048] scaled by 2*sigmoid(inject). */
+int hc_combine(const float *block_out, const float *inject, size_t n_tokens, float *streams);
+
+/* ============================================================================
+ * 2. Per-Layer Embedding (PLE, active on block 1 in Qwen4-35B-A3B)
+ * ============================================================================ */
+typedef struct {
+    int enabled;
+    int block_idx;
+    const void  *table_iq4nl; /* per_layer_token_embd.weight [ple_head_dim, n_rows] IQ4_NL */
+    const void  *table_iq4nl_scale;
+    size_t       table_rows;
+    const void  *ple_key;     /* blk.1.ple_key.weight   [2048, 8192] Q8_0 */
+    const void  *ple_value;   /* blk.1.ple_value.weight [2048, 2048] Q8_0 */
+    const float *norm_key;    /* blk.1.ple_norm_key.weight   [2048, 4] F32 */
+    const float *norm_query;  /* blk.1.ple_norm_query.weight [2048, 4] F32 */
+    const float *norm_conv;   /* blk.1.ple_norm_conv.weight  [2048, 4] F32 */
+    const uint16_t *conv1d;   /* blk.1.ple_conv1d.weight     [4, 8192] BF16 */
+    float        rms_eps;
+    int          ngram_size;
+    int          heads_per_ngram;
+    int          n_heads;
+    int          head_dim;
+    int          conv_kernel;
+    int          eos_token_id;
+    uint64_t     multipliers[32];
+    uint64_t     head_offsets[128];
+    uint64_t     head_vocab_sizes[128];
+} ple_ctx;
+
+int  ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx);
+int  ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, float *streams);
+void ple_cleanup(ple_ctx *ctx);
+
+/* ============================================================================
+ * 3. Recurrent Gated Delta-Net Mixer (30 blocks: (block_idx + 1) % 4 != 0)
+ * ============================================================================ */
+typedef struct {
+    int block_idx;
+    const void  *qkv_gate_weight;   /* blk.N.attn_qkv_gate.weight  [2048, 12288] Q8_0 */
+    const float *conv1d_weight;     /* blk.N.ssm_conv1d.weight     [4, 8192] F32 */
+    const float *ssm_a;             /* blk.N.ssm_a                 [32] F32 */
+    const void  *beta_alpha_weight; /* blk.N.ssm_beta_alpha.weight [2048, 64] BF16 */
+    const float *dt_bias;           /* blk.N.ssm_dt.bias           [32] F32 */
+    const float *norm_weight;       /* blk.N.ssm_norm.weight       [128] F32 */
+    const void  *out_weight;        /* blk.N.ssm_out.weight        [4096, 2048] Q8_0 */
+    float        rms_eps;
+} ssm_ctx;
+
+#define QWEN4_SSM_STATE_DIM       128
+#define QWEN4_SSM_K_HEADS         16
+#define QWEN4_SSM_V_HEADS         32
+#define QWEN4_SSM_CONV_CHANNELS   8192
+#define QWEN4_SSM_CONV_HISTORY    3
+#define QWEN4_PLE_MAX_NGRAM       8
+#define QWEN4_PLE_CONV_HISTORY    9
+
+typedef struct {
+    float conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
+    float delta_state[QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM * QWEN4_SSM_V_HEADS];
+    float ple_conv_history[QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM];
+    int ple_prev_tokens[QWEN4_PLE_MAX_NGRAM - 1];
+    int ple_prev_count;
+} qwen4_recurrent_state;
+
+void *qwen4_recurrent_state_create(void);
+void  qwen4_recurrent_state_reset(void *state_cache);
+void  qwen4_recurrent_state_free(void *state_cache);
+
+int  ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
+int  ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len);
+void ssm_cleanup(ssm_ctx *ctx);
+
+/* ============================================================================
+ * 4. Causal Gated QSA + Indexer Mixer (10 blocks: 3, 7, 11, ..., 39)
+ * ============================================================================ */
+typedef struct {
+    int block_idx;
+    const void  *q_weight;      /* blk.N.attn_q.weight      [2048, 8192] Q8_0 (interleaved q|gate) */
+    const void  *k_weight;      /* blk.N.attn_k.weight      [2048, 512]  Q8_0 */
+    const void  *v_weight;      /* blk.N.attn_v.weight      [2048, 512]  Q8_0 */
+    const float *q_norm;        /* blk.N.attn_q_norm.weight [256] F32 */
+    const float *k_norm;        /* blk.N.attn_k_norm.weight [256] F32 */
+    const void  *output_weight; /* blk.N.attn_output.weight [4096, 2048] Q8_0 */
+    const void  *idx_q_proj;    /* blk.N.indexer.q_proj.weight */
+    const void  *idx_k_proj;    /* blk.N.indexer.k_proj.weight */
+    const float *idx_q_norm;    /* blk.N.indexer.q_norm.weight */
+    const float *idx_k_norm;    /* blk.N.indexer.k_norm.weight */
+    float        rms_eps;
+    float        rope_base;
+    uint32_t     rope_sections[4];
+    int          indexer_top_k;
+    int          indexer_heads;
+    int          indexer_dim;
+    int          indexer_kpool;
+} attention_ctx;
+
+#define QWEN4_ATTN_Q_HEADS        16
+#define QWEN4_ATTN_KV_HEADS       2
+#define QWEN4_ATTN_HEAD_DIM       256
+#define QWEN4_ATTN_KV_WIDTH       (QWEN4_ATTN_KV_HEADS * QWEN4_ATTN_HEAD_DIM)
+#define QWEN4_INDEXER_DIM         128
+#define QWEN4_INDEXER_HEADS       4
+#define QWEN4_INDEXER_Q_WIDTH     (QWEN4_INDEXER_HEADS * QWEN4_INDEXER_DIM)
+#define QWEN4_DEFAULT_CONTEXT     32768
+#define QWEN4_ROPE_DIM            64
+
+typedef struct {
+    size_t capacity;
+    size_t n_tokens;
+    float *k;            /* [capacity, 2, 256] */
+    float *v;            /* [capacity, 2, 256] */
+    float *index_raw;    /* [capacity, 128] */
+    float *index_pooled; /* [pool_capacity, 128] */
+} qwen4_attention_state;
+
+void *qwen4_attention_state_create(size_t capacity);
+void  qwen4_attention_state_reset(void *cache);
+void  qwen4_attention_state_free(void *cache);
+
+int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
+int  attention_run(attention_ctx *ctx, const float *input, float *output,
+                   void *kv_cache, int pos_offset, int seq_len);
+void attention_cleanup(attention_ctx *ctx);
+
+/* ============================================================================
+ * 5. Top-8 Softmax Expert Router
+ * ============================================================================ */
+typedef struct {
+    const float *gate_inp_weight;  /* [2048, 256] F32 */
+    int          block_idx;
+    int          num_experts;      /* 256 */
+    int          top_k;            /* 8 */
+    float        weights_scale;    /* model expert_weights_scale (default 1.0f) */
+} expert_router_ctx;
+
+int  expert_router_init(expert_router_ctx *ctx, const float *gate_inp_f32,
+                        int block_idx, float weights_scale);
+int  expert_router_select_rows(const expert_router_ctx *ctx, const float *input, size_t n_rows,
+                               float *scores, int *selected_indices, float *selected_weights);
+int  expert_router_select(const expert_router_ctx *ctx, const float *input,
+                          float *scores, int *selected_indices, float *selected_weights);
+int  expert_router_aggregate_rows(const expert_router_ctx *ctx, const float *const *expert_outputs,
+                                  const float *weights, size_t n_rows, float *output);
+void expert_router_cleanup(expert_router_ctx *ctx);
+
+/* ============================================================================
+ * 6. Sigmoid-Gated Shared Expert (Q8_0 SwiGLU + F32 scalar gate)
+ * ============================================================================ */
+typedef struct {
+    const uint8_t *gate_weight;      /* [2048, 512] Q8_0 */
+    const uint8_t *up_weight;        /* [2048, 512] Q8_0 */
+    const uint8_t *down_weight;      /* [512, 2048] Q8_0 */
+    const float   *gate_inp_weight;  /* [2048] F32 -> sigmoid(dot(x, gate_inp)) */
+    int            block_idx;
+} shared_expert_ctx;
+
+int  shared_expert_init_set(shared_expert_ctx *ctx, const gguf_model_set *set, int block_idx);
+int  shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
+                            size_t n_rows, float *output);
+int  shared_expert_run(const shared_expert_ctx *ctx, const float *input, float *output);
+void shared_expert_cleanup(shared_expert_ctx *ctx);
+
+/* ============================================================================
+ * 7. Bounded Routed Expert Projection Cache (CPU F32 dequantized panels)
+ * ============================================================================ */
+enum {
+    EXPERT_COMP_GATE = 0,  /* Q2_K [2048, 512] = 344064 B -> 4 MiB F32 */
+    EXPERT_COMP_UP   = 1,  /* Q2_K [2048, 512] = 344064 B -> 4 MiB F32 */
+    EXPERT_COMP_DOWN = 2,  /* Q4_K [512, 2048] = 589824 B -> 4 MiB F32 */
+};
+
+typedef struct {
+    int      block_idx;
+    int      expert_id;
+    int      component;
+    uint32_t tensor_type;
+    uint64_t last_access;
+    uint32_t access_count;
+    int      is_hot;
+    int      pin_count;     /* >0 while actively referenced; never evicted */
+    float   *data_ptr;
+    size_t   data_bytes;
+    size_t   num_elements;
+} cached_expert_t;
+
+typedef struct {
+    size_t           max_entries;
+    size_t           max_bytes;
+    size_t           num_cached;
+    size_t           used_bytes;
+    uint64_t         access_counter;
+    cached_expert_t *entries;
+    uint64_t         cache_hits;
+    uint64_t         cache_misses;
+    uint64_t         evictions;
+} expert_cache_t;
+
+int          expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t max_bytes);
+const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expert_id,
+                                  int component, const uint8_t *source_data,
+                                  size_t source_size, uint32_t tensor_type);
+int          expert_cache_release(expert_cache_t *cache, const float *data_ptr);
+size_t       expert_cache_evict_lru(expert_cache_t *cache);
+void         expert_cache_print_stats(const expert_cache_t *cache);
+void         expert_cache_cleanup(expert_cache_t *cache);
+
+#endif /* ZHOUYI_LAYERS_H */

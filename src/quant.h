@@ -1,0 +1,55 @@
+#ifndef ZHOUYI_QUANT_H
+#define ZHOUYI_QUANT_H
+
+/*
+ * Consolidated numeric conversions, GGUF block dequantizers, Zhouyi q4m weight
+ * packer, and reference CPU matmuls.
+ *
+ * Weight formats in Qwen4-35B-A3B-Q2_K-ggml-org:
+ *   - Routed gate / up: Q2_K (type 10), 84 B per 256 weights
+ *   - Routed down:      Q4_K (type 12), 144 B per 256 weights -> q4m NPU stream
+ *   - Shared expert, embeddings, LM head, attn/ssm dense: Q8_0 (type 8), 34 B / 32 weights
+ *   - FFN/head HC & SSM beta_alpha: BF16 (type 30), 2 B / weight
+ *   - PLE global table: IQ4_NL (type 20), 18 B / 32 weights
+ *   - Norms, router gates, shared scalar gate: F32 (type 0), 4 B / weight
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* IEEE-754 half / bfloat16 conversions (exact subnormals, round-to-nearest-even, NaN preserving) */
+uint16_t q4k_f32_to_f16(float f);
+float    q4k_f16_to_f32(uint16_t h);
+float    bf16_to_f32(uint16_t b);
+uint16_t f32_to_bf16(float f);
+
+/* Q4_K (144 B -> 256 weights) + Zhouyi gemm_gs q4m packer */
+void    q4k_superblock(const uint8_t blk[144], uint8_t u[256], float a[8], float b[8]);
+size_t  q4k_pack_expert_bytes(size_t N, size_t K, size_t ns);
+size_t  q4k_pack_expert(const uint8_t *w, size_t N, size_t K, size_t ns, uint8_t *out);
+int64_t q4k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst);
+
+/* Q2_K (84 B -> 256 weights) */
+void    q2k_deblock(const uint8_t blk[84], float out[256]);
+int64_t q2k_dequant_tensor(const uint8_t *src, int64_t num_blocks, uint16_t *dst);
+int64_t q2k_dequant_to_f32(const uint8_t *src, int64_t num_blocks, float *dst);
+
+/* Q8_0 (34 B -> 32 weights) */
+size_t  q8_size(size_t num_elements);
+int     q8_dequant(const uint8_t *src, float *dst, size_t num_elements);
+
+/* IQ4_NL (18 B -> 32 weights, used by per_layer_token_embd.weight) */
+int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
+
+/* Reference CPU matrix multiplications: C[M, N] = A[M, K] @ B[N, K]^T
+ * Note: GGML weight tensor with dims [K, N] has N rows of K contiguous elements! */
+int matmul_f32(const float *A, const float *B, float *C, size_t M, size_t N, size_t K);
+int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
+int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C, size_t M, size_t N, size_t K);
+
+/* Reconstruct CPU ggml's Q8_K activation quantization, then evaluate A_q8k @ B^T.
+ * B is an independently dequantized F32 weight row panel. */
+int matmul_f32_q8k_graph(const float *A, const float *B_f32, float *C,
+                         size_t M, size_t N, size_t K);
+
+#endif /* ZHOUYI_QUANT_H */

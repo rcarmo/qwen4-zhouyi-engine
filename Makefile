@@ -1,0 +1,83 @@
+SHELL := /bin/bash
+CC ?= cc
+AIPU_INCLUDE ?= /usr/src/aipu-6.2.0-1/armchina-npu/include
+ARCH_CFLAGS ?= -march=native
+CFLAGS ?= -O2 -g $(ARCH_CFLAGS) -Wall -Wextra -Werror -MMD -MP -Isrc -I$(AIPU_INCLUDE)
+LDLIBS := -lm
+
+PROJECT_TMP_ROOT ?= $(shell source /home/me/llama-cpp/tools/local/env.sh && printf '%s' "$$PROJECT_TMP_ROOT")
+BUILD ?= $(PROJECT_TMP_ROOT)/build/zhouyi-engine
+OBJDIR := $(BUILD)/obj
+
+MODEL_DIR ?= /home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org
+SHARD1 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf
+SHARD2 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf
+SHARD3 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
+
+CORE_SRCS := src/zhouyi.c src/npu_prefill.c src/gguf.c src/quant.c src/tokenizer.c src/layers.c src/engine.c
+CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS))
+
+BINS := \
+	$(BUILD)/check_cpu \
+	$(BUILD)/gguf_inspect \
+	$(BUILD)/m4_pack \
+	$(BUILD)/m1_devtest \
+	$(BUILD)/m2_replay \
+	$(BUILD)/engine_main
+
+all: $(BINS)
+
+$(OBJDIR)/%.o: src/%.c | $(OBJDIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD)/check_cpu: $(OBJDIR)/check_cpu.tool.o $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/engine_main: $(OBJDIR)/engine_main.tool.o $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(OBJDIR)/quant.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/zhouyi.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^
+
+$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(OBJDIR)/quant.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD) $(OBJDIR):
+	mkdir -p $@
+
+# Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
+check-offline: $(BUILD)/check_cpu
+	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/check_cpu"
+
+# Offline 3-shard checkpoint validation (read-only mmap, NEVER opens /dev/aipu)
+check-shards: $(BUILD)/check_cpu $(BUILD)/gguf_inspect
+	source /home/me/llama-cpp/tools/local/env.sh && \
+		"$(BUILD)/gguf_inspect" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)" --layer 36 && \
+		"$(BUILD)/check_cpu" --shards "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+
+# Opt-in live hardware targets — run ONLY when authorized and service is confirmed inactive
+hw-m1: $(BUILD)/m1_devtest
+	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/m1_devtest" /dev/aipu
+
+hw-m2-replay: $(BUILD)/m2_replay
+	@test -n "$(DUMP_DIR)" || { echo "Usage: make hw-m2-replay DUMP_DIR=<capture-dir>" >&2; exit 2; }
+	source /home/me/llama-cpp/tools/local/env.sh && "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
+
+clean:
+	@case "$(BUILD)" in \
+		"$(PROJECT_TMP_ROOT)"/build/*) rm -rf "$(BUILD)" ;; \
+		*) echo "Refusing to clean unsafe BUILD='$(BUILD)' outside $(PROJECT_TMP_ROOT)/build/" >&2; exit 1 ;; \
+	esac
+
+-include $(OBJDIR)/*.d
+
+.PHONY: all check-offline check-shards hw-m1 hw-m2-replay clean

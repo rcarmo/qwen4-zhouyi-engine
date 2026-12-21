@@ -1,0 +1,130 @@
+# Qwen4-35B-A3B Zhouyi Engine — Architecture & Code Map
+
+This document is the single technical reference for `/home/me/projects/qwen4-zhouyi-engine`.
+For current task status, gates, and next steps, read [`plan.md`](plan.md).
+
+---
+
+## 1. Repository Layout (Consolidated)
+
+All runtime C sources live flat under `src/` (6 modules). All build outputs go to `$PROJECT_TMP_ROOT/build/zhouyi-engine` (never inside this folder).
+
+| Path | Role | Current Status |
+|---|---|---|
+| `src/zhouyi.{h,c}` | `/dev/aipu` v3 ioctl layer: `QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, checked ASID0 addresses, 128-B TCB chain builder, job submit/wait, quarantine & buffer pinning, mockable ops table | Implemented (needs compile + `check-offline` run) |
+| `src/npu_prefill.{h,c}` | 13-task `q4m` down-projection launch planner (`4/4/4/1` groups), pinned `blob.bin` + `desc.bin` loader, Q4_K down staging; routed MoE prefill hook | Q4_K down plan implemented; `TODO(A3)` for Q2_K gate/up NPU path & FP16 A/C tile pack/unpack |
+| `src/gguf.{h,c}` | GGUF v3 mmap reader, canonical GGML type table, `general.alignment`, `dims[0]` row-major byte sizing, KV queries, 3-shard `gguf_model_set` lookup | Implemented (needs compile + `check-shards` run) |
+| `src/quant.{h,c}` | IEEE-754 FP16/BF16, `q4k_pack_expert` (`q4m`), Q4_K / Q2_K / Q8_0 / IQ4_NL dequantizers, reference `matmul_f32` / `matmul_q8_0_f32` / `matmul_bf16_f32` | Implemented; `TODO(D1)` for A720 SVE2/NEON fast paths |
+| `src/layers.{h,c}` | 4-stream Hyper-Connections (`hc_ctx`), Top-8 Softmax Router, Sigmoid-Gated Shared Expert, Bounded Pinned Expert Cache; stubs for PLE, Gated Delta-Net, QSA | HC, Router, Shared Expert, Cache implemented; **`TODO(C1)`** on `ple_run`, `ssm_run`, `attention_run` |
+| `src/engine.{h,c}` | 40-block Qwen4-35B-A3B session (`forward_pass_ctx`), token embedding (`2176` B stride), 4-stream loop, output HC + 248,320-logit LM head | Implemented around `C1` mixer calls |
+| `tools/check_cpu.c` | Offline test runner (`make check-offline` / `make check-shards`): mocked `A1` driver tests, `A3` plan check, `B2` numeric probes, `C2/C3` router & cache tests, 3-shard checks | Implemented; `TODO(D2)` for ggml/llama.cpp golden fixtures |
+| `tools/gguf_inspect.c` | Multi-shard GGUF directory, span, and layer inspector (`--full`, `--layer N`, `--tensor NAME`) | Implemented |
+| `tools/m4_pack.c` | Offline byte-exact Q4_K -> `q4m` weight packer verifier | Implemented |
+| `tools/m1_devtest.c` | Opt-in hardware `/dev/aipu` allocation round-trip smoke test (`make hw-m1`) | Implemented (opt-in hardware only) |
+| `tools/m2_replay.c` | `--offline-check <dir>` TCB/manifest verifier + opt-in poisoned-C hardware replay (`make hw-m2-replay`) | Implemented; `TODO(A2)` for scaled-input pass & independent float64 dot check |
+| `tools/engine_main.c` | Engine CLI (`--check-model <s1> <s2> <s3>`); target for full text generation CLI | `TODO(D1)` for BPE tokenizer + prefill/decode loop |
+| `tools/m2_dump.py`, `m2_manifest_bin.py`, `gguf_census.py` | Offline capture & GGUF census scripts (run with `/usr/bin/python3` 3.13 when using staged worker numpy) | Implemented |
+| `assets/q4m_24x512x2048/` | Pinned Zhouyi v3 `q4m` GEMM blob (`blob.bin`), DMA descriptor (`desc.bin`), reference TCB chain (`tcbs_reference.bin`), `SHA256SUMS` | Pinned from tinygrad `35d7790` |
+
+---
+
+## 2. Target Checkpoint & Weight Formats
+
+**Checkpoint directory:** `/home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org/` (use unchanged; do not download replacement models).
+
+| Shard File | Tensors | Contents |
+|---|---:|---|
+| `Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf` | `0` | GGUF v3 KV metadata (`qwen4exp.*`, `general.alignment`), tokenizer (`tokenizer.ggml.*`) |
+| `Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf` | `118` | Routed expert tensors (`blk.0` .. part of `blk.36`) |
+| `Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf` | `764` | Remaining `blk.36`..`39` routed experts, all routers, shared experts, mixers, HC, PLE, `token_embd`, `output` |
+| **Total unique tensors** | **`882`** | **Block 36 spans shards 2 and 3; always resolve tensors by name via `gguf_model_set`, never by shard number.** No MTP block (`blk.40`) exists. |
+
+### GGML Tensor Dimensions & Exact Byte Sizes
+
+In GGML, **`dims[0]` is always the contiguous input width** (`K` in `x[M, K] @ W[N, K]^T`).
+
+| Tensor Role | GGUF Name | GGML `dims` | Type (`ggml_type_id`) | Block Rule | Exact Size |
+|---|---|---|---|---|---|
+| Token embedding | `token_embd.weight` | `[2048, 248320]` | `Q8_0` (`8`) | 34 B / 32 vals | **2,176 B / token row** (540,344,320 B) |
+| Output LM head | `output.weight` | `[2048, 248320]` | `Q8_0` (`8`) | 34 B / 32 vals | **2,176 B / vocab row** (540,344,320 B) |
+| Routed gate | `blk.N.ffn_gate_exps.weight` | `[2048, 512, 256]` | `Q2_K` (`10`) | 84 B / 256 vals | **344,064 B / expert** (4,096 blocks) |
+| Routed up | `blk.N.ffn_up_exps.weight` | `[2048, 512, 256]` | `Q2_K` (`10`) | 84 B / 256 vals | **344,064 B / expert** (4,096 blocks) |
+| Routed down | `blk.N.ffn_down_exps.weight` | `[512, 2048, 256]` | `Q4_K` (`12`) | 144 B / 256 vals | **589,824 B / expert** (4,096 blocks; **660,480 B** packed `q4m`) |
+| Router gate | `blk.N.ffn_gate_inp.weight` | `[2048, 256]` | `F32` (`0`) | 4 B / val | 2,097,152 B |
+| Shared gate/up | `blk.N.ffn_{gate,up}_shexp.weight` | `[2048, 512]` | `Q8_0` (`8`) | 34 B / 32 vals | 1,114,112 B each |
+| Shared down | `blk.N.ffn_down_shexp.weight` | `[512, 2048]` | `Q8_0` (`8`) | 34 B / 32 vals | 1,114,112 B |
+| Shared scalar gate | `blk.N.ffn_gate_inp_shexp.weight` | `[2048]` | `F32` (`0`) | 4 B / val | 8,192 B |
+| Attn HC down+inject | `blk.N.hc_attn_down_inject.weight` | `[8192, 260]` | `Q8_0` (`8`) | 34 B / 32 vals | 2,263,040 B |
+| Attn HC up | `blk.N.hc_attn_up.weight` | `[256, 8192]` | `Q8_0` (`8`) | 34 B / 32 vals | 2,228,224 B |
+| FFN HC down+inject | `blk.N.hc_ffn_down_inject.weight` | `[8192, 260]` | `BF16` (`30`) | 2 B / val | 4,259,840 B |
+| FFN HC up | `blk.N.hc_ffn_up.weight` | `[256, 8192]` | `BF16` (`30`) | 2 B / val | 4,194,304 B |
+| Output HC down / up | `output_hc_{down,up}.weight` | `[8192, 256]` / `[256, 8192]` | `BF16` (`30`) | 2 B / val | 4,194,304 B each |
+| PLE global table | `per_layer_token_embd.weight` | `[ple_dim, n_rows]` | `IQ4_NL` (`20`) | 18 B / 32 vals | Lazy mmap (`iq4_nl_dequant_row`) |
+
+---
+
+## 3. Exact Qwen4-35B-A3B (`qwen4exp`) Graph Specification
+
+**Authoritative C++ oracle:** `/home/me/llama-cpp/src/models/qwen4exp.cpp` (do **not** link `llama.cpp` at runtime; use it only to port exact math and generate offline test fixtures).
+
+### Trunk Overview (40 Blocks: `b = 0 .. 39`)
+1. **Embedding & 4-stream init:** Look up `token_embd.weight` row `t` (`2048` floats) and duplicate into **4 identical streams** (`streams[t, 0..3, 0..2047]`, flattened width `8192`).
+2. **Per block `b` (`0 .. 39`):**
+   - **If `b == 1` (PLE layer):** Run `ple_run` (`qwen4exp.cpp:1388-1502` `build_inp_ple` + `build_ple`) updating `streams`.
+   - **Pre-mixer HC (`hc_mix`):** Grouped RMSNorm per 2048-stream with `[2048, 4]` gamma -> `xn [8192]`. Project `xn @ hc_attn_down_inject^T * (1/4)` -> split `lo [256]` + `inject [4]`. `gate = silu(lo) @ hc_attn_up^T [8192]`. `mixed [2048] = mean_{s=0..3}(xn[s] * sigmoid(gate[s]))`.
+   - **Token mixer (EXACTLY ONE per block — NEVER parallel!):**
+     - **30 Recurrent Gated Delta-Net blocks (`(b + 1) % 4 != 0`, i.e. `0,1,2, 4,5,6, ..., 38`):** `ssm_run` (`qwen4exp.cpp:1100-1215`). `attn_qkv_gate [2048 -> 12288]` splits into `qkv_mixed [8192]` + `z [4096]`. Causal `conv1d` (`kernel=4`, 3-token state) + `SiLU` -> `Q [2048]`, `K [2048]`, `V [4096]`. Per-head L2 norm on `Q, K`; `beta = sigmoid(ba[0..31])`; `gate = softplus(ba[32..63] + ssm_dt.bias) * ssm_a`; recurrent state `[128, 128, 32]` update; RMSNorm(`ssm_norm`) * **`sigmoid(z)`** (not `silu`!) -> `ssm_out [4096 -> 2048]`.
+     - **10 Causal QSA + Indexer blocks (`b = 3, 7, 11, 15, 19, 23, 27, 31, 35, 39`):** `attention_run` (`qwen4exp.cpp:265-277, 672-920`). `attn_q [2048 -> 8192]` holds interleaved `[query (256) | gate (256)]` across 16 heads; `attn_k`, `attn_v` `[2048 -> 512]` (2 KV heads x 256); Q/K RMSNorm + M-RoPE; k-pool QSA indexer selects top `compress_ratio` blocks + tail; causal GQA attention gated by `sigmoid(q_gate)` -> `attn_output [4096 -> 2048]`.
+   - **Post-mixer scatter (`hc_combine`):** `streams[s] += 2 * sigmoid(inject[s]) * mixer_out`.
+   - **Pre-FFN HC (`hc_mix`):** Same formula with BF16 `hc_ffn_*` tensors -> `ffn_in [2048]`, `ffn_inject [4]`.
+   - **MoE + Shared Expert (`engine_run_block_moe`, `qwen4exp.cpp:1217-1269`):**
+     - **Routed top-8:** `scores = ffn_in @ ffn_gate_inp^T [256]`, select top-8, softmax-normalize and multiply by `expert_weights_scale`, sum `w_k * down(silu(gate(ffn_in)) * up(ffn_in))`.
+     - **Shared expert:** `sh = down_shexp(silu(gate_shexp(ffn_in)) * up_shexp(ffn_in)) * sigmoid(dot(ffn_in, ffn_gate_inp_shexp))`.
+     - `ffn_out = routed_sum + sh`.
+   - **Post-FFN scatter (`hc_combine`):** `streams[s] += 2 * sigmoid(ffn_inject[s]) * ffn_out`.
+3. **Output Head (no separate RMSNorm):** Run head-only `hc_mix` (`output_hc_norm`, `output_hc_down [8192, 256]`, `output_hc_up [256, 8192]`, no inject) on the last token's `streams` -> `last_norm [2048]`, then `logits [248320] = last_norm @ output.weight^T`.
+
+---
+
+## 4. Zhouyi NPU v3 & `q4m` Launch Contract
+
+- **Device & driver:** `/dev/aipu` (`CIXH4000:00`, DKMS `aipu` 6.2.0-1, header `/usr/src/aipu-6.2.0-1/armchina-npu/include/armchina_aipu.h`), ISA v3 (`version=5`), 1 cluster, 3 cores, 4 TECs, `asid0=0x0`, 32-bit ASID0 window `< 0xC0000000`.
+- **Two address spaces — never mix them:**
+  1. `AIPU_IOCTL_SCHEDULE_JOB` (`head_tcb_pa`, `first_task_tcb_pa`, `last_task_tcb_pa`, `tail_tcb_pa`) takes **64-bit physical addresses** (`tcbs.pa + off`).
+  2. Pointers *inside* TCBs (`next`, `spc`, `cp`, `sp`, `pp`, `dp`, `tcbp`) and kernel parameter words (`a`, `b`, `c`, `desc`) take **32-bit ASID0-relative device addresses** (`pa - asid0`).
+  3. Task stack pointer `sp` MUST be set to **stack top** (`stack_dev_addr + 8192`), never stack base.
+- **Validated 24-row x 4-expert `q4m` Q4_K down operator (`src/npu_prefill.c`):**
+  - Pinned kernel: `assets/q4m_24x512x2048/blob.bin` (`12,384` B `MM_TEXT` + `4,096` B `MM_STATIC`) + `desc.bin` (`160` B).
+  - Logical buffer sizes: `A = 98,304` B (packed FP16), `B = 2,641,920` B (4 x `660,480` B `q4k_pack_expert`), `C = 792,576` B (padded `N=2064` floats).
+  - TCB topology: 3 head TCBs + 13 task TCBs (`2,048` B total) across 4 groups of widths `[4, 4, 4, 1]` with `dep = [0, 0, 0, 32]`.
+  - **Only Q4_K (`ffn_down_exps`) uses `q4m`!** Routed `gate`/`up` are **Q2_K** (`type 10`) and need either an FP16 `gemm_gs` blob fed by `q2k_dequant_tensor` panels or a dedicated Q2_K kernel (`TODO(A3)`).
+- **Mandatory safety rules:**
+  - Never unload `aipu` with a job outstanding.
+  - Never retry a timed-out job (`ETIMEDOUT` -> `ZHOUYI_JOB_UNKNOWN`): keep `dev->quarantined = 1`, leave all pinned DMA buffers mapped/allocated, and fall back to CPU on separate host buffers.
+
+---
+
+## 5. Common Traps (Do Not Repeat Past Regressions)
+
+1. **Do NOT confuse GGML `dims` order:** `[2048, 512]` means `K = 2048` input cols (contiguous!) and `N = 512` output rows.
+2. **Do NOT index Q8_0 rows by element count:** `2048` elements in `Q8_0` occupy `2176` bytes (`q8_size(2048)`), not `2048` bytes.
+3. **Do NOT preload `c.bin` or skip poisoning output buffers** in any NPU test: poison `C` with `0x7FC0BEEF` before every launch and verify finiteness + reference agreement after every launch.
+4. **Do NOT pass Q2_K weights to `q4k_pack_expert`**, or alias GGML types `14` (`Q6_K`) / `2` (`Q4_0`) to `Q2_K` / `Q4_K`.
+5. **Do NOT build into the project folder:** Always use `Makefile` (which resolves `$PROJECT_TMP_ROOT/build/zhouyi-engine` via `/home/me/llama-cpp/tools/local/env.sh`).
+
+---
+
+## 6. Historical Bring-Up Summary (Archived from `plan-history.md`)
+
+- **Service & Phase 0 hardware baseline (21 Dec 2026):**
+  - `llama-qwen4-cix-p1.service` was stopped and disabled at owner direction so direct `/dev/aipu` ioctls can run without `run-cix.sh` freeze/thaw.
+  - Platform device `CIXH4000:00` on DKMS `aipu` 6.2.0-1 (`/dev/aipu` 10:265): `WSLOT_CHUNK` = 2 MiB; `residency.py` allocated 880 MiB in 82.2 ms and remapped slots in 4.1 us median / 19.2 us max.
+  - Staged Python/tinygrad operator trial (`24 rows x 4 experts`, `q4m` Q4_K down, `/usr/bin/python3` 3.13): **1.344 ms wall / 1.352 ms host CPU** vs **1.719 ms wall / 8.970 ms host CPU** on native CPU graph (-21.8% wall, -84.9% host CPU); NRMSE 0.092% vs FP16 reference, 0.4026% vs Q8_K-activation CPU graph.
+  - Server-socket trial (`Phase 1`) was superseded by owner direction to build a standalone raw-C engine with zero Python/tinygrad/llama.cpp runtime dependencies.
+- **Checkpoint selection (21 Dec 2026):**
+  - Surveyed Unsloth `UD-IQ2_S`, ISTA `GSQ-RCO-IQ2_S` (14-type mix, staged in `.downloads/gsq-iq2s/`), and `ggml-org/Qwen4-35B-A3B-GGUF` `Q2_K`.
+  - Owner selected **`ggml-org` `Q2_K`** (`/home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org/`, 3 hash-verified shards, ~27.86 GB, fits comfortably in 62 GB host RAM with mmap): clean two-format routed split (**Q2_K** `gate`/`up` + **Q4_K** `down`), Q8_0 shared expert/embeddings/head, BF16 FFN/head HC & indexer (`q_proj [2048,512]`, `k_proj [2048,128]`), and IQ4_NL PLE table (`blk.1`).
+- **Raw C milestones M1–M4 & Dec 20–21 audit findings:**
+  - **M1:** `/dev/aipu` `REQ_BUF` + `mmap` + `FREE_BUF` round-trip passed (`isa_version=5`, 1 cluster, 3 cores, 4 TECs, `asid0=0x0`).
+  - **M2–M4:** C TCB builder matched captured 13-task `tcbs_reference.bin` (`2,048` B) byte-for-byte; `q4k_pack_expert` matched numpy `q4m` panels byte-for-byte (`660,480` B x 4 experts); raw submit+wait mean was 0.510 ms (0.205 ms host CPU). **However, the Dec 20 audit reopened M2–M4 numerical acceptance** because `m2_dump.py` saved post-run `c.bin` identical to `c_expected.bin` and `m2_replay.c` preloaded it without poisoning.
+  - **Dec 20–21 audit & consolidation:** Identified and fixed GGUF `dims[0]`/span bugs, Q8_0 `2176`-B embedding stride & FP16 subnormal/NaN bugs, 4-stream HC mix/combine, top-8 router + sigmoid-gated Q8_0 shared expert, bounded pinned `expert_cache`, mocked `A1` driver quarantine/pinning, poisoned-C `m2_replay`, and exact 13-task `npu_build_q4m_down_plan`, while consolidating 46 sprawling files into the 6 `src/` modules and 6 `tools/` binaries above. Compilation, test execution, `A2` live replay, `C1` mixers, `A3` Q2_K prefill, and `D1`–`D3` CLI/acceptance remain for the next model in [`plan.md`](plan.md).

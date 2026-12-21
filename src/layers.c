@@ -1,0 +1,1226 @@
+#include "layers.h"
+#include "quant.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float silu_f32(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static int hc_linear(const float *x, const void *w, uint32_t w_type,
+                     float *y, size_t M, size_t N, size_t K) {
+    if (w_type == GGML_T_Q8_0) {
+        return matmul_q8_0_f32(x, (const uint8_t *) w, y, M, N, K);
+    }
+    if (w_type == GGML_T_BF16) {
+        return matmul_bf16_f32(x, (const uint16_t *) w, y, M, N, K);
+    }
+    if (w_type == GGML_T_F32) {
+        return matmul_f32(x, (const float *) w, y, M, N, K);
+    }
+    return -1;
+}
+
+/* ============================================================================
+ * 1. Hyper-Connections (`qwen4exp.cpp` build_hc_mix / build_hc_combine)
+ * ============================================================================ */
+
+static const void *require_hc_matrix(const gguf_model_set *set, const char *name,
+                                     uint64_t d0, uint64_t d1, uint32_t *out_type) {
+    const gguf_file *shard = NULL;
+    const gguf_tensor_info *t = gguf_set_find_tensor(set, name, &shard);
+    if (!t || !shard || t->ndim != 2 || t->dims[0] != d0 || t->dims[1] != d1) {
+        fprintf(stderr, "hc: invalid or missing tensor '%s'\n", name);
+        return NULL;
+    }
+    if (t->type != GGML_T_Q8_0 && t->type != GGML_T_BF16 && t->type != GGML_T_F32) {
+        fprintf(stderr, "hc: unsupported quant type %u (%s) on '%s'\n",
+                t->type, ggml_type_name(t->type), name);
+        return NULL;
+    }
+    *out_type = t->type;
+    return gguf_tensor_ptr(shard, t);
+}
+
+static const float *require_hc_norm(const gguf_model_set *set, const char *name) {
+    const gguf_file *shard = NULL;
+    const gguf_tensor_info *t = gguf_set_find_tensor(set, name, &shard);
+    if (!t || !shard || t->type != GGML_T_F32) {
+        fprintf(stderr, "hc: missing F32 norm '%s'\n", name);
+        return NULL;
+    }
+    /* Stored either as [8192] 1D or [2048, 4] 2D F32 */
+    uint64_t numel = 0;
+    if (gguf_tensor_numel(t, &numel) != 0 || numel != QWEN4_HC_DIM) {
+        fprintf(stderr, "hc: unexpected element count on '%s'\n", name);
+        return NULL;
+    }
+    return (const float *) gguf_tensor_ptr(shard, t);
+}
+
+int hc_bind_stage(hc_ctx *ctx, const gguf_model_set *set, int block_idx, int is_ffn, float rms_eps) {
+    if (!ctx || !set || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS || rms_eps <= 0.0f) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    const char *kind = is_ffn ? "ffn" : "attn";
+    char n_norm[64], n_up[64], n_di[64];
+    snprintf(n_norm, sizeof(n_norm), "blk.%d.hc_%s_norm.weight", block_idx, kind);
+    snprintf(n_up,   sizeof(n_up),   "blk.%d.hc_%s_up.weight",   block_idx, kind);
+    snprintf(n_di,   sizeof(n_di),   "blk.%d.hc_%s_down_inject.weight", block_idx, kind);
+
+    ctx->norm = require_hc_norm(set, n_norm);
+    ctx->up = require_hc_matrix(set, n_up, QWEN4_HC_LOW_RANK, QWEN4_HC_DIM, &ctx->up_type);
+    ctx->down_inject = require_hc_matrix(set, n_di, QWEN4_HC_DIM,
+                                         QWEN4_HC_LOW_RANK + QWEN4_HC_STREAMS, &ctx->down_type);
+    ctx->has_inject = 1;
+    ctx->rms_eps = rms_eps;
+    return (ctx->norm && ctx->up && ctx->down_inject) ? 0 : -1;
+}
+
+int hc_bind_head(hc_ctx *ctx, const gguf_model_set *set, float rms_eps) {
+    if (!ctx || !set || rms_eps <= 0.0f) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->norm = require_hc_norm(set, "output_hc_norm.weight");
+    ctx->up = require_hc_matrix(set, "output_hc_up.weight",
+                                QWEN4_HC_LOW_RANK, QWEN4_HC_DIM, &ctx->up_type);
+    ctx->down_inject = require_hc_matrix(set, "output_hc_down.weight",
+                                         QWEN4_HC_DIM, QWEN4_HC_LOW_RANK, &ctx->down_type);
+    ctx->has_inject = 0;
+    ctx->rms_eps = rms_eps;
+    return (ctx->norm && ctx->up && ctx->down_inject) ? 0 : -1;
+}
+
+int hc_mix(const hc_ctx *ctx, const float *streams, size_t n_tokens,
+           float *mixed, float *inject) {
+    if (!ctx || !ctx->norm || !ctx->up || !ctx->down_inject || !streams || !mixed || n_tokens == 0)
+        return -1;
+    if (ctx->has_inject && !inject) return -1;
+
+    const size_t di_cols = ctx->has_inject ? (QWEN4_HC_LOW_RANK + QWEN4_HC_STREAMS) : QWEN4_HC_LOW_RANK;
+    float *xn   = malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    float *di   = malloc(n_tokens * di_cols * sizeof(float));
+    float *lo   = malloc(n_tokens * QWEN4_HC_LOW_RANK * sizeof(float));
+    float *gate = malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    if (!xn || !di || !lo || !gate) {
+        free(xn); free(di); free(lo); free(gate);
+        return -1;
+    }
+
+    /* 1. Grouped RMSNorm per 2048-wide stream, scaled by [2048, 4] gamma */
+    for (size_t t = 0; t < n_tokens; t++) {
+        const float *tok_in = streams + t * QWEN4_HC_DIM;
+        float *tok_xn = xn + t * QWEN4_HC_DIM;
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+            const float *st = tok_in + s * QWEN4_N_EMBD;
+            const float *gm = ctx->norm + s * QWEN4_N_EMBD;
+            float sum_sq = 0.0f;
+            for (int i = 0; i < QWEN4_N_EMBD; i++) sum_sq += st[i] * st[i];
+            float inv_rms = 1.0f / sqrtf(sum_sq / (float) QWEN4_N_EMBD + ctx->rms_eps);
+            float *dst = tok_xn + s * QWEN4_N_EMBD;
+            for (int i = 0; i < QWEN4_N_EMBD; i++) dst[i] = (st[i] * inv_rms) * gm[i];
+        }
+    }
+
+    /* 2. Down (+ inject) projection scaled by 1/4, split into [256] SiLU low-rank + [4] inject */
+    int rc = hc_linear(xn, ctx->down_inject, ctx->down_type, di, n_tokens, di_cols, QWEN4_HC_DIM);
+    if (rc != 0) goto out;
+
+    const float inv_hc = 1.0f / (float) QWEN4_HC_STREAMS;
+    for (size_t t = 0; t < n_tokens; t++) {
+        const float *row = di + t * di_cols;
+        float *lo_row = lo + t * QWEN4_HC_LOW_RANK;
+        for (int i = 0; i < QWEN4_HC_LOW_RANK; i++) {
+            lo_row[i] = silu_f32(row[i] * inv_hc);
+        }
+        if (ctx->has_inject) {
+            float *inj_row = inject + t * QWEN4_HC_STREAMS;
+            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                inj_row[s] = row[QWEN4_HC_LOW_RANK + s] * inv_hc;
+            }
+        }
+    }
+
+    /* 3. Up projection [256 -> 8192] + sigmoid gate + mean across 4 streams -> [2048] */
+    rc = hc_linear(lo, ctx->up, ctx->up_type, gate, n_tokens, QWEN4_HC_DIM, QWEN4_HC_LOW_RANK);
+    if (rc != 0) goto out;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        const float *tok_xn = xn + t * QWEN4_HC_DIM;
+        const float *tok_gt = gate + t * QWEN4_HC_DIM;
+        float *tok_mx = mixed + t * QWEN4_N_EMBD;
+        memset(tok_mx, 0, QWEN4_N_EMBD * sizeof(float));
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+            const float *x_s = tok_xn + s * QWEN4_N_EMBD;
+            const float *g_s = tok_gt + s * QWEN4_N_EMBD;
+            for (int i = 0; i < QWEN4_N_EMBD; i++) {
+                tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+            }
+        }
+        for (int i = 0; i < QWEN4_N_EMBD; i++) {
+            tok_mx[i] *= inv_hc;
+            if (!isfinite(tok_mx[i])) { rc = -1; goto out; }
+        }
+    }
+
+out:
+    free(xn); free(di); free(lo); free(gate);
+    return rc;
+}
+
+int hc_combine(const float *block_out, const float *inject, size_t n_tokens, float *streams) {
+    if (!block_out || !inject || !streams || n_tokens == 0) return -1;
+    for (size_t t = 0; t < n_tokens; t++) {
+        const float *b = block_out + t * QWEN4_N_EMBD;
+        const float *inj = inject + t * QWEN4_HC_STREAMS;
+        float *tok_st = streams + t * QWEN4_HC_DIM;
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+            float w = 2.0f * sigmoid_f32(inj[s]);
+            if (!isfinite(w)) return -1;
+            float *st = tok_st + s * QWEN4_N_EMBD;
+            for (int i = 0; i < QWEN4_N_EMBD; i++) {
+                if (!isfinite(b[i])) return -1;
+                st[i] += w * b[i];
+            }
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * Shared persistent-state primitives
+ * ============================================================================ */
+
+static void rms_norm_inplace(float *x, const float *gamma, size_t n, float eps) {
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < n; i++) sum_sq += (double) x[i] * (double) x[i];
+    float inv = 1.0f / sqrtf((float) (sum_sq / (double) n) + eps);
+    for (size_t i = 0; i < n; i++) x[i] = x[i] * inv * gamma[i];
+}
+
+void *qwen4_recurrent_state_create(void) {
+    return calloc(1, sizeof(qwen4_recurrent_state));
+}
+
+void qwen4_recurrent_state_reset(void *state_cache) {
+    if (!state_cache) return;
+    memset(state_cache, 0, sizeof(qwen4_recurrent_state));
+}
+
+void qwen4_recurrent_state_free(void *state_cache) {
+    free(state_cache);
+}
+
+/* ============================================================================
+ * 2. Per-Layer Embedding (PLE, block 1)
+ * ============================================================================ */
+
+int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
+    if (!ctx || !set) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->block_idx = block_idx;
+    char name[96];
+    snprintf(name, sizeof(name), "blk.%d.ple_key.weight", block_idx);
+    if (!gguf_set_find_tensor(set, name, NULL)) return 0;
+
+    uint32_t ngram = 0, heads_per = 0, conv_kernel = 0, eos = 0, head_dim = 0;
+    if (gguf_set_get_u32(set, "qwen4exp.ple.ngram_size", &ngram) != 0 ||
+        gguf_set_get_u32(set, "qwen4exp.ple.heads_per_ngram", &heads_per) != 0 ||
+        gguf_set_get_u32(set, "qwen4exp.ple.conv_kernel", &conv_kernel) != 0 ||
+        gguf_set_get_u32(set, "qwen4exp.ple.eos_token_id", &eos) != 0 ||
+        gguf_set_get_u32(set, "qwen4exp.embedding_length_per_layer_input", &head_dim) != 0) {
+        return -1;
+    }
+    if (ngram < 2 || ngram > QWEN4_PLE_MAX_NGRAM || heads_per == 0 ||
+        conv_kernel != 4 || head_dim != 128) return -1;
+
+    ctx->enabled = 1;
+    ctx->ngram_size = (int) ngram;
+    ctx->heads_per_ngram = (int) heads_per;
+    ctx->n_heads = (int) ((ngram - 1) * heads_per);
+    ctx->head_dim = (int) head_dim;
+    ctx->conv_kernel = (int) conv_kernel;
+    ctx->eos_token_id = (int) eos;
+    ctx->rms_eps = 1.0e-6f;
+    {
+        float eps = 0.0f;
+        if (gguf_set_get_f32(set, "qwen4exp.attention.layer_norm_rms_epsilon", &eps) == 0 && eps > 0.0f)
+            ctx->rms_eps = eps;
+    }
+
+    size_t n_mul = 0, n_off = 0, n_vocab = 0;
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *f = &set->shards[s];
+        if (gguf_get_u64_arr(f, "qwen4exp.ple.layer_multipliers",
+                             ctx->multipliers, QWEN4_PLE_MAX_NGRAM, &n_mul) == 0 && n_mul >= ngram) break;
+    }
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *f = &set->shards[s];
+        if (gguf_get_u64_arr(f, "qwen4exp.ple.head_offsets",
+                             ctx->head_offsets, 128, &n_off) == 0 && n_off >= (size_t) ctx->n_heads) break;
+    }
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *f = &set->shards[s];
+        if (gguf_get_u64_arr(f, "qwen4exp.ple.head_vocab_sizes",
+                             ctx->head_vocab_sizes, 128, &n_vocab) == 0 && n_vocab >= (size_t) ctx->n_heads) break;
+    }
+    if (n_mul < ngram || n_off < (size_t) ctx->n_heads || n_vocab < (size_t) ctx->n_heads) return -1;
+
+    const gguf_file *shard = NULL;
+    const gguf_tensor_info *table = gguf_set_find_tensor(set, "per_layer_token_embd.weight", &shard);
+    if (!table || !shard || table->type != GGML_T_IQ4_NL || table->ndim != 2 ||
+        table->dims[0] != (uint64_t) ctx->head_dim) return -1;
+    ctx->table_iq4nl = gguf_tensor_ptr(shard, table);
+    ctx->table_rows = (size_t) table->dims[1];
+
+    const uint64_t key_dims[2] = {2048, QWEN4_HC_DIM};
+    const uint64_t val_dims[2] = {2048, 2048};
+    const uint64_t norm_dims[1] = {QWEN4_HC_DIM};
+    const uint64_t conv_dims[2] = {4, QWEN4_HC_DIM};
+
+    snprintf(name, sizeof(name), "blk.%d.ple_key.weight", block_idx);
+    ctx->ple_key = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, key_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ple_value.weight", block_idx);
+    ctx->ple_value = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, val_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ple_norm_key.weight", block_idx);
+    ctx->norm_key = gguf_set_require_tensor(set, name, GGML_T_F32, 1, norm_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ple_norm_query.weight", block_idx);
+    ctx->norm_query = gguf_set_require_tensor(set, name, GGML_T_F32, 1, norm_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ple_norm_conv.weight", block_idx);
+    ctx->norm_conv = gguf_set_require_tensor(set, name, GGML_T_F32, 1, norm_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ple_conv1d.weight", block_idx);
+    ctx->conv1d = gguf_set_require_tensor(set, name, GGML_T_BF16, 2, conv_dims, NULL);
+    return (ctx->table_iq4nl && ctx->ple_key && ctx->ple_value && ctx->norm_key &&
+            ctx->norm_query && ctx->norm_conv && ctx->conv1d) ? 0 : -1;
+}
+
+int ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, float *streams) {
+    if (!ctx || !tokens || !streams || !conv_state || n_tokens == 0) return -1;
+    if (!ctx->enabled) return 0;
+
+    qwen4_recurrent_state *state = (qwen4_recurrent_state *) conv_state;
+    float emb[2048], key[QWEN4_HC_DIM], value[QWEN4_N_EMBD];
+    float query[QWEN4_HC_DIM], gated_value[QWEN4_HC_DIM];
+    float normalized[QWEN4_HC_DIM], conv_out[QWEN4_HC_DIM];
+    const size_t ple_row_bytes = (QWEN4_INDEXER_DIM / 32u) * 18u;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        int token = tokens[t];
+        int context[QWEN4_PLE_MAX_NGRAM];
+        context[0] = token;
+        int cut = 0;
+        for (int j = 1; j < ctx->ngram_size; j++) {
+            int have_idx = state->ple_prev_count - j;
+            int prev = have_idx >= 0 ? state->ple_prev_tokens[have_idx] : -1;
+            if (cut || prev < 0 || prev == ctx->eos_token_id) {
+                cut = 1;
+                context[j] = ctx->eos_token_id;
+            } else {
+                context[j] = prev;
+            }
+        }
+
+        float *emb_heads = emb;
+        for (int n = 2; n <= ctx->ngram_size; n++) {
+            uint64_t mixed = (uint64_t) context[0] * ctx->multipliers[0];
+            for (int j = 1; j < n; j++) mixed ^= (uint64_t) context[j] * ctx->multipliers[j];
+            int base = (n - 2) * ctx->heads_per_ngram;
+            for (int h = 0; h < ctx->heads_per_ngram; h++) {
+                int head = base + h;
+                uint64_t vocab = ctx->head_vocab_sizes[head];
+                uint64_t offset = ctx->head_offsets[head];
+                if (vocab == 0 || offset > ctx->table_rows || vocab > ctx->table_rows - offset) return -1;
+                uint64_t row = (mixed % vocab) + offset;
+                const uint8_t *src = (const uint8_t *) ctx->table_iq4nl + (size_t) row * ple_row_bytes;
+                if (iq4_nl_dequant_row(src, emb_heads + head * ctx->head_dim, (size_t) ctx->head_dim) != 0)
+                    return -1;
+            }
+        }
+
+        if (matmul_q8_0_f32(emb, (const uint8_t *) ctx->ple_key, key,
+                            1, QWEN4_HC_DIM, 2048) != 0 ||
+            matmul_q8_0_f32(emb, (const uint8_t *) ctx->ple_value, value,
+                            1, QWEN4_N_EMBD, 2048) != 0) return -1;
+
+        float *tok_streams = streams + t * QWEN4_HC_DIM;
+        memcpy(query, tok_streams, QWEN4_HC_DIM * sizeof(float));
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+            rms_norm_inplace(key + (size_t) s * QWEN4_N_EMBD,
+                             ctx->norm_key + (size_t) s * QWEN4_N_EMBD,
+                             QWEN4_N_EMBD, ctx->rms_eps);
+            rms_norm_inplace(query + (size_t) s * QWEN4_N_EMBD,
+                             ctx->norm_query + (size_t) s * QWEN4_N_EMBD,
+                             QWEN4_N_EMBD, ctx->rms_eps);
+            double dot = 0.0;
+            for (int d = 0; d < QWEN4_N_EMBD; d++)
+                dot += (double) key[s * QWEN4_N_EMBD + d] * (double) query[s * QWEN4_N_EMBD + d];
+            float score = (float) (dot / sqrt((double) QWEN4_N_EMBD));
+            float gate = sigmoid_f32(copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score));
+            float *stream = gated_value + s * QWEN4_N_EMBD;
+            for (int d = 0; d < QWEN4_N_EMBD; d++) stream[d] = value[d] * gate;
+        }
+        memcpy(normalized, gated_value, sizeof(normalized));
+
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+            rms_norm_inplace(normalized + (size_t) s * QWEN4_N_EMBD,
+                             ctx->norm_conv + (size_t) s * QWEN4_N_EMBD,
+                             QWEN4_N_EMBD, ctx->rms_eps);
+        }
+
+        for (int c = 0; c < QWEN4_HC_DIM; c++) {
+            float sum = 0.0f;
+            for (int k = 0; k < ctx->conv_kernel; k++) {
+                int age = (ctx->conv_kernel - 1 - k) * ctx->ngram_size;
+                float sample = age == 0 ? normalized[c] :
+                    state->ple_conv_history[(size_t) (QWEN4_PLE_CONV_HISTORY - age) * QWEN4_HC_DIM + c];
+                sum += bf16_to_f32(ctx->conv1d[c * ctx->conv_kernel + k]) * sample;
+            }
+            conv_out[c] = silu_f32(sum);
+            if (!isfinite(conv_out[c])) return -1;
+        }
+
+        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+            float *out = tok_streams + s * QWEN4_N_EMBD;
+            const float *gated = gated_value + s * QWEN4_N_EMBD;
+            const float *cv = conv_out + s * QWEN4_N_EMBD;
+            for (int d = 0; d < QWEN4_N_EMBD; d++) out[d] += gated[d] + cv[d];
+        }
+
+        memmove(state->ple_conv_history,
+                state->ple_conv_history + QWEN4_HC_DIM,
+                (QWEN4_PLE_CONV_HISTORY - 1) * QWEN4_HC_DIM * sizeof(float));
+        memcpy(state->ple_conv_history + (QWEN4_PLE_CONV_HISTORY - 1) * QWEN4_HC_DIM,
+               normalized, QWEN4_HC_DIM * sizeof(float));
+
+        if (state->ple_prev_count < ctx->ngram_size - 1) {
+            state->ple_prev_tokens[state->ple_prev_count++] = token;
+        } else {
+            memmove(state->ple_prev_tokens, state->ple_prev_tokens + 1,
+                    (size_t) (ctx->ngram_size - 2) * sizeof(int));
+            state->ple_prev_tokens[ctx->ngram_size - 2] = token;
+        }
+    }
+    return 0;
+}
+
+void ple_cleanup(ple_ctx *ctx) {
+    if (ctx) memset(ctx, 0, sizeof(*ctx));
+}
+
+/* ============================================================================
+ * 3. Recurrent Gated Delta-Net Mixer (30 blocks)
+ * ============================================================================ */
+
+int ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps) {
+    if (!ctx || !set || qwen4_is_qsa_block(block_idx)) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->block_idx = block_idx;
+    ctx->rms_eps = rms_eps;
+
+    const uint64_t qkvz_dims[2] = {2048, 12288};
+    const uint64_t conv_dims[2] = {4, 8192};
+    const uint64_t d32_dims[1]  = {32};
+    const uint64_t ba_dims[2]   = {2048, 64};
+    const uint64_t norm_dims[1] = {128};
+    const uint64_t out_dims[2]  = {4096, 2048};
+    char name[64];
+
+    snprintf(name, sizeof(name), "blk.%d.attn_qkv_gate.weight", block_idx);
+    ctx->qkv_gate_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, qkvz_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ssm_conv1d.weight", block_idx);
+    ctx->conv1d_weight = gguf_set_require_tensor(set, name, GGML_T_F32, 2, conv_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ssm_a", block_idx);
+    ctx->ssm_a = gguf_set_require_tensor(set, name, GGML_T_F32, 1, d32_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ssm_beta_alpha.weight", block_idx);
+    ctx->beta_alpha_weight = gguf_set_require_tensor(set, name, GGML_T_BF16, 2, ba_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ssm_dt.bias", block_idx);
+    ctx->dt_bias = gguf_set_require_tensor(set, name, GGML_T_F32, 1, d32_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ssm_norm.weight", block_idx);
+    ctx->norm_weight = gguf_set_require_tensor(set, name, GGML_T_F32, 1, norm_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ssm_out.weight", block_idx);
+    ctx->out_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, out_dims, NULL);
+
+    return (ctx->qkv_gate_weight && ctx->conv1d_weight && ctx->ssm_a &&
+            ctx->beta_alpha_weight && ctx->dt_bias && ctx->norm_weight && ctx->out_weight) ? 0 : -1;
+}
+
+int ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len) {
+    if (!ctx || !input || !output || !state_cache || seq_len <= 0) return -1;
+    qwen4_recurrent_state *state = (qwen4_recurrent_state *) state_cache;
+    float *qkvz = malloc((size_t) seq_len * 12288u * sizeof(float));
+    float *beta_alpha = malloc((size_t) seq_len * 64u * sizeof(float));
+    float *conv = malloc(QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+    float *core = malloc(4096u * sizeof(float));
+    if (!qkvz || !beta_alpha || !conv || !core) {
+        free(qkvz); free(beta_alpha); free(conv); free(core);
+        return -1;
+    }
+    int rc = -1;
+    if (matmul_q8_0_f32(input, (const uint8_t *) ctx->qkv_gate_weight, qkvz,
+                        (size_t) seq_len, 12288, 2048) != 0 ||
+        matmul_bf16_f32(input, (const uint16_t *) ctx->beta_alpha_weight, beta_alpha,
+                        (size_t) seq_len, 64, 2048) != 0) goto out;
+
+    for (int t = 0; t < seq_len; t++) {
+        const float *qkv = qkvz + (size_t) t * 12288;
+        const float *z = qkv + 8192;
+        const float *ba = beta_alpha + (size_t) t * 64;
+
+        for (int c = 0; c < QWEN4_SSM_CONV_CHANNELS; c++) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; k++) {
+                float sample = k < 3 ? state->conv_history[(size_t) k * QWEN4_SSM_CONV_CHANNELS + c] : qkv[c];
+                sum += ctx->conv1d_weight[(size_t) c * 4 + k] * sample;
+            }
+            conv[c] = silu_f32(sum);
+        }
+        memmove(state->conv_history,
+                state->conv_history + QWEN4_SSM_CONV_CHANNELS,
+                2u * QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+        memcpy(state->conv_history + 2u * QWEN4_SSM_CONV_CHANNELS,
+               qkv, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+
+        float gates[QWEN4_SSM_V_HEADS], betas[QWEN4_SSM_V_HEADS];
+        for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+            betas[h] = sigmoid_f32(ba[h]);
+            float x = ba[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
+            float softplus = x > 20.0f ? x : log1pf(expf(x));
+            gates[h] = expf(ctx->ssm_a[h] * softplus);
+        }
+
+        for (int h = 0; h < QWEN4_SSM_K_HEADS; h++) {
+            float *q = conv + h * QWEN4_SSM_STATE_DIM;
+            float *k = conv + QWEN4_SSM_K_HEADS * QWEN4_SSM_STATE_DIM + h * QWEN4_SSM_STATE_DIM;
+            float qss = 0.0f, kss = 0.0f;
+            for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) { qss += q[d] * q[d]; kss += k[d] * k[d]; }
+            float qi = 1.0f / sqrtf(qss + ctx->rms_eps);
+            float ki = 1.0f / sqrtf(kss + ctx->rms_eps);
+            for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) { q[d] *= qi; k[d] *= ki; }
+        }
+
+        for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+            int kh = h % QWEN4_SSM_K_HEADS;
+            const float *q = conv + kh * QWEN4_SSM_STATE_DIM;
+            const float *k = conv + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
+            const float *v = conv + (2 * QWEN4_SSM_K_HEADS) * QWEN4_SSM_STATE_DIM + h * QWEN4_SSM_STATE_DIM;
+            float *m = state->delta_state + (size_t) h * QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
+            for (int j = 0; j < QWEN4_SSM_STATE_DIM; j++) {
+                float dot = 0.0f;
+                float *row = m + (size_t) j * QWEN4_SSM_STATE_DIM;
+                for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) {
+                    row[i] *= gates[h];
+                    dot += row[i] * k[i];
+                }
+                float delta = (v[j] - dot) * betas[h];
+                for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) row[i] += delta * k[i];
+                float attn = 0.0f;
+                for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) attn += row[i] * q[i];
+                core[h * QWEN4_SSM_STATE_DIM + j] = attn / sqrtf((float) QWEN4_SSM_STATE_DIM);
+            }
+            rms_norm_inplace(core + h * QWEN4_SSM_STATE_DIM, ctx->norm_weight,
+                             QWEN4_SSM_STATE_DIM, ctx->rms_eps);
+            for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
+                core[h * QWEN4_SSM_STATE_DIM + d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
+        }
+        if (matmul_q8_0_f32(core, (const uint8_t *) ctx->out_weight,
+                            output + (size_t) t * QWEN4_N_EMBD,
+                            1, QWEN4_N_EMBD, 4096) != 0) goto out;
+    }
+    rc = 0;
+out:
+    free(qkvz); free(beta_alpha); free(conv); free(core);
+    return rc;
+}
+
+void ssm_cleanup(ssm_ctx *ctx) {
+    if (ctx) memset(ctx, 0, sizeof(*ctx));
+}
+
+/* ============================================================================
+ * 4. Causal Gated QSA + Indexer Mixer (10 blocks: 3, 7, ..., 39)
+ * ============================================================================ */
+
+int attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps) {
+    if (!ctx || !set || !qwen4_is_qsa_block(block_idx)) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->block_idx = block_idx;
+    ctx->rms_eps = rms_eps;
+
+    const uint64_t q_dims[2]  = {2048, 8192};
+    const uint64_t kv_dims[2] = {2048, 512};
+    const uint64_t nm_dims[1] = {256};
+    const uint64_t wo_dims[2] = {4096, 2048};
+    char name[64];
+
+    snprintf(name, sizeof(name), "blk.%d.attn_q.weight", block_idx);
+    ctx->q_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, q_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.attn_k.weight", block_idx);
+    ctx->k_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, kv_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.attn_v.weight", block_idx);
+    ctx->v_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, kv_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.attn_q_norm.weight", block_idx);
+    ctx->q_norm = gguf_set_require_tensor(set, name, GGML_T_F32, 1, nm_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.attn_k_norm.weight", block_idx);
+    ctx->k_norm = gguf_set_require_tensor(set, name, GGML_T_F32, 1, nm_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.attn_output.weight", block_idx);
+    ctx->output_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, wo_dims, NULL);
+
+    const uint64_t iq_dims[2] = {2048, 512};
+    const uint64_t ik_dims[2] = {2048, 128};
+    const uint64_t in_dims[1] = {128};
+    snprintf(name, sizeof(name), "blk.%d.indexer.q_proj.weight", block_idx);
+    ctx->idx_q_proj = gguf_set_require_tensor(set, name, GGML_T_BF16, 2, iq_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.indexer.k_proj.weight", block_idx);
+    ctx->idx_k_proj = gguf_set_require_tensor(set, name, GGML_T_BF16, 2, ik_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.indexer.q_norm.weight", block_idx);
+    ctx->idx_q_norm = gguf_set_require_tensor(set, name, GGML_T_F32, 1, in_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.indexer.k_norm.weight", block_idx);
+    ctx->idx_k_norm = gguf_set_require_tensor(set, name, GGML_T_F32, 1, in_dims, NULL);
+
+    uint32_t base_bits = 0, topk = 0, ratio = 0;
+    float base = 0.0f;
+    uint32_t sections[4] = {0};
+    size_t nsections = 0;
+    size_t nratios = 0;
+    uint32_t ratios[QWEN4_N_BLOCKS] = {0};
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *f = &set->shards[s];
+        if (gguf_get_f32(f, "qwen4exp.rope.freq_base", &base) == 0) break;
+    }
+    (void) base_bits;
+    ctx->rope_base = base > 0.0f ? base : 10000000.0f;
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *f = &set->shards[s];
+        if (gguf_get_u32_arr(f, "qwen4exp.rope.dimension_sections", sections, 4, &nsections) == 0) break;
+    }
+    if (nsections < 4) return -1;
+    memcpy(ctx->rope_sections, sections, sizeof(sections));
+    if (gguf_set_get_u32(set, "qwen4exp.attention.indexer.top_k", &topk) != 0) return -1;
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *f = &set->shards[s];
+        if (gguf_get_u32_arr(f, "qwen4exp.attention.compress_ratios",
+                             ratios, QWEN4_N_BLOCKS, &nratios) == 0) break;
+    }
+    if (nratios < (size_t) (block_idx + 1) || ratios[block_idx] == 0) return -1;
+    ratio = ratios[block_idx];
+    ctx->indexer_top_k = (int) topk;
+    ctx->indexer_heads = QWEN4_INDEXER_HEADS;
+    ctx->indexer_dim = QWEN4_INDEXER_DIM;
+    ctx->indexer_kpool = (int) ratio;
+
+    if (!ctx->q_weight || !ctx->k_weight || !ctx->v_weight ||
+        !ctx->q_norm || !ctx->k_norm || !ctx->output_weight ||
+        !ctx->idx_q_proj || !ctx->idx_k_proj || !ctx->idx_q_norm || !ctx->idx_k_norm ||
+        ctx->indexer_top_k <= 0 || ctx->indexer_kpool <= 0) return -1;
+    return 0;
+}
+
+void *qwen4_attention_state_create(size_t capacity) {
+    if (capacity == 0) capacity = QWEN4_DEFAULT_CONTEXT;
+    qwen4_attention_state *st = calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    st->capacity = capacity;
+    size_t pool_capacity = (capacity + 3u) / 4u + 1u;
+    st->k = calloc(capacity * QWEN4_ATTN_KV_WIDTH, sizeof(float));
+    st->v = calloc(capacity * QWEN4_ATTN_KV_WIDTH, sizeof(float));
+    st->index_raw = calloc(capacity * QWEN4_INDEXER_DIM, sizeof(float));
+    st->index_pooled = calloc(pool_capacity * QWEN4_INDEXER_DIM, sizeof(float));
+    if (!st->k || !st->v || !st->index_raw || !st->index_pooled) {
+        qwen4_attention_state_free(st);
+        return NULL;
+    }
+    return st;
+}
+
+void qwen4_attention_state_reset(void *cache) {
+    qwen4_attention_state *st = (qwen4_attention_state *) cache;
+    if (!st) return;
+    st->n_tokens = 0;
+    if (st->k) memset(st->k, 0, st->capacity * QWEN4_ATTN_KV_WIDTH * sizeof(float));
+    if (st->v) memset(st->v, 0, st->capacity * QWEN4_ATTN_KV_WIDTH * sizeof(float));
+    if (st->index_raw) memset(st->index_raw, 0, st->capacity * QWEN4_INDEXER_DIM * sizeof(float));
+    if (st->index_pooled) memset(st->index_pooled, 0,
+                               ((st->capacity + 3u) / 4u + 1u) * QWEN4_INDEXER_DIM * sizeof(float));
+}
+
+void qwen4_attention_state_free(void *cache) {
+    qwen4_attention_state *st = (qwen4_attention_state *) cache;
+    if (!st) return;
+    free(st->k);
+    free(st->v);
+    free(st->index_raw);
+    free(st->index_pooled);
+    free(st);
+}
+
+static void rope_imrope_128_256(float *x, int head_dim, size_t pos, float base, const uint32_t sections[4]) {
+    (void) sections; /* All four text-position components are identical for this text-only engine. */
+    const int n_rot = QWEN4_ROPE_DIM;
+    const int half = n_rot / 2;
+    if (head_dim < n_rot) return;
+    const double scale = pow((double) base, -2.0 / (double) n_rot);
+    for (int i = 0; i < half; i++) {
+        double theta = (double) pos * pow(scale, i);
+        float c = cosf((float) theta), s = sinf((float) theta);
+        int a = i;
+        int b = half + i;
+        float x0 = x[a], x1 = x[b];
+        x[a] = x0 * c - x1 * s;
+        x[b] = x0 * s + x1 * c;
+    }
+}
+
+static int attention_indexer_select(const attention_ctx *ctx, qwen4_attention_state *st,
+                                    size_t pos, const float *index_q_normed,
+                                    uint8_t *keep, int *selected, int *out_nsel) {
+    const int ratio = ctx->indexer_kpool;
+    const size_t n_pool = (pos + 1) / (size_t) ratio;
+    const size_t tail_start = n_pool * (size_t) ratio;
+    const int max_pools = ctx->indexer_top_k / ratio;
+    int n_pick = (int) n_pool;
+    if (n_pick > max_pools) n_pick = max_pools;
+
+    int *pool_ids = malloc((size_t) n_pool * sizeof(int));
+    float *pool_scores = malloc((size_t) n_pool * sizeof(float));
+    if ((!pool_ids || !pool_scores) && n_pool > 0) { free(pool_ids); free(pool_scores); return -1; }
+
+    for (size_t p = 0; p < n_pool; p++) {
+        double score = 0.0;
+        const float *k = st->index_pooled + p * QWEN4_INDEXER_DIM;
+        for (int h = 0; h < ctx->indexer_heads; h++) {
+            double dot = 0.0;
+            const float *q = index_q_normed + h * QWEN4_INDEXER_DIM;
+            for (int d = 0; d < QWEN4_INDEXER_DIM; d++) dot += (double) q[d] * (double) k[d];
+            if (dot > 0.0) score += dot / sqrt((double) QWEN4_INDEXER_DIM);
+        }
+        pool_ids[p] = (int) p;
+        pool_scores[p] = (float) score;
+    }
+    for (int i = 0; i < n_pick; i++) {
+        int best = i;
+        for (int j = i + 1; j < (int) n_pool; j++) {
+            if (pool_scores[j] > pool_scores[best]) best = j;
+        }
+        if (best != i) {
+            int ip = pool_ids[i]; pool_ids[i] = pool_ids[best]; pool_ids[best] = ip;
+            float fp = pool_scores[i]; pool_scores[i] = pool_scores[best]; pool_scores[best] = fp;
+        }
+        for (int k = 0; k < ratio; k++) {
+            size_t cell = (size_t) pool_ids[i] * (size_t) ratio + (size_t) k;
+            if (cell <= pos) keep[cell] = 1;
+        }
+    }
+    for (size_t cell = tail_start; cell <= pos; cell++) keep[cell] = 1;
+
+    int ns = 0;
+    for (size_t i = 0; i <= pos; i++) if (keep[i]) selected[ns++] = (int) i;
+    *out_nsel = ns;
+    free(pool_ids);
+    free(pool_scores);
+    return 0;
+}
+
+int attention_run(attention_ctx *ctx, const float *input, float *output,
+                  void *kv_cache, int pos_offset, int seq_len) {
+    if (!ctx || !input || !output || !kv_cache || pos_offset < 0 || seq_len <= 0) return -1;
+    qwen4_attention_state *st = (qwen4_attention_state *) kv_cache;
+    if (st->n_tokens != (size_t) pos_offset ||
+        (size_t) pos_offset + (size_t) seq_len > st->capacity) return -1;
+
+    const size_t qn = 8192, kn = 512, iqn = 512, nout = 4096;
+    float *qfull = malloc((size_t) seq_len * qn * sizeof(float));
+    float *knew  = malloc((size_t) seq_len * kn * sizeof(float));
+    float *vnew  = malloc((size_t) seq_len * kn * sizeof(float));
+    float *iq    = malloc((size_t) seq_len * iqn * sizeof(float));
+    float *ik    = malloc((size_t) seq_len * QWEN4_INDEXER_DIM * sizeof(float));
+    float *attnflat = malloc((size_t) seq_len * nout * sizeof(float));
+    float *gate_q   = malloc(qn * sizeof(float));
+    uint8_t *keep    = calloc(st->capacity, 1);
+    int *selected   = malloc(st->capacity * sizeof(int));
+    if (!qfull || !knew || !vnew || !iq || !ik || !attnflat || !gate_q || !keep || !selected) {
+        free(qfull); free(knew); free(vnew); free(iq); free(ik); free(attnflat); free(gate_q); free(keep); free(selected);
+        return -1;
+    }
+    int rc = -1;
+
+    if (matmul_q8_0_f32(input, (const uint8_t *) ctx->q_weight, qfull,
+                        (size_t) seq_len, qn, 2048) != 0 ||
+        matmul_q8_0_f32(input, (const uint8_t *) ctx->k_weight, knew,
+                        (size_t) seq_len, kn, 2048) != 0 ||
+        matmul_q8_0_f32(input, (const uint8_t *) ctx->v_weight, vnew,
+                        (size_t) seq_len, kn, 2048) != 0 ||
+        matmul_bf16_f32(input, (const uint16_t *) ctx->idx_q_proj, iq,
+                        (size_t) seq_len, iqn, 2048) != 0 ||
+        matmul_bf16_f32(input, (const uint16_t *) ctx->idx_k_proj, ik,
+                        (size_t) seq_len, QWEN4_INDEXER_DIM, 2048) != 0) goto out;
+
+    for (int t = 0; t < seq_len; t++) {
+        size_t pos = (size_t) pos_offset + (size_t) t;
+        float *qrow = qfull + (size_t) t * qn;
+        float *krow = knew + (size_t) t * kn;
+        float *vrow = vnew + (size_t) t * kn;
+        float *iqrow = iq + (size_t) t * iqn;
+        float *ikrow = ik + (size_t) t * QWEN4_INDEXER_DIM;
+
+        for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
+            float *q = qrow + h * 512;
+            float *g = q + QWEN4_ATTN_HEAD_DIM;
+            memcpy(gate_q + h * QWEN4_ATTN_HEAD_DIM, g, QWEN4_ATTN_HEAD_DIM * sizeof(float));
+            rms_norm_inplace(q, ctx->q_norm, QWEN4_ATTN_HEAD_DIM, ctx->rms_eps);
+            rope_imrope_128_256(q, QWEN4_ATTN_HEAD_DIM, pos, ctx->rope_base, ctx->rope_sections);
+        }
+        for (int h = 0; h < QWEN4_ATTN_KV_HEADS; h++) {
+            float *k = krow + h * QWEN4_ATTN_HEAD_DIM;
+            rms_norm_inplace(k, ctx->k_norm, QWEN4_ATTN_HEAD_DIM, ctx->rms_eps);
+            rope_imrope_128_256(k, QWEN4_ATTN_HEAD_DIM, pos, ctx->rope_base, ctx->rope_sections);
+        }
+        for (int h = 0; h < QWEN4_INDEXER_HEADS; h++) {
+            rms_norm_inplace(iqrow + h * QWEN4_INDEXER_DIM, ctx->idx_q_norm,
+                             QWEN4_INDEXER_DIM, ctx->rms_eps);
+            rope_imrope_128_256(iqrow + h * QWEN4_INDEXER_DIM, QWEN4_INDEXER_DIM,
+                                pos, ctx->rope_base, ctx->rope_sections);
+        }
+
+        memcpy(st->k + pos * QWEN4_ATTN_KV_WIDTH, krow, QWEN4_ATTN_KV_WIDTH * sizeof(float));
+        memcpy(st->v + pos * QWEN4_ATTN_KV_WIDTH, vrow, QWEN4_ATTN_KV_WIDTH * sizeof(float));
+        memcpy(st->index_raw + pos * QWEN4_INDEXER_DIM, ikrow, QWEN4_INDEXER_DIM * sizeof(float));
+        st->n_tokens = pos + 1;
+
+        if ((pos + 1) % (size_t) ctx->indexer_kpool == 0) {
+            size_t p = (pos / (size_t) ctx->indexer_kpool);
+            float *pooled = st->index_pooled + p * QWEN4_INDEXER_DIM;
+            memset(pooled, 0, QWEN4_INDEXER_DIM * sizeof(float));
+            for (int m = 0; m < ctx->indexer_kpool; m++) {
+                const float *member = st->index_raw + (p * (size_t) ctx->indexer_kpool + (size_t) m) * QWEN4_INDEXER_DIM;
+                for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] += member[d];
+            }
+            for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] /= (float) ctx->indexer_kpool;
+            rms_norm_inplace(pooled, ctx->idx_k_norm, QWEN4_INDEXER_DIM, ctx->rms_eps);
+            rope_imrope_128_256(pooled, QWEN4_INDEXER_DIM,
+                                p * (size_t) ctx->indexer_kpool,
+                                ctx->rope_base, ctx->rope_sections);
+        }
+
+        memset(keep, 0, st->n_tokens * sizeof(uint8_t));
+        int nsel = 0;
+        if (attention_indexer_select(ctx, st, pos, iqrow, keep, selected, &nsel) != 0 || nsel == 0)
+            goto out;
+
+        float *out_flat = attnflat + (size_t) t * nout;
+        float attn_scale = 1.0f / sqrtf((float) QWEN4_ATTN_HEAD_DIM);
+        for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
+            const float *q = qrow + h * 512;
+            int kh = h / (QWEN4_ATTN_Q_HEADS / QWEN4_ATTN_KV_HEADS);
+            float max_score = -INFINITY;
+            float score_scratch[2048 + 4];
+            int score_n = nsel;
+            if (score_n > 2052) score_n = 2052;
+            for (int j = 0; j < score_n; j++) {
+                const float *k = st->k + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                double dot = 0.0;
+                for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) dot += (double) q[d] * (double) k[d];
+                score_scratch[j] = (float) dot * attn_scale;
+                if (score_scratch[j] > max_score) max_score = score_scratch[j];
+            }
+            float denom = 0.0f;
+            for (int j = 0; j < score_n; j++) {
+                score_scratch[j] = expf(score_scratch[j] - max_score);
+                denom += score_scratch[j];
+            }
+            float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+            for (int d = 0; d < QWEN4_ATTN_HEAD_DIM; d++) {
+                double sum = 0.0;
+                for (int j = 0; j < score_n; j++) {
+                    const float *v = st->v + (size_t) selected[j] * QWEN4_ATTN_KV_WIDTH + kh * QWEN4_ATTN_HEAD_DIM;
+                    sum += (double) (score_scratch[j] * inv) * (double) v[d];
+                }
+                float gated = (float) sum * sigmoid_f32(gate_q[h * QWEN4_ATTN_HEAD_DIM + d]);
+                out_flat[h * QWEN4_ATTN_HEAD_DIM + d] = gated;
+            }
+        }
+    }
+
+    if (matmul_q8_0_f32(attnflat, (const uint8_t *) ctx->output_weight, output,
+                        (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
+    rc = 0;
+out:
+    free(qfull); free(knew); free(vnew); free(iq); free(ik); free(attnflat);
+    free(gate_q); free(keep); free(selected);
+    return rc;
+}
+
+void attention_cleanup(attention_ctx *ctx) {
+    if (ctx) memset(ctx, 0, sizeof(*ctx));
+}
+
+/* ============================================================================
+ * 5. Top-8 Softmax Expert Router
+ * ============================================================================ */
+
+int expert_router_init(expert_router_ctx *ctx, const float *gate_inp_f32,
+                       int block_idx, float weights_scale) {
+    if (!ctx || !gate_inp_f32 || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS ||
+        !isfinite(weights_scale) || weights_scale <= 0.0f) {
+        return -1;
+    }
+    ctx->gate_inp_weight = gate_inp_f32;
+    ctx->block_idx = block_idx;
+    ctx->num_experts = QWEN4_N_EXPERTS;
+    ctx->top_k = QWEN4_TOP_K;
+    ctx->weights_scale = weights_scale;
+    return 0;
+}
+
+int expert_router_select_rows(const expert_router_ctx *ctx, const float *input, size_t n_rows,
+                              float *scores, int *selected_indices, float *selected_weights) {
+    if (!ctx || !ctx->gate_inp_weight || !input || !scores ||
+        !selected_indices || !selected_weights || n_rows == 0) {
+        return -1;
+    }
+    const size_t E = (size_t) ctx->num_experts;
+    const int K = ctx->top_k;
+    if (E != QWEN4_N_EXPERTS || K <= 0 || (size_t) K > E) return -1;
+
+    if (matmul_f32(input, ctx->gate_inp_weight, scores, n_rows, E, QWEN4_N_EMBD) != 0) {
+        return -1;
+    }
+
+    for (size_t t = 0; t < n_rows; t++) {
+        const float *row_scores = scores + t * E;
+        int   *tok_idx = selected_indices + t * (size_t) K;
+        float *tok_w   = selected_weights + t * (size_t) K;
+
+        for (size_t e = 0; e < E; e++) {
+            if (!isfinite(row_scores[e])) return -1;
+        }
+
+        /* NOTE(C2): Verify llama.cpp LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX order
+         * (softmax over all 256 logits then top-8 + renorm vs top-8 logits then softmax;
+         * algebraically identical for monotonic exp, verify float32 rounding parity in C2). */
+        uint8_t picked[QWEN4_N_EXPERTS];
+        memset(picked, 0, sizeof(picked));
+        for (int k = 0; k < K; k++) {
+            int best = -1;
+            float best_val = -INFINITY;
+            for (int e = 0; e < (int) E; e++) {
+                if (picked[e]) continue;
+                /* Strict '>' preserves lowest expert ID on exact ties */
+                if (best < 0 || row_scores[e] > best_val) {
+                    best = e;
+                    best_val = row_scores[e];
+                }
+            }
+            if (best < 0) return -1;
+            picked[best] = 1;
+            tok_idx[k] = best;
+            tok_w[k] = best_val;
+        }
+
+        float max_s = tok_w[0];
+        for (int k = 1; k < K; k++) {
+            if (tok_w[k] > max_s) max_s = tok_w[k];
+        }
+        float sum_exp = 0.0f;
+        for (int k = 0; k < K; k++) {
+            tok_w[k] = expf(tok_w[k] - max_s);
+            sum_exp += tok_w[k];
+        }
+        if (!(sum_exp > 0.0f) || !isfinite(sum_exp)) return -1;
+        float scale = ctx->weights_scale / sum_exp;
+        for (int k = 0; k < K; k++) {
+            tok_w[k] *= scale;
+            if (!isfinite(tok_w[k])) return -1;
+        }
+    }
+    return 0;
+}
+
+int expert_router_select(const expert_router_ctx *ctx, const float *input,
+                         float *scores, int *selected_indices, float *selected_weights) {
+    return expert_router_select_rows(ctx, input, 1, scores, selected_indices, selected_weights);
+}
+
+int expert_router_aggregate_rows(const expert_router_ctx *ctx, const float *const *expert_outputs,
+                                 const float *weights, size_t n_rows, float *output) {
+    if (!ctx || !expert_outputs || !weights || !output || n_rows == 0) return -1;
+    const int K = ctx->top_k;
+    memset(output, 0, n_rows * QWEN4_N_EMBD * sizeof(float));
+
+    for (size_t t = 0; t < n_rows; t++) {
+        float *dst = output + t * QWEN4_N_EMBD;
+        for (int k = 0; k < K; k++) {
+            if (!expert_outputs[k]) return -1;
+            const float *src = expert_outputs[k] + t * QWEN4_N_EMBD;
+            float w = weights[t * (size_t) K + (size_t) k];
+            if (!isfinite(w)) return -1;
+            for (int d = 0; d < QWEN4_N_EMBD; d++) {
+                if (!isfinite(src[d])) return -1;
+                dst[d] += w * src[d];
+            }
+        }
+    }
+    return 0;
+}
+
+void expert_router_cleanup(expert_router_ctx *ctx) {
+    (void) ctx;
+}
+
+/* ============================================================================
+ * 6. Sigmoid-Gated Shared Expert (Q8_0 SwiGLU + F32 scalar gate)
+ * ============================================================================ */
+
+int shared_expert_init_set(shared_expert_ctx *ctx, const gguf_model_set *set, int block_idx) {
+    if (!ctx || !set || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS) return -1;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->block_idx = block_idx;
+
+    const uint64_t gu_dims[2] = {QWEN4_N_EMBD, QWEN4_FFN_EXP};
+    const uint64_t dn_dims[2] = {QWEN4_FFN_EXP, QWEN4_N_EMBD};
+    const uint64_t gi_dims[1] = {QWEN4_N_EMBD};
+    char name[64];
+
+    snprintf(name, sizeof(name), "blk.%d.ffn_gate_shexp.weight", block_idx);
+    ctx->gate_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, gu_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ffn_up_shexp.weight", block_idx);
+    ctx->up_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, gu_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ffn_down_shexp.weight", block_idx);
+    ctx->down_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, dn_dims, NULL);
+    snprintf(name, sizeof(name), "blk.%d.ffn_gate_inp_shexp.weight", block_idx);
+    ctx->gate_inp_weight = gguf_set_require_tensor(set, name, GGML_T_F32, 1, gi_dims, NULL);
+
+    return (ctx->gate_weight && ctx->up_weight && ctx->down_weight && ctx->gate_inp_weight) ? 0 : -1;
+}
+
+int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
+                           size_t n_rows, float *output) {
+    if (!ctx || !ctx->gate_weight || !ctx->up_weight || !ctx->down_weight ||
+        !ctx->gate_inp_weight || !input || !output || n_rows == 0) {
+        return -1;
+    }
+
+    float *gate_out = malloc(n_rows * QWEN4_FFN_EXP * sizeof(float));
+    float *up_out   = malloc(n_rows * QWEN4_FFN_EXP * sizeof(float));
+    float *act      = malloc(n_rows * QWEN4_FFN_EXP * sizeof(float));
+    int rc = -1;
+    if (!gate_out || !up_out || !act) goto cleanup;
+
+    if (matmul_q8_0_f32(input, ctx->gate_weight, gate_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
+        goto cleanup;
+    if (matmul_q8_0_f32(input, ctx->up_weight, up_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
+        goto cleanup;
+
+    for (size_t i = 0; i < n_rows * QWEN4_FFN_EXP; i++) {
+        act[i] = silu_f32(gate_out[i]) * up_out[i];
+    }
+
+    if (matmul_q8_0_f32(act, ctx->down_weight, output, n_rows, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0)
+        goto cleanup;
+
+    /* Shared expert scalar sigmoid gate: ffn_shexp *= sigmoid(dot(input, ffn_gate_inp_shexp)) */
+    for (size_t t = 0; t < n_rows; t++) {
+        const float *x = input + t * QWEN4_N_EMBD;
+        float dot = 0.0f;
+        for (int d = 0; d < QWEN4_N_EMBD; d++) dot += x[d] * ctx->gate_inp_weight[d];
+        float g = sigmoid_f32(dot);
+        if (!isfinite(g)) goto cleanup;
+        float *y = output + t * QWEN4_N_EMBD;
+        for (int d = 0; d < QWEN4_N_EMBD; d++) {
+            y[d] *= g;
+            if (!isfinite(y[d])) goto cleanup;
+        }
+    }
+    rc = 0;
+
+cleanup:
+    free(gate_out);
+    free(up_out);
+    free(act);
+    return rc;
+}
+
+int shared_expert_run(const shared_expert_ctx *ctx, const float *input, float *output) {
+    return shared_expert_run_rows(ctx, input, 1, output);
+}
+
+void shared_expert_cleanup(shared_expert_ctx *ctx) {
+    (void) ctx;
+}
+
+/* ============================================================================
+ * 7. Bounded Routed Expert Projection Cache
+ * ============================================================================ */
+
+int expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t max_bytes) {
+    if (!cache || max_entries == 0 || max_bytes == 0 ||
+        max_entries > SIZE_MAX / sizeof(cached_expert_t)) {
+        return -1;
+    }
+    memset(cache, 0, sizeof(*cache));
+    cache->entries = calloc(max_entries, sizeof(cached_expert_t));
+    if (!cache->entries) return -1;
+    cache->max_entries = max_entries;
+    cache->max_bytes = max_bytes;
+    return 0;
+}
+
+static int validate_expert_request(int block_idx, int expert_id, int component,
+                                   size_t source_size, uint32_t tensor_type,
+                                   size_t *out_blocks, size_t *out_elems) {
+    if (block_idx < 0 || block_idx >= QWEN4_N_BLOCKS) return -1;
+    if (expert_id < 0 || expert_id >= QWEN4_N_EXPERTS) return -1;
+    if (component == EXPERT_COMP_GATE || component == EXPERT_COMP_UP) {
+        if (tensor_type != GGML_T_Q2_K || source_size == 0 || (source_size % 84) != 0) return -1;
+        *out_blocks = source_size / 84;
+    } else if (component == EXPERT_COMP_DOWN) {
+        if (tensor_type != GGML_T_Q4_K || source_size == 0 || (source_size % 144) != 0) return -1;
+        *out_blocks = source_size / 144;
+    } else {
+        return -1;
+    }
+    if (*out_blocks > SIZE_MAX / (256 * sizeof(float))) return -1;
+    *out_elems = (*out_blocks) * 256;
+    return 0;
+}
+
+size_t expert_cache_evict_lru(expert_cache_t *cache) {
+    if (!cache || cache->num_cached == 0) return 0;
+
+    size_t victim = SIZE_MAX;
+    uint64_t oldest = UINT64_MAX;
+
+    /* Pass 1: oldest unpinned cold entry */
+    for (size_t i = 0; i < cache->num_cached; i++) {
+        if (cache->entries[i].pin_count > 0 || cache->entries[i].is_hot) continue;
+        if (cache->entries[i].last_access < oldest) {
+            oldest = cache->entries[i].last_access;
+            victim = i;
+        }
+    }
+    /* Pass 2: oldest unpinned entry (even if hot) */
+    if (victim == SIZE_MAX) {
+        for (size_t i = 0; i < cache->num_cached; i++) {
+            if (cache->entries[i].pin_count > 0) continue;
+            if (cache->entries[i].last_access < oldest) {
+                oldest = cache->entries[i].last_access;
+                victim = i;
+            }
+        }
+    }
+    if (victim == SIZE_MAX) return 0; /* All entries currently pinned */
+
+    free(cache->entries[victim].data_ptr);
+    if (cache->used_bytes >= cache->entries[victim].data_bytes)
+        cache->used_bytes -= cache->entries[victim].data_bytes;
+    else
+        cache->used_bytes = 0;
+
+    for (size_t i = victim; i + 1 < cache->num_cached; i++) {
+        cache->entries[i] = cache->entries[i + 1];
+    }
+    memset(&cache->entries[cache->num_cached - 1], 0, sizeof(cached_expert_t));
+    cache->num_cached--;
+    cache->evictions++;
+    return 1;
+}
+
+const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expert_id,
+                                  int component, const uint8_t *source_data,
+                                  size_t source_size, uint32_t tensor_type) {
+    size_t n_blocks = 0, n_elems = 0;
+    if (!cache || !source_data) return NULL;
+    if (validate_expert_request(block_idx, expert_id, component, source_size,
+                                tensor_type, &n_blocks, &n_elems) != 0) {
+        return NULL;
+    }
+    size_t need_bytes = n_elems * sizeof(float);
+    if (need_bytes > cache->max_bytes) return NULL;
+
+    cache->access_counter++;
+
+    for (size_t i = 0; i < cache->num_cached; i++) {
+        cached_expert_t *e = &cache->entries[i];
+        if (e->block_idx == block_idx && e->expert_id == expert_id && e->component == component) {
+            if (e->tensor_type != tensor_type || e->num_elements != n_elems) return NULL;
+            e->last_access = cache->access_counter;
+            e->access_count++;
+            if (e->access_count >= 2) e->is_hot = 1;
+            e->pin_count++;
+            cache->cache_hits++;
+            return e->data_ptr;
+        }
+    }
+
+    cache->cache_misses++;
+    while (cache->num_cached >= cache->max_entries ||
+           cache->used_bytes + need_bytes > cache->max_bytes) {
+        if (expert_cache_evict_lru(cache) == 0) return NULL;
+    }
+
+    float *buf = malloc(need_bytes);
+    if (!buf) return NULL;
+
+    int64_t got = (tensor_type == GGML_T_Q2_K)
+                      ? q2k_dequant_to_f32(source_data, (int64_t) n_blocks, buf)
+                      : q4k_dequant_to_f32(source_data, (int64_t) n_blocks, buf);
+    if (got != (int64_t) n_blocks) {
+        free(buf);
+        return NULL;
+    }
+
+    cached_expert_t *slot = &cache->entries[cache->num_cached];
+    memset(slot, 0, sizeof(*slot));
+    slot->block_idx = block_idx;
+    slot->expert_id = expert_id;
+    slot->component = component;
+    slot->tensor_type = tensor_type;
+    slot->last_access = cache->access_counter;
+    slot->access_count = 1;
+    slot->is_hot = 0;     /* Admit cold; promoted to hot on second hit */
+    slot->pin_count = 1;  /* Pinned until caller invokes expert_cache_release */
+    slot->data_ptr = buf;
+    slot->data_bytes = need_bytes;
+    slot->num_elements = n_elems;
+
+    cache->num_cached++;
+    cache->used_bytes += need_bytes;
+    return buf;
+}
+
+int expert_cache_release(expert_cache_t *cache, const float *data_ptr) {
+    if (!cache || !data_ptr) return -1;
+    for (size_t i = 0; i < cache->num_cached; i++) {
+        if (cache->entries[i].data_ptr == data_ptr) {
+            if (cache->entries[i].pin_count <= 0) return -1;
+            cache->entries[i].pin_count--;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+void expert_cache_print_stats(const expert_cache_t *cache) {
+    if (!cache) return;
+    uint64_t total = cache->cache_hits + cache->cache_misses;
+    double rate = total > 0 ? 100.0 * (double) cache->cache_hits / (double) total : 0.0;
+    fprintf(stderr, "expert_cache: %zu/%zu entries, %zu/%zu MiB, hits=%llu misses=%llu evictions=%llu (%.1f%%)\n",
+            cache->num_cached, cache->max_entries,
+            cache->used_bytes / (1024 * 1024), cache->max_bytes / (1024 * 1024),
+            (unsigned long long) cache->cache_hits,
+            (unsigned long long) cache->cache_misses,
+            (unsigned long long) cache->evictions, rate);
+}
+
+void expert_cache_cleanup(expert_cache_t *cache) {
+    if (!cache) return;
+    for (size_t i = 0; i < cache->num_cached; i++) {
+        free(cache->entries[i].data_ptr);
+    }
+    free(cache->entries);
+    memset(cache, 0, sizeof(*cache));
+}
