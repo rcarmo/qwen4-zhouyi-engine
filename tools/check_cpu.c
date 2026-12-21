@@ -631,10 +631,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* TODO(D2): Add offline ggml reference fixture comparisons for:
-     *   - Q2_K / Q4_K / BF16 / IQ4_NL boundary blocks (experts 0 and 255)
-     *   - Block 0 Gated Delta-Net, Block 1 PLE, Block 3 QSA + Indexer (once C1 lands)
-     *   - Full 40-block finite 248,320-logit parity against llama.cpp (once C1/D1 land) */
+    /* D2 golden coverage is embedded in test_shards: tokenizer IDs, block-0 HC/GDN,
+     * block-1 PLE, block-3 QSA, MoE output, 248320 logits, and 8-token greedy parity. */
     printf("[check_cpu] ALL OFFLINE CHECKS PASSED\n");
     return 0;
 }

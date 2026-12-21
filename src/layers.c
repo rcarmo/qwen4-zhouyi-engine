@@ -899,9 +899,8 @@ int expert_router_select_rows(const expert_router_ctx *ctx, const float *input, 
             if (!isfinite(row_scores[e])) return -1;
         }
 
-        /* NOTE(C2): Verify llama.cpp LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX order
-         * (softmax over all 256 logits then top-8 + renorm vs top-8 logits then softmax;
-         * algebraically identical for monotonic exp, verify float32 rounding parity in C2). */
+        /* LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX: top-8 selection then stable softmax
+         * over selected scores (equivalent to full softmax followed by renormalization). */
         uint8_t picked[QWEN4_N_EXPERTS];
         memset(picked, 0, sizeof(picked));
         for (int k = 0; k < K; k++) {

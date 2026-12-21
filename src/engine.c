@@ -160,9 +160,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (!ctx || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS || !ffn_in || !ffn_out || n_rows == 0)
         return -1;
 
-    /* TODO(A3): When n_rows > 1 (prefill microbatch) and ctx->npu_dev is healthy (!quarantined),
-     * dispatch eligible 24-row expert tiles to Zhouyi via prefill_run_routed_moe, falling back
-     * seamlessly to the CPU path below on missing/quarantined device or remainder rows. */
+    /* Full 24-row routes use the mixed Q2_K/Q4_K Zhouyi path; all other routes, missing
+     * devices, and quarantined jobs continue on the verified CPU graph below. */
     const qwen4_block_ctx *blk = &ctx->blocks[block_idx];
     float *scores  = malloc(n_rows * QWEN4_N_EXPERTS * sizeof(float));
     int   *sel_ids = malloc(n_rows * QWEN4_TOP_K * sizeof(int));

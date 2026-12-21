@@ -58,8 +58,8 @@ typedef struct {
     qwen4_block_ctx blocks[QWEN4_N_BLOCKS];
     expert_cache_t  expert_cache;
 
-    /* TODO(C1): Allocate persistent recurrent (conv + [128,128,32] delta-net), PLE conv,
-     * and QSA KV + k-pool indexer caches with explicit sequence reset and context bounds. */
+    /* Persistent recurrent (conv + delta-net), PLE conv, and QSA KV/indexer caches.
+     * forward_pass_reset clears them; capacity is allocated at init and checked on every call. */
     void *kv_cache[QWEN4_N_BLOCKS];
     void *ssm_state[QWEN4_N_BLOCKS];
 
