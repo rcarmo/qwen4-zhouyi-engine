@@ -39,8 +39,40 @@ x = rng.uniform(-1, 1, size=(len(EXPERTS), ROWS, K)).astype(np.float32)
 matrix = Matrix(np, lib, banks, K, N, ROWS, 'q4m')
 # Run with poison=True so stale C bytes are caught during capture too
 got, phases = matrix.run(x, native=False, poison=True)
+got = np.ascontiguousarray(got).copy()
 assert np.all(np.isfinite(got)), 'non-finite values in captured output'
-# TODO(A2): Assert NRMSE <= 0.1% against independent float64 FP16-input dots here before saving.
+
+# Independent FP16-activation oracle: dequantize raw Q4_K bytes via q4k_split and
+# compute float64 dots, never reusing matrix.decode or the accelerator output.
+from extra.zhouyi import gemm_fp16 as layout
+independent = np.empty((len(EXPERTS), N, ROWS), dtype=np.float64)
+for i, (raw_w, _, _) in enumerate(weights):
+    qblk = np.frombuffer(raw_w, np.uint8).reshape(N, K // 256, 144)
+    u, a, b = layout.q4k_split(qblk)
+    wf = (a.repeat(32, axis=1) * u + b.repeat(32, axis=1)).astype(np.float64)
+    independent[i] = wf @ x[i].astype(np.float16).astype(np.float64).T
+ref16 = independent.astype(np.float32)
+delta = got.astype(np.float64) - independent
+nrmse = float(np.sqrt(np.mean(delta * delta)) / np.sqrt(np.mean(independent * independent)))
+assert np.isfinite(nrmse) and nrmse <= 0.001, f'NPU differs from FP16 reference: nrmse={nrmse:.6g}'
+
+# Native CPU Q4_K graph oracle (Q8_K activation path) from expert.so. This is a
+# separate reference used only by the promotion/replay verifier.
+lib.routed_cpu_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+lib.routed_cpu_create.restype = ctypes.c_void_p
+lib.routed_cpu_run.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+lib.routed_cpu_run.restype = ctypes.c_int
+lib.routed_cpu_free.argtypes = [ctypes.c_void_p]
+raw_all = bytes().join(w for w, _, _ in weights)
+raw_buf = ctypes.create_string_buffer(raw_all)
+route = lib.routed_cpu_create(12, K, N, ROWS, len(EXPERTS), raw_buf)
+assert route, 'cannot create CPU routed oracle'
+cpu_ref = np.empty_like(got, dtype=np.float32)
+try:
+    assert lib.routed_cpu_run(route, x.ctypes.data, cpu_ref.ctypes.data) == 0, 'CPU routed oracle failed'
+finally:
+    lib.routed_cpu_free(route)
+assert np.all(np.isfinite(cpu_ref)), 'non-finite CPU routed output'
 
 prg = matrix.item.prg
 assert prg.nl == 1, f'expected one launch, got {prg.nl}'
@@ -87,6 +119,22 @@ dump_buf('a', matrix.a._buf, 'a.bin')
 # Store zeroed placeholder for `c.bin` so replay can NEVER pass by reading pre-populated output!
 dump_buf('c', matrix.c._buf, 'c.bin', zero_payload=True)
 
+# Poison-resistant stale-output test: repeat with x*0.25 and capture the exact
+# packed A and raw C bytes separately. Replay alternates these two fixtures.
+raw1 = np.ascontiguousarray(matrix.raw).copy()
+x2 = (x * np.float32(0.25)).astype(np.float32)
+got2, phases2 = matrix.run(x2, native=False, poison=True)
+got2 = np.ascontiguousarray(got2).copy()
+assert np.all(np.isfinite(got2)), 'non-finite scaled-input output'
+assert not np.array_equal(got, got2), 'scaled input did not change accelerator output'
+# matrix.raw now holds the second run; raw1 preserves the first C buffer.
+(out / 'a2.bin').write_bytes(ctypes.string_at(matrix.a._buf.va, matrix.a._buf.map_bytes))
+(out / 'c_expected2.bin').write_bytes(memoryview(matrix.raw).cast('B').tobytes())
+(out / 'got_decoded2.bin').write_bytes(np.ascontiguousarray(got2).tobytes())
+(out / 'x_input2.bin').write_bytes(x2.tobytes())
+manifest['expected']['c_scaled'] = {'file': 'c_expected2.bin', 'nbytes': len(matrix.raw.tobytes()), 'dtype': 'f32'}
+manifest['expected']['x_scaled'] = {'file': 'x_input2.bin', 'nbytes': x2.nbytes, 'dtype': 'f32'}
+
 cbuf, abuf = matrix.c._buf, matrix.a._buf
 staged = prg._staged_key
 assert staged and len(staged) >= 3
@@ -108,13 +156,19 @@ manifest['tasks'] = slots
 manifest['text_dev_addr'] = raw.dev_addr(lay.text)
 manifest['cnst_dev_addr'] = raw.dev_addr(lay.cnst)
 
-(out / 'c_expected.bin').write_bytes(memoryview(matrix.raw).cast('B').tobytes())
+(out / 'c_expected.bin').write_bytes(memoryview(raw1).cast('B').tobytes())
 manifest['expected']['c'] = {'file': 'c_expected.bin', 'nbytes': len(matrix.raw.tobytes()), 'dtype': 'f32'}
 (out / 'x_input.bin').write_bytes(x.tobytes())
 manifest['expected']['x'] = {'file': 'x_input.bin', 'nbytes': x.nbytes, 'dtype': 'f32'}
 (out / 'got_decoded.bin').write_bytes(np.ascontiguousarray(got).tobytes())
+(out / 'fp16_ref.bin').write_bytes(np.ascontiguousarray(ref16).tobytes())
+(out / 'cpu_ref.bin').write_bytes(np.ascontiguousarray(cpu_ref).tobytes())
 manifest['expected']['decoded'] = {'file': 'got_decoded.bin', 'nbytes': got.nbytes, 'dtype': 'f32',
                                    'shape': list(got.shape)}
+manifest['expected']['fp16_ref'] = {'file': 'fp16_ref.bin', 'nbytes': ref16.nbytes, 'dtype': 'f32',
+                                    'shape': list(ref16.shape), 'nrmse': nrmse}
+manifest['expected']['cpu_ref'] = {'file': 'cpu_ref.bin', 'nbytes': cpu_ref.nbytes, 'dtype': 'f32',
+                                   'shape': list(cpu_ref.shape)}
 
 (out / 'manifest.json').write_text(json.dumps(manifest, indent=1))
 print(f'dumped to {out}: {len(manifest["buffers"])} buffers, {len(slots)} tasks, kernel={prg.display_name}')

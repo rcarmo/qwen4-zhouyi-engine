@@ -377,7 +377,9 @@ int main(int argc, char **argv) {
     }
 
     int rc = 1;
-    uint8_t *expected = NULL;
+    uint8_t *expected = NULL, *expected2 = NULL;
+    uint8_t *a_first = NULL, *a_second = NULL;
+    uint8_t *fp16_ref = NULL, *cpu_ref = NULL, *got_decoded = NULL;
     double *walls = NULL, *cpus = NULL;
     zhouyi_group groups[MAX_GROUPS];
     memset(groups, 0, sizeof(groups));
@@ -444,16 +446,55 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot read matching c_expected.bin\n");
         goto out;
     }
+    char e2path[700];
+    snprintf(e2path, sizeof(e2path), "%s/c_expected2.bin", dump_dir);
+    size_t explen2 = 0;
+    if (read_file(e2path, &expected2, &explen2) != 0 || explen2 != c->nbytes) {
+        fprintf(stderr, "cannot read matching c_expected2.bin\n");
+        goto out;
+    }
+    a_first = malloc((size_t) a->nbytes);
+    char a2path[700];
+    snprintf(a2path, sizeof(a2path), "%s/a2.bin", dump_dir);
+    size_t a2len = 0;
+    if (!a_first || read_file(a2path, &a_second, &a2len) != 0 || a2len < a->nbytes) {
+        fprintf(stderr, "cannot read matching a2.bin\n");
+        goto out;
+    }
+    memcpy(a_first, a->buf.va, (size_t) a->nbytes);
+
+    char fpath[700];
+    size_t ref16_len = 0, cpuref_len = 0, decoded_len = 0;
+    snprintf(fpath, sizeof(fpath), "%s/fp16_ref.bin", dump_dir);
+    if (read_file(fpath, &fp16_ref, &ref16_len) != 0 || ref16_len != 4u * 2048u * 24u * sizeof(float)) {
+        fprintf(stderr, "cannot read fp16_ref.bin\n");
+        goto out;
+    }
+    snprintf(fpath, sizeof(fpath), "%s/cpu_ref.bin", dump_dir);
+    if (read_file(fpath, &cpu_ref, &cpuref_len) != 0 || cpuref_len != ref16_len) {
+        fprintf(stderr, "cannot read cpu_ref.bin\n");
+        goto out;
+    }
+    snprintf(fpath, sizeof(fpath), "%s/got_decoded.bin", dump_dir);
+    if (read_file(fpath, &got_decoded, &decoded_len) != 0 || decoded_len != ref16_len) {
+        fprintf(stderr, "cannot read got_decoded.bin\n");
+        goto out;
+    }
 
     walls = calloc((size_t) iters, sizeof(double));
     cpus  = calloc((size_t) iters, sizeof(double));
     if (!walls || !cpus) goto out;
 
     size_t n_floats = explen / sizeof(float);
-    const uint32_t *want_bits = (const uint32_t *) expected;
-    const float    *want_f32  = (const float *) expected;
+    uint32_t first_poison = 0;
+    uint32_t second_poison = 0;
 
     for (int it = 0; it < iters; it++) {
+        const uint8_t *expected_now = (it & 1) ? expected2 : expected;
+        const uint32_t *want_bits = (const uint32_t *) expected_now;
+        const float *want_f32 = (const float *) expected_now;
+        memcpy(a->buf.va, (it & 1) ? a_second : a_first, (size_t) a->nbytes);
+
         /* Poison every logical word of C before launch so no-write / partial-write MUST fail. */
         uint32_t *c_words = (uint32_t *) c->buf.va;
         uint32_t poison = 0x7FC0BEEFu ^ (uint32_t) it;
@@ -489,9 +530,34 @@ int main(int argc, char **argv) {
                     it, mism, n_floats);
             goto out;
         }
+        if (it == 0) first_poison = c_words[0];
+        if (it == 1) second_poison = c_words[0];
     }
 
-    /* TODO(A2): Add scaled-input second pass & independent float64 FP16-dot NRMSE check. */
+    if (iters > 1 && first_poison == second_poison) {
+        fprintf(stderr, "scaled input fixture did not change C output\n");
+        goto out;
+    }
+    {
+        const float *got = (const float *) got_decoded;
+        const float *ref16 = (const float *) fp16_ref;
+        const float *cpu = (const float *) cpu_ref;
+        size_t nr = ref16_len / sizeof(float);
+        double e16 = 0.0, r16 = 0.0, ecpu = 0.0, rcpu = 0.0;
+        for (size_t i = 0; i < nr; i++) {
+            double x = got[i], d16 = x - ref16[i], dcpu = x - cpu[i];
+            e16 += d16 * d16; r16 += (double) ref16[i] * ref16[i];
+            ecpu += dcpu * dcpu; rcpu += (double) cpu[i] * cpu[i];
+        }
+        double nr16 = r16 > 0 ? sqrt(e16 / r16) : INFINITY;
+        double nrcpu = rcpu > 0 ? sqrt(ecpu / rcpu) : INFINITY;
+        if (!isfinite(nr16) || nr16 > 0.001 || !isfinite(nrcpu) || nrcpu > 0.0041) {
+            fprintf(stderr, "reference gate failed: nrmse_fp16=%.6g nrmse_cpu=%.6g\n", nr16, nrcpu);
+            goto out;
+        }
+        printf("reference gate: nrmse_fp16=%.6g (limit 0.001), nrmse_cpu=%.6g (limit 0.0041)\n",
+               nr16, nrcpu);
+    }
     double minw = walls[0], maxw = walls[0], sumw = 0, sumc = 0;
     for (int it = 0; it < iters; it++) {
         if (walls[it] < minw) minw = walls[it];
@@ -507,6 +573,12 @@ out:
     free(walls);
     free(cpus);
     free(expected);
+    free(expected2);
+    free(a_first);
+    free(a_second);
+    free(fp16_ref);
+    free(cpu_ref);
+    free(got_decoded);
     free_groups(groups, m.ngroups);
     /* Note: zhouyi_free_buf & zhouyi_close automatically refuse to release DMA memory
      * if a job timed out (ZHOUYI_JOB_UNKNOWN), preserving hardware safety per [A1]. */
