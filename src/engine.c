@@ -129,9 +129,18 @@ int forward_pass_truncate_kv(forward_pass_ctx *ctx, int new_pos) {
     return 0;
 }
 
+void qwen4_checkpoint_release(qwen4_state_checkpoint *ckpt) {
+    if (!ckpt) return;
+    for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
+        ssm_cow_snap_release(&ckpt->ssm[s]);
+    }
+    ckpt->valid = 0;
+}
+
 int qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_h,
                           qwen4_state_checkpoint *ckpt) {
     if (!ctx || !ckpt || ctx->pos < 0) return -1;
+    qwen4_checkpoint_release(ckpt);
     int ssm_blocks[QWEN4_N_SSM_BLOCKS];
     int n_ssm = 0;
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
@@ -139,14 +148,11 @@ int qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_
     }
     if (n_ssm != QWEN4_N_SSM_BLOCKS) return -1;
 
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
-#endif
     for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
         int b = ssm_blocks[s];
-        const qwen4_recurrent_state *st = (const qwen4_recurrent_state *) ctx->ssm_state[b];
+        qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
         memcpy(ckpt->ssm[s].conv_history, st->conv_history, sizeof(st->conv_history));
-        memcpy(ckpt->ssm[s].delta_state, st->delta_state, sizeof(st->delta_state));
+        ssm_cow_snap_retain(st, &ckpt->ssm[s]);
     }
     memset(&ckpt->ple, 0, sizeof(ckpt->ple));
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
@@ -180,14 +186,11 @@ int qwen4_checkpoint_restore(forward_pass_ctx *ctx, float *mtp_pending_h_out,
     }
     if (n_ssm != QWEN4_N_SSM_BLOCKS) return -1;
 
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
-#endif
     for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
         int b = ssm_blocks[s];
         qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
         memcpy(st->conv_history, ckpt->ssm[s].conv_history, sizeof(st->conv_history));
-        memcpy(st->delta_state, ckpt->ssm[s].delta_state, sizeof(st->delta_state));
+        if (ssm_cow_restore_from_snap(st, &ckpt->ssm[s]) != 0) return -1;
     }
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         if (ctx->blocks[b].ple.enabled && ctx->ssm_state[b]) {
@@ -224,14 +227,11 @@ int forward_pass_fast_forward_accepted(forward_pass_ctx *ctx,
     }
     if (n_ssm != QWEN4_N_SSM_BLOCKS) return -1;
 
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
-#endif
     for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
         int b = ssm_blocks[s];
         qwen4_recurrent_state *st = (qwen4_recurrent_state *) ctx->ssm_state[b];
         memcpy(st->conv_history, post_t0_ckpt->ssm[s].conv_history, sizeof(st->conv_history));
-        memcpy(st->delta_state, post_t0_ckpt->ssm[s].delta_state, sizeof(st->delta_state));
+        if (ssm_cow_restore_from_snap(st, &post_t0_ckpt->ssm[s]) != 0) return -1;
     }
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         if (ctx->blocks[b].ple.enabled && ctx->ssm_state[b]) {
@@ -298,7 +298,6 @@ void forward_pass_cleanup(forward_pass_ctx *ctx) {
     free(ctx->moe_sh_out);
     free(ctx->moe_npu_accum);
     free(ctx->moe_all_q8k);
-    free(ctx->moe_grouped_q8k);
     free(ctx->moe_act_all);
     free(ctx->moe_act_q8k);
     free(ctx->moe_assign_tok);
@@ -349,7 +348,6 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     float        *sho = realloc(ctx->moe_sh_out,      cap * QWEN4_N_EMBD * sizeof(float));
     float        *npa = realloc(ctx->moe_npu_accum,   cap * QWEN4_N_EMBD * sizeof(float));
     uint8_t      *aq  = realloc(ctx->moe_all_q8k,     cap * q8k_in_row);
-    uint8_t      *gq  = realloc(ctx->moe_grouped_q8k, total_assign * q8k_in_row);
     float        *aa  = realloc(ctx->moe_act_all,     total_assign * QWEN4_FFN_EXP * sizeof(float));
     uint8_t      *acq = realloc(ctx->moe_act_q8k,     total_assign * q8k_act_row);
     size_t       *at  = realloc(ctx->moe_assign_tok,  total_assign * sizeof(size_t));
@@ -365,7 +363,6 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     if (sho) ctx->moe_sh_out      = sho;
     if (npa) ctx->moe_npu_accum   = npa;
     if (aq)  ctx->moe_all_q8k     = aq;
-    if (gq)  ctx->moe_grouped_q8k = gq;
     if (aa)  ctx->moe_act_all     = aa;
     if (acq) ctx->moe_act_q8k     = acq;
     if (at)  ctx->moe_assign_tok  = at;
@@ -375,7 +372,7 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
         ctx->moe_npu_tiles = ntl;
         if (max_tiles > ctx->moe_tiles_cap) ctx->moe_tiles_cap = max_tiles;
     }
-    if (!sc || !sid || !sw || !sho || !npa || !aq || !gq || !aa || !acq || !at || !as || !aeo || !ntl) {
+    if (!sc || !sid || !sw || !sho || !npa || !aq || !aa || !acq || !at || !as || !aeo || !ntl) {
         return -1;
     }
     ctx->moe_ws_cap = cap;
@@ -753,18 +750,16 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         return 0;
     }
 
-    /* Execute CPU active/remainder expert slices via 8-thread SVE2 MUL_MAT_ID */
+    /* Execute CPU active/remainder expert slices via zero-copy indexed 8-thread SVE2 MUL_MAT_ID */
     const size_t q8k_in_row  = (QWEN4_N_EMBD / 256u) * 292u;
     const size_t q8k_act_row = (QWEN4_FFN_EXP / 256u) * 292u;
     uint8_t *all_q8k     = ctx->moe_all_q8k;
-    uint8_t *grouped_q8k = ctx->moe_grouped_q8k;
     float   *act_all     = ctx->moe_act_all;
     uint8_t *act_q8k     = ctx->moe_act_q8k;
     float   *all_exp_out = ctx->moe_all_exp_out;
 
     int q8_prepared = 0;
     for (int pass = 0; pass < 2; pass++) {
-        /* pass 0 runs CPU remainders concurrently with NPU; pass 1 runs only if NPU failed */
         size_t cpu_active_u[QWEN4_N_EXPERTS];
         size_t n_cpu_u = 0;
         size_t total_cpu_rows = 0;
@@ -784,13 +779,6 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                     q8k_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8k + t * q8k_in_row, QWEN4_N_EMBD);
                 }
                 q8_prepared = 1;
-            }
-            for (size_t ci = 0; ci < n_cpu_u; ci++) {
-                size_t u = cpu_active_u[ci];
-                for (size_t p = cpu_start[u]; p < cpu_start[u] + cpu_cnt[u]; p++) {
-                    memcpy(grouped_q8k + p * q8k_in_row,
-                           all_q8k + assign_tok[p] * q8k_in_row, q8k_in_row);
-                }
             }
 
             const uint8_t *agw[QWEN4_N_EXPERTS], *auw[QWEN4_N_EXPERTS], *adw[QWEN4_N_EXPERTS];
@@ -832,12 +820,12 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         any_fail = 1;
                         continue;
                     }
-                    if (matmul_q2k_q8k_prequant(grouped_q8k + off * q8k_in_row,
-                                                agw[u] + r0 * q2_row_bytes,
-                                                gs, cnt, slice_n, QWEN4_N_EMBD) != 0 ||
-                        matmul_q2k_q8k_prequant(grouped_q8k + off * q8k_in_row,
-                                                auw[u] + r0 * q2_row_bytes,
-                                                us, cnt, slice_n, QWEN4_N_EMBD) != 0) {
+                    if (matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
+                                               agw[u] + r0 * q2_row_bytes,
+                                               gs, cnt, slice_n, QWEN4_N_EMBD) != 0 ||
+                        matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
+                                               auw[u] + r0 * q2_row_bytes,
+                                               us, cnt, slice_n, QWEN4_N_EMBD) != 0) {
                         any_fail = 1;
                     } else {
                         for (size_t r = 0; r < cnt; r++) {
@@ -980,7 +968,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
 
     if (out_ckpt) {
-        out_ckpt->valid = 0;
+        qwen4_checkpoint_release(out_ckpt);
         memset(&out_ckpt->ple, 0, sizeof(out_ckpt->ple));
         memset(out_ckpt->mtp_pending_h, 0, sizeof(out_ckpt->mtp_pending_h));
     }
@@ -998,6 +986,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     /* 2. Run all 40 blocks in exact qwen4exp order: PLE -> attn HC -> mixer -> combine -> ffn HC -> MoE -> combine */
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         qwen4_block_ctx *blk = &ctx->blocks[b];
+        blk->hc_attn.npu = ctx->npu_prefill;
         blk->ssm.npu = ctx->npu_prefill;
         blk->qsa.npu = ctx->npu_prefill;
 

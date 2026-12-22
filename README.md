@@ -15,11 +15,13 @@ No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runti
   - **Resident dense GGUF `Q8_0` (`q8f`) prefill kernel:** keeps all 40 blocks' `[2048 -> 12288]` (`attn_qkv_gate`) and `[2048 -> 8192]` (`attn_q`) matrices resident in ASID0 memory with zero runtime weight `memcpy`.
 - **Zero-Copy ASID0 Expert Bundle Arena & Cooperative NPU/CPU Overlap (`src/npu_prefill.{h,c}`, `src/engine.c`, `src/layers.c`):**
   - Caches up to 720 complete `(gate_q2k, up_q2k, down_q4k)` routed expert bundles (`18` hottest experts/layer across all 40 layers) directly inside ASID0 memory, dispatching per-head 32-bit device addresses with **zero per-launch weight `memcpy`**.
-  - Runs a persistent async worker `pthread` so Zhouyi NPU dense `Q8_0` slices and `>=12`-row 2-bit/4-bit MoE tiles execute **concurrently** with Cortex-A720 `SVE2`/`BFDOT` work (`beta_alpha`, `K/V/Indexer`, `Q8_0` shared expert, and sparse remainders).
-  - Uses `Q8_K` / `Q8_0` -> `FP16` activation reconstruction and `AIPU_IOCTL_BUF_CACHE_INVALID` coherency barriers, preserving **100% greedy token parity** against the CPU graph (`6.33 ms` warm 24-row mixed `Q2_K`+`Q4_K` vs `69.73 ms` CPU reference — **10.5x** operator speedup).
-- **Armv9.2 Cortex-A720 Decode, MTP (`blk.40`), & Ranked Adaptive N-Gram Speculation (`src/quant*.c`, `src/speculative.{h,c}`):**
-  - Hand-tuned 128-bit SVE2 `4x2` / `2x2` `Q8_0`, `4x1` / `2x1` `Q2_K` & `Q4_K`, L2-blocked `4x2` hardware `BFDOT` (`vbfdotq_f32`), head-outer L2-resident Gated Delta-Net, non-fused FP64 NEON QSA accumulation, $O(1)$ expert-cache indexing, and fused 8-thread `Q8_0` LM-head argmax.
-  - Standalone **MTP (`blk.40` NextN)** sidecar sharing trunk `token_embd.weight` & `output.weight` `mmap` pages (`-1.08 GiB` RAM) + **Ranked Adaptive N-Gram (`size_n=6, size_m=127`, `8/12/31/63/127` ladder)** + **matmul-free zero-replay partial rollback** (`tail_replays = 0`).
+  - Runs a persistent async worker `pthread` + dynamic multi-row-block `q8f` (`nrb = 2..28`, up to `336` rows/launch) + direct L2-group burst C-unpacking (`unpack_c_tiles_direct`, saving `17.3 MiB` of staging `memcpy`s) so Zhouyi NPU dense `Q8_0` slices and `>=12`-row 2-bit/4-bit MoE tiles execute **concurrently** with Cortex-A720 `SVE2` work (`beta_alpha`, `K/V/Indexer`, `Q8_0` shared expert, and zero-copy indexed `matmul_q2k_q8k_indexed` sparse remainders).
+  - Uses `Q8_K` / `Q8_0` -> `FP16` activation reconstruction and `AIPU_IOCTL_BUF_CACHE_INVALID` coherency barriers (`6.37 ms` warm 24-row mixed `Q2_K`+`Q4_K` vs `64.14 ms` CPU reference — **10.1x** operator speedup).
+- **Copy-on-Write (CoW) Recurrent Slab Arena, KV-Head-Centric GQA, & Speculative Decode (`src/layers.{h,c}`, `src/quant*.c`, `src/speculative.{h,c}`):**
+  - **Refcounted 2 MiB CoW recurrent slabs (`qwen4_recurrent_state`):** O(1) zero-copy checkpoint snapshots and rollbacks across all 30 Gated Delta-Net blocks (`0 B` `memcpy` on speculative accept/checkpoint; CoW allocates only on mutated blocks), plus L1-row-pinned `(head, row, time)` GDN updates.
+  - **KV-head-centric 8:1 GQA & 8-thread KV-split attention:** outer-loops the `2` KV heads across all `8` query heads per GQA group (`8.0x` lower `st->k` / `st->v` bandwidth) with per-token precomputed NEON RoPE tables and 8-way parallel KV-chunk online softmax for medium/long context decode (**+21–24% faster decode at 1.3K context**).
+  - Hand-tuned 128-bit SVE2 `4x2` / `2x2` `Q8_0`, `4x1` / `2x1` `Q2_K` & `Q4_K` (including zero-copy indexed `MUL_MAT_ID`), L2-blocked `4x2` `BF16`, $O(1)$ expert-cache indexing, and fused 8-thread `Q8_0` LM-head argmax.
+  - Standalone **MTP (`blk.40` NextN)** sidecar sharing trunk `token_embd.weight` & `output.weight` `mmap` pages (`-1.08 GiB` RAM, zero-redundancy speculative `kv0` retention + deferred `T=2` pair fusion) + **Ranked Adaptive N-Gram (`size_n=6, size_m=127`, `8/12/31/63/127` ladder)** + **matmul-free zero-replay partial rollback** (`tail_replays = 0`).
   - **4-way Engram (`blk.1` PLE) cache** (`1,024` entries, ~40 MiB) + **12-slot lazy GDN/PLE/MTP checkpoint ring** with $O(1)$ QSA KV truncation and native assistant-reply token replay caching.
 - **OpenAI-Compatible HTTP/1.1 + SSE Server & Llama Chat Web UI (`tools/engine_server.c`, `webui/`):**
   - Multi-threaded POSIX server with vendored Llama Chat Web UI (`webui/`, pre-compressed `_gzip/` + ETag `304` + SPA deep routes).
@@ -33,26 +35,26 @@ All measurements below were recorded on CIX P1 (`8x Cortex-A720` pinned `0,1,6-1
 
 ### Prefill & Decode Throughput (`tok/s`) vs Prompt Size and Run Qualifier
 
-| Prompt Size | Run Qualifier | Prefill (`tok/s`) | Prefill Host CPU (s) | Decode (`tok/s`) | Notes |
+| Prompt Size | Run Qualifier | Prefill (`tok/s`) | Prefill Wall (s) | Decode (`tok/s`) | Notes |
 |---:|---|---:|---:|---:|---|
-| **12 tok** | CPU-only (`--no-npu`, target-only) | `23.33` | `3.56` | **`10.07`** | Short prompt stays on SVE2 CPU (`99.3 ms/tok` decode) |
-| **12 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `22.06` | `3.75` | `9.15–10.92` | `10.92 tok/s` when MTP1 accepts (`Hello world`) |
-| **12 tok** | Zhouyi NPU + CPU (`--npu`, target-only) | `23.51` | `3.54` | **`10.18`** | Zero cold-pack penalty on `<64`-tok prompts (`98.3 ms/tok`) |
-| **12 tok** | Zhouyi NPU + CPU (`--npu`, MTP1 + N-Gram) | `22.43` | `3.75` | `9.17–10.92` | Exact 4-fixture greedy parity vs `llama.cpp` |
-| **366 tok** | CPU-only (`--no-npu`, target-only) | `28.00` | `78.61` | **`10.13`** | `98.7 ms/tok` decode |
-| **366 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `27.59` | `82.05` | `9.32` | Pure CPU prefill (`13.26 s` wall) |
-| **366 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, target-only) | **`34.20`** | **`65.93`** | **`10.11`** | **+22.1% prefill**, **-16.1% host CPU** (`2,176` NPU jobs) |
-| **366 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | `32.53` | `69.97` | `8.99` | Includes first-use ASID0 weight packing |
-| **366 tok** | **Zhouyi NPU + CPU (`--npu`, resident ASID0, uncached)** | **`34.81`** | — | `8.69` | **`10.51 s` wall** (`cache_n = 0`, ASID0 weights warm) |
-| **340 tok** | **Ranked Adaptive N-Gram + MTP1 (code/JSON edit)** | `34.8+` (`>2,500` warm) | — | **`13.30–14.03`** | **`71.3–75.2 ms/tok`** (+44% over target-only, `0` tail replays) |
-| **1,292 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `26.08` | `312.86` | `8.02` | `49.54 s` prefill wall (`343.8 s` CPU before BF16/GDN opt) |
-| **1,292 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | **`32.60`** | **`256.60`** | `8.06` | **+25.0% prefill**, **-56.3 s (-18.0%) CPU**, `6,655` NPU jobs, bit-exact parity |
-| **1,292 tok** | **Zhouyi NPU + CPU (`--npu`, resident ASID0, uncached)** | **`34.08`** | — | `8.16` | **`37.91 s` wall** (`cache_n = 0`, +51.5% over `22.49` baseline) |
-| **1,489 tok** | CPU-only (`--no-npu`, target-only) | `25.37` | `355.93` | `9.14` | `58.70 s` prefill wall |
-| **1,489 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `24.87` | `370.84` | `8.99` | `59.88 s` prefill wall |
-| **1,489 tok** | **Zhouyi NPU + CPU (`--npu`, cold ASID0, target-only)** | **`34.36`** | **`277.20`** | `9.13` | **+35.4% prefill** (`43.34 s` vs `58.70 s`), **-78.7 s (-22.1%) CPU**, `8,075` NPU jobs |
-| **1,489 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | **`32.49`** | **`297.30`** | `7.73` | **+30.6% prefill** (`45.83 s` vs `59.88 s`), **-73.5 s (-19.8%) CPU** |
-| **299 tok** | **Warm Hybrid Prefix Cache (`cache_n = 298`)** | **`2,632.0`** eff. | `0.85` | `13.30+` | **`113.6 ms` TTFT** (`121x` faster than cold prefill) |
+| **12 tok** | CPU-only (`--no-npu`, target-only) | `23.33` | `0.51` | **`10.07`** | Short prompt stays on SVE2 CPU (`99.3 ms/tok` decode) |
+| **12 tok** | Zhouyi NPU + CPU (`--npu`, MTP1 + N-Gram) | `22.20` | `0.54` | **`12.31–12.65`** | Zero cold-pack penalty; `79.1–81.2 ms/tok` MTP1 decode |
+| **24 tok** | **Zhouyi NPU + CPU (`--npu`, MTP1 C-code gen, 65 tok)** | `25.51` | `0.94` | **`13.04`** | **`76.7 ms/tok`**, `29/34` (`85.3%`) pure MTP1 accepts, `0` tail replays |
+| **366 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `27.59` | `13.26` | `9.32` | Pure 8x Cortex-A720 SVE2 prefill |
+| **366 tok** | Zhouyi NPU + CPU (`--npu`, resident ASID0, MTP1 + N-Gram) | **`37.50`** | **`9.76`** | **`10.61`** | **+35.9% prefill** & **+13.8% decode** over CPU-only (`cache_n = 0`) |
+| **366 tok** | **Zhouyi NPU + CPU (`--npu`, resident ASID0, trunk-only)** | **`48.27`** | **`7.58`** | **`10.18`** | **+75.0% prefill** over CPU-only (`cache_n = 0`, 40-layer trunk) |
+| **730 tok** | **Zhouyi NPU + CPU (`--npu`, N-Gram + MTP1 C-header edit, 200 tok)** | **`35.21`** | **`20.73`** | **`16.40`** | **`60.97 ms/tok`**, `159/184` (`86.4%`) accepted, `0` tail replays |
+| **1,292 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `26.08` | `49.54` | `8.02` | Pure CPU baseline (`22.49 tok/s` pre-optimization baseline) |
+| **1,292 tok** | Zhouyi NPU + CPU (`--npu`, cold ASID0, MTP1 + N-Gram) | **`33.08`** | **`39.06`** | **`9.74`** | **+26.8% prefill**, **+21.4% decode** (KV-split GQA + CoW slabs) |
+| **1,292 tok** | Zhouyi NPU + CPU (`--npu`, resident ASID0, MTP1 + N-Gram) | **`35.08`** | **`36.83`** | **`10.09`** | **+34.5% prefill** (incl. `blk.40` MTP catchup), **+25.8% decode** |
+| **1,292 tok** | **Zhouyi NPU + CPU (`--npu`, resident ASID0, trunk-only)** | **`47.92`** | **`26.96`** | **`9.80`** | **+83.7% over CPU-only**, **+113.1% over `22.49` baseline** |
+| **1,489 tok** | CPU-only (`--no-npu`, MTP1 + N-Gram) | `24.87` | `59.88` | `8.99` | Pure CPU baseline |
+| **1,489 tok** | **Zhouyi NPU + CPU (`--npu`, cold/resident ASID0, trunk-only)** | **`40.66 / 47.62`** | **`36.62 / 31.27`** | **`9.59`** | **+63.5% cold / +91.5% resident** prefill over CPU-only |
+| **1,292 tok** | **Warm Hybrid Prefix Cache (`cache_n = 1,291`, CoW snap)** | **`11,375.0`** eff. | **`0.114`** | **`11.16+`** | **`113.6 ms` TTFT** (`324x` faster than uncached prefill) |
+
+### Why `Q8_0` Weights Appear Alongside `Q2_K` / `Q4_K`
+
+In `ggml-org`'s `Qwen4-35B-A3B-Q2_K` 3-shard checkpoint, **routed MoE experts** (`256` experts x `40` blocks) use **`Q2_K`** (`ffn_gate_exps`, `ffn_up_exps`) and **`Q4_K`** (`ffn_down_exps`), whereas **dense trunk projections and embeddings** (`token_embd`, `output.weight` `[248,320 x 2,048]` = `540 MiB`, `30x attn_qkv_gate` = `780 MiB`, `30x ssm_out` = `260 MiB`, `10x QSA` = `182 MiB`, `40x shared_expert` = `332 MiB`, `40x hc_attn` = `178 MiB`) and the **`mtp-Qwen4-35B-A3B-Q8_0.gguf` sidecar (`blk.40`)** are stored in **`Q8_0`** (`~2.26 GiB` of `Q8_0` per target step). During prefill, the engine keeps dense `Q8_0` projections resident in Zhouyi ASID0 memory (`ZHOUYI_KERN_Q8F`, up to `336` rows/launch) and overlaps them asynchronously with 8-core Cortex-A720 SVE2 execution.
 
 ---
 

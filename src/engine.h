@@ -84,7 +84,6 @@ typedef struct {
     float        *moe_sh_out;
     float        *moe_npu_accum;
     uint8_t      *moe_all_q8k;
-    uint8_t      *moe_grouped_q8k;
     float        *moe_act_all;
     uint8_t      *moe_act_q8k;
     size_t       *moe_assign_tok;
@@ -94,7 +93,7 @@ typedef struct {
     npu_moe_tile *moe_npu_tiles;
 } forward_pass_ctx;
 
-/* Compact ~66.2 MiB hybrid state checkpoint (30 GDN states + blk.1 PLE conv/ngram + MTP h).
+/* Zero-copy CoW hybrid state checkpoint (~3.3 MiB: O(1) refcounted GDN slabs + PLE + MTP h).
  * QSA KV/indexer caches truncate in O(1) via forward_pass_truncate_kv(). */
 typedef struct {
     int                valid;
@@ -108,6 +107,7 @@ int  forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
                        size_t cache_slots, size_t cache_bytes);
 void forward_pass_reset(forward_pass_ctx *ctx);
 int  forward_pass_truncate_kv(forward_pass_ctx *ctx, int new_pos);
+void qwen4_checkpoint_release(qwen4_state_checkpoint *ckpt);
 int  qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_h,
                            qwen4_state_checkpoint *ckpt);
 int  qwen4_checkpoint_restore(forward_pass_ctx *ctx, float *mtp_pending_h_out,

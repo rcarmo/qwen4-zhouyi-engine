@@ -1127,22 +1127,26 @@ void qwen4_session_reset(qwen4_session *sess) {
     if (!sess) return;
     sess->n_cached = 0;
     sess->ckpt_clock = 0;
-    if (sess->engine) forward_pass_reset(sess->engine);
-    if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-        if (sess->ckpts[i]) sess->ckpts[i]->valid = 0;
+        if (sess->ckpts[i]) qwen4_checkpoint_release(sess->ckpts[i]);
         sess->ckpt_stamp[i] = 0;
     }
-    if (sess->step_ckpt) sess->step_ckpt->valid = 0;
+    if (sess->step_ckpt) qwen4_checkpoint_release(sess->step_ckpt);
+    if (sess->engine) forward_pass_reset(sess->engine);
+    if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
 }
 
 void qwen4_session_cleanup(qwen4_session *sess) {
     if (!sess) return;
+    if (sess->step_ckpt) qwen4_checkpoint_release(sess->step_ckpt);
+    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+        if (sess->ckpts[i]) qwen4_checkpoint_release(sess->ckpts[i]);
+        free(sess->ckpts[i]);
+    }
     free(sess->tokens);
     free(sess->step_ckpt);
     free(sess->logits_scratch);
     free(sess->h_scratch);
-    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) free(sess->ckpts[i]);
     memset(sess, 0, sizeof(*sess));
 }
 
@@ -1206,7 +1210,7 @@ static void session_save_checkpoint(qwen4_session *sess) {
 static void session_invalidate_checkpoints_above(qwen4_session *sess, int max_pos) {
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
         if (sess->ckpts[i] && sess->ckpts[i]->valid && sess->ckpts[i]->pos > max_pos) {
-            sess->ckpts[i]->valid = 0;
+            qwen4_checkpoint_release(sess->ckpts[i]);
         }
     }
 }
@@ -1236,6 +1240,7 @@ int qwen4_session_generate(qwen4_session *sess,
     const int use_mtp = params->enable_mtp && sess->mtp && sess->mtp->ready &&
                         params->mtp_draft_max > 0;
     if (use_mtp) {
+        sess->mtp->hc_attn.npu = sess->engine->npu_prefill;
         sess->mtp->qsa.npu = sess->engine->npu_prefill;
         (void) mtp_flush_deferred(sess->mtp);
     }
@@ -1309,7 +1314,7 @@ int qwen4_session_generate(qwen4_session *sess,
     }
     while (cursor < n_prompt) {
         size_t rem = n_prompt - cursor;
-        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 512u : 256u;
+        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
         size_t chunk = rem > max_chunk ? max_chunk : rem;
         const int is_last_chunk = (cursor + chunk == n_prompt);
         float *chunk_h = use_mtp ? session_ensure_h(sess, chunk) : NULL;

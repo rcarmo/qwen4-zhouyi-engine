@@ -84,14 +84,21 @@ int matmul_q4k_q8k(const float *A, const uint8_t *B_q4k, float *C, size_t M, siz
 void q8k_quant_row(const float *x, uint8_t *out, size_t K);
 int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
                             float *C, size_t M, size_t N, size_t K);
+int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
+                           const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K);
 int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
 #ifdef __ARM_FEATURE_SVE
 float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);
 void  q2k_q8k_dot_2x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out2);
+void  q2k_q8k_dot_2ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
+                               size_t blocks, float *out2);
 void  q2k_q8k_dot_4x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out4);
+void  q2k_q8k_dot_4ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
+                               const uint8_t *q8_2, const uint8_t *q8_3,
+                               size_t blocks, float *out4);
 float q4k_q8k_dot_sve128(const uint8_t *q4, const uint8_t *q8, size_t blocks);
 void  q4k_q8k_dot_2x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out2);

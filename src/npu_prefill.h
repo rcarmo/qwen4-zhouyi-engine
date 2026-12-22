@@ -59,17 +59,17 @@
 #define NPU_Q2K_B_BYTES         (4u * NPU_Q2K_EXPERT_BYTES) /* 2,162,688 B */
 
 /* Resident dense Q8_0 (q8f) prefill constants (dynamic nrb = 2..28 -> up to 336 rows/launch!) */
-#define NPU_DENSE_SLOTS         84u      /* 40 trunk blocks * 2 + 4 MTP blk.40 dense Q8_0 ops */
+#define NPU_DENSE_SLOTS         168u     /* 40x2 mixer + 40x2 hc_attn + 4 MTP blk.40 Q8_0 ops */
 #define NPU_DENSE_MAX_NRB       28u      /* 28 * 12 = 336 rows per single hardware launch! */
 #define NPU_DENSE_MAX_ROWS      (NPU_DENSE_MAX_NRB * 12u)
-#define NPU_DENSE_MAX_K         4096u
+#define NPU_DENSE_MAX_K         8192u
 #define NPU_DENSE_MAX_N         12288u
 #define NPU_DENSE_MAX_NGROUPS   256u     /* 12288 / 48 */
-#define NPU_DENSE_A_BYTES       (32u * NPU_DENSE_MAX_NRB * 3072u) /* 2,752,512 B (2.625 MiB) */
+#define NPU_DENSE_A_BYTES       (64u * NPU_DENSE_MAX_NRB * 3072u) /* 5,505,024 B (5.25 MiB) */
 #define NPU_DENSE_C_BYTES       (NPU_DENSE_MAX_NGROUPS * NPU_DENSE_MAX_NRB * 2304u) /* 16,515,072 B */
 #define NPU_DENSE_MIN_ROWS      16u
 #define NPU_DENSE_COLD_MIN_ROWS 64u
-#define NPU_DENSE_MIN_N         2048u
+#define NPU_DENSE_MIN_N         256u
 #define NPU_MOE_MIN_BATCH_ROWS  16u
 #define NPU_MOE_COLD_MIN_ROWS   64u
 #define NPU_MOE_MIN_TILE_ROWS   12u
@@ -149,7 +149,7 @@ typedef struct {
 #define PREFILL_PANEL_CACHE_ENTRIES 1024u
 #define PREFILL_PANEL_HASH_SIZE     2048u
 #define PREFILL_PANEL_CACHE_BYTES   (512ULL * 1024ULL * 1024ULL)
-#define NPU_DENSE_DEFAULT_BUDGET    (1536ULL * 1024ULL * 1024ULL)
+#define NPU_DENSE_DEFAULT_BUDGET    (1792ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     int   expert_id;
@@ -202,14 +202,12 @@ struct prefill_ctx {
     size_t     dense_q8_bytes;
     size_t     dense_q8_budget;
 
-    /* Reusable host staging scratch (zero per-job malloc!) */
-    float     *gu_inputs_scratch;
+    /* Reusable host staging scratch (zero intermediate c_host_scratch / gu_inputs memcpy!) */
     float     *gate_out_scratch;
     float     *up_out_scratch;
     float     *act_scratch;
     float     *down_out_scratch;
     float     *dense_a_scratch;
-    float     *c_host_scratch;
 
     int layer_idx;
     int ready;

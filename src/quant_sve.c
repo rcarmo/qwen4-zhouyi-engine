@@ -68,8 +68,10 @@ float q2k_q8k_dot_sve128(const uint8_t *q2_all, const uint8_t *q8_all, size_t nb
     return svaddv_f32(p32, acc);
 }
 
-void q2k_q8k_dot_4x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
-                            size_t q8_stride, size_t nb, float *out4) {
+void q2k_q8k_dot_4ptrs_sve128(const uint8_t *q2_all,
+                              const uint8_t *r0_base, const uint8_t *r1_base,
+                              const uint8_t *r2_base, const uint8_t *r3_base,
+                              size_t nb, float *out4) {
     const svuint8_t m3s = svdup_n_u8(0x3);
     const svuint32_t m4s = svdup_n_u32(0xF);
     const svint32_t vzero = svdup_n_s32(0);
@@ -79,10 +81,10 @@ void q2k_q8k_dot_4x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
 
     for (size_t i = 0; i < nb; i++) {
         const uint8_t *x = q2_all + i * 84;
-        const uint8_t *y0 = q8_base + 0 * q8_stride + i * 292;
-        const uint8_t *y1 = q8_base + 1 * q8_stride + i * 292;
-        const uint8_t *y2 = q8_base + 2 * q8_stride + i * 292;
-        const uint8_t *y3 = q8_base + 3 * q8_stride + i * 292;
+        const uint8_t *y0 = r0_base + i * 292;
+        const uint8_t *y1 = r1_base + i * 292;
+        const uint8_t *y2 = r2_base + i * 292;
+        const uint8_t *y3 = r3_base + i * 292;
         float yd0, yd1, yd2, yd3;
         memcpy(&yd0, y0, 4); memcpy(&yd1, y1, 4);
         memcpy(&yd2, y2, 4); memcpy(&yd3, y3, 4);
@@ -150,8 +152,17 @@ void q2k_q8k_dot_4x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
     out4[3] = svaddv_f32(p32, acc3);
 }
 
-void q2k_q8k_dot_2x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
-                            size_t q8_stride, size_t nb, float *out2) {
+void q2k_q8k_dot_4x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
+                            size_t q8_stride, size_t nb, float *out4) {
+    q2k_q8k_dot_4ptrs_sve128(q2_all,
+                             q8_base + 0 * q8_stride, q8_base + 1 * q8_stride,
+                             q8_base + 2 * q8_stride, q8_base + 3 * q8_stride,
+                             nb, out4);
+}
+
+void q2k_q8k_dot_2ptrs_sve128(const uint8_t *q2_all,
+                              const uint8_t *r0_base, const uint8_t *r1_base,
+                              size_t nb, float *out2) {
     const svuint8_t m3s = svdup_n_u8(0x3);
     const svuint32_t m4s = svdup_n_u32(0xF);
     const svint32_t vzero = svdup_n_s32(0);
@@ -160,8 +171,8 @@ void q2k_q8k_dot_2x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
 
     for (size_t i = 0; i < nb; i++) {
         const uint8_t *x = q2_all + i * 84;
-        const uint8_t *y0 = q8_base + 0 * q8_stride + i * 292;
-        const uint8_t *y1 = q8_base + 1 * q8_stride + i * 292;
+        const uint8_t *y0 = r0_base + i * 292;
+        const uint8_t *y1 = r1_base + i * 292;
         float yd0, yd1;
         memcpy(&yd0, y0, 4); memcpy(&yd1, y1, 4);
         float xd = f16_to_f32_fast(sve_rd16(x + 80));
@@ -216,6 +227,11 @@ void q2k_q8k_dot_2x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
     }
     out2[0] = svaddv_f32(p32, acc0);
     out2[1] = svaddv_f32(p32, acc1);
+}
+
+void q2k_q8k_dot_2x1_sve128(const uint8_t *q2_all, const uint8_t *q8_base,
+                            size_t q8_stride, size_t nb, float *out2) {
+    q2k_q8k_dot_2ptrs_sve128(q2_all, q8_base, q8_base + q8_stride, nb, out2);
 }
 
 float q8_0_q8_0_dot_sve128(const uint8_t *aq_all, const uint8_t *bq_all, size_t nb) {
@@ -348,29 +364,45 @@ void q8_0_q8_0_dot_2x2_sve128(const uint8_t *aq_base, size_t aq_stride,
 
     size_t b = 0;
     for (; b + 1 < nb; b += 2) {
-        for (int j = 0; j < 2; j++) {
-            size_t off = (b + (size_t) j) * 34u;
-            const uint8_t *w0 = bq0_all + off, *w1 = bq1_all + off;
-            svint8_t b0v0 = svld1_s8(p8, (const int8_t *) (w0 + 2));
-            svint8_t b0v1 = svld1_s8(p8, (const int8_t *) (w0 + 18));
-            svint8_t b1v0 = svld1_s8(p8, (const int8_t *) (w1 + 2));
-            svint8_t b1v1 = svld1_s8(p8, (const int8_t *) (w1 + 18));
-            float wd0 = f16_to_f32_fast(sve_rd16(w0));
-            float wd1 = f16_to_f32_fast(sve_rd16(w1));
+        size_t off0 = b * 34u, off1 = (b + 1u) * 34u;
+        const uint8_t *w0_0 = bq0_all + off0, *w1_0 = bq1_all + off0;
+        const uint8_t *w0_1 = bq0_all + off1, *w1_1 = bq1_all + off1;
+        const uint8_t *a0_0 = aq0 + off0,     *a1_0 = aq1 + off0;
+        const uint8_t *a0_1 = aq0 + off1,     *a1_1 = aq1 + off1;
 
-            const uint8_t *a0 = aq0 + off, *a1 = aq1 + off;
-            svint8_t a0v0 = svld1_s8(p8, (const int8_t *) (a0 + 2));
-            svint8_t a0v1 = svld1_s8(p8, (const int8_t *) (a0 + 18));
-            svint8_t a1v0 = svld1_s8(p8, (const int8_t *) (a1 + 2));
-            svint8_t a1v1 = svld1_s8(p8, (const int8_t *) (a1 + 18));
-            float ad0 = f16_to_f32_fast(sve_rd16(a0));
-            float ad1 = f16_to_f32_fast(sve_rd16(a1));
+        svint8_t b00 = svld1_s8(p8, (const int8_t *)(w0_0 + 2)),  b01 = svld1_s8(p8, (const int8_t *)(w0_0 + 18));
+        svint8_t b10 = svld1_s8(p8, (const int8_t *)(w1_0 + 2)),  b11 = svld1_s8(p8, (const int8_t *)(w1_0 + 18));
+        svint8_t x00 = svld1_s8(p8, (const int8_t *)(a0_0 + 2)),  x01 = svld1_s8(p8, (const int8_t *)(a0_0 + 18));
+        svint8_t x10 = svld1_s8(p8, (const int8_t *)(a1_0 + 2)),  x11 = svld1_s8(p8, (const int8_t *)(a1_0 + 18));
+        float wd0_0 = f16_to_f32_fast(sve_rd16(w0_0)), wd1_0 = f16_to_f32_fast(sve_rd16(w1_0));
+        float ad0_0 = f16_to_f32_fast(sve_rd16(a0_0)), ad1_0 = f16_to_f32_fast(sve_rd16(a1_0));
 
-            v00 = svmla_n_f32_x(p32, v00, svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, a0v0, b0v0), svdot_s32(z0, a0v1, b0v1))), ad0 * wd0);
-            v01 = svmla_n_f32_x(p32, v01, svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, a0v0, b1v0), svdot_s32(z0, a0v1, b1v1))), ad0 * wd1);
-            v10 = svmla_n_f32_x(p32, v10, svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, a1v0, b0v0), svdot_s32(z0, a1v1, b0v1))), ad1 * wd0);
-            v11 = svmla_n_f32_x(p32, v11, svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, a1v0, b1v0), svdot_s32(z0, a1v1, b1v1))), ad1 * wd1);
-        }
+        svfloat32_t f00_0 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, x00, b00), svdot_s32(z0, x01, b01)));
+        svfloat32_t f01_0 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, x00, b10), svdot_s32(z0, x01, b11)));
+        svfloat32_t f10_0 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, x10, b00), svdot_s32(z0, x11, b01)));
+        svfloat32_t f11_0 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, x10, b10), svdot_s32(z0, x11, b11)));
+
+        svint8_t c00 = svld1_s8(p8, (const int8_t *)(w0_1 + 2)),  c01 = svld1_s8(p8, (const int8_t *)(w0_1 + 18));
+        svint8_t c10 = svld1_s8(p8, (const int8_t *)(w1_1 + 2)),  c11 = svld1_s8(p8, (const int8_t *)(w1_1 + 18));
+        svint8_t y00 = svld1_s8(p8, (const int8_t *)(a0_1 + 2)),  y01 = svld1_s8(p8, (const int8_t *)(a0_1 + 18));
+        svint8_t y10 = svld1_s8(p8, (const int8_t *)(a1_1 + 2)),  y11 = svld1_s8(p8, (const int8_t *)(a1_1 + 18));
+        float wd0_1 = f16_to_f32_fast(sve_rd16(w0_1)), wd1_1 = f16_to_f32_fast(sve_rd16(w1_1));
+        float ad0_1 = f16_to_f32_fast(sve_rd16(a0_1)), ad1_1 = f16_to_f32_fast(sve_rd16(a1_1));
+
+        v00 = svmla_n_f32_x(p32, v00, f00_0, ad0_0 * wd0_0);
+        v01 = svmla_n_f32_x(p32, v01, f01_0, ad0_0 * wd1_0);
+        v10 = svmla_n_f32_x(p32, v10, f10_0, ad1_0 * wd0_0);
+        v11 = svmla_n_f32_x(p32, v11, f11_0, ad1_0 * wd1_0);
+
+        svfloat32_t f00_1 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, y00, c00), svdot_s32(z0, y01, c01)));
+        svfloat32_t f01_1 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, y00, c10), svdot_s32(z0, y01, c11)));
+        svfloat32_t f10_1 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, y10, c00), svdot_s32(z0, y11, c01)));
+        svfloat32_t f11_1 = svcvt_f32_s32_x(p32, svadd_s32_x(p32, svdot_s32(z0, y10, c10), svdot_s32(z0, y11, c11)));
+
+        v00 = svmla_n_f32_x(p32, v00, f00_1, ad0_1 * wd0_1);
+        v01 = svmla_n_f32_x(p32, v01, f01_1, ad0_1 * wd1_1);
+        v10 = svmla_n_f32_x(p32, v10, f10_1, ad1_1 * wd0_1);
+        v11 = svmla_n_f32_x(p32, v11, f11_1, ad1_1 * wd1_1);
     }
     float s00 = svaddv_f32(p32, v00), s01 = svaddv_f32(p32, v01);
     float s10 = svaddv_f32(p32, v10), s11 = svaddv_f32(p32, v11);

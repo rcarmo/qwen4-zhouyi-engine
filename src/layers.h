@@ -50,6 +50,9 @@ typedef struct {
     float       *scratch_di;
     float       *scratch_lo;
     float       *scratch_gate;
+    struct prefill_ctx *npu;
+    int          npu_slot_down; /* >=0 for Q8_0 hc_attn_down_inject on Zhouyi NPU */
+    int          npu_slot_up;   /* >=0 for Q8_0 hc_attn_up on Zhouyi NPU */
 } hc_ctx;
 
 int hc_bind_stage(hc_ctx *ctx, const gguf_model_set *set, int block_idx, int is_ffn, float rms_eps);
@@ -73,6 +76,10 @@ int hc_combine(const float *block_out, const float *inject, size_t n_tokens, flo
 #define QWEN4_PLE_CONV_HISTORY    9
 #define QWEN4_PLE_ENGRAM_SETS     256u
 #define QWEN4_PLE_ENGRAM_WAYS     4u
+#define QWEN4_SSM_COW_SLABS       20
+#define QWEN4_SSM_DELTA_FLOATS    (QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM * QWEN4_SSM_V_HEADS)
+
+typedef struct qwen4_recurrent_state qwen4_recurrent_state;
 
 /* Bounded 4-way set-associative Engram (PLE n-gram -> normed key + value) cache (~40 MiB). */
 typedef struct {
@@ -89,9 +96,11 @@ typedef struct {
     int   ple_prev_count;
 } qwen4_ple_snapshot;
 
+/* Zero-copy CoW reference to an arena-managed 2 MiB delta_state slab (0 B memcpy!). */
 typedef struct {
-    float conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
-    float delta_state[QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM * QWEN4_SSM_V_HEADS];
+    float                  conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
+    qwen4_recurrent_state *owner;
+    int                    slab_idx;
 } qwen4_ssm_snapshot;
 
 /* ============================================================================
@@ -158,17 +167,22 @@ typedef struct {
     struct prefill_ctx *npu;
 } ssm_ctx;
 
-typedef struct {
-    float conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
-    float delta_state[QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM * QWEN4_SSM_V_HEADS];
-    float ple_conv_history[QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM];
-    int ple_prev_tokens[QWEN4_PLE_MAX_NGRAM - 1];
-    int ple_prev_count;
-} qwen4_recurrent_state;
+struct qwen4_recurrent_state {
+    float   *slabs[QWEN4_SSM_COW_SLABS]; /* lazily allocated 2 MiB CoW delta_state slabs */
+    uint32_t refcnt[QWEN4_SSM_COW_SLABS];
+    int      active_slab;
+    float    conv_history[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
+    float    ple_conv_history[QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM];
+    int      ple_prev_tokens[QWEN4_PLE_MAX_NGRAM - 1];
+    int      ple_prev_count;
+};
 
 void *qwen4_recurrent_state_create(void);
 void  qwen4_recurrent_state_reset(void *state_cache);
 void  qwen4_recurrent_state_free(void *state_cache);
+void  ssm_cow_snap_retain(qwen4_recurrent_state *st, qwen4_ssm_snapshot *snap);
+void  ssm_cow_snap_release(qwen4_ssm_snapshot *snap);
+int   ssm_cow_restore_from_snap(qwen4_recurrent_state *st, const qwen4_ssm_snapshot *snap);
 
 int  ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
 int  ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len);
@@ -194,6 +208,7 @@ typedef struct {
     const float *idx_k_norm;    /* blk.N.indexer.k_norm.weight */
     float        rms_eps;
     float        rope_base;
+    double       rope_inv_freq[32];
     uint32_t     rope_sections[4];
     int          indexer_top_k;
     int          indexer_heads;

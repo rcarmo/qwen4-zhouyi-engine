@@ -685,13 +685,21 @@ static void recon_rows_q8_0(const float *src, float *dst, size_t rows, size_t K)
     }
 }
 
-/* Sequential burst-read C tile unpacker (avoids strided reads on write-combine mmap!) */
-static void unpack_c_tiles_fast(const float *raw_cached, size_t n_groups, size_t nrb,
-                                size_t ns, size_t valid_rows, size_t logical_N, float *out) {
+/* Direct L2-group C unpacker: streams each complete `(max_rb * ns * 768 B)` group (<= 64.5 KiB)
+ * in ONE unbroken 64-B AXI4 burst from uncached `/dev/aipu` memory into stack `grp_buf`,
+ * then scatters from L1/L2 cache straight into `out` (zero heap staging!). */
+static void unpack_c_tiles_direct(const float *raw_uncached, size_t n_groups, size_t nrb,
+                                  size_t ns, size_t valid_rows, size_t logical_N, float *out) {
+    float grp_buf[NPU_DENSE_MAX_NRB * 3u * 192u];
+    const size_t active_nrb = (valid_rows + 11u) / 12u;
+    const size_t max_rb = active_nrb < nrb ? active_nrb : nrb;
+    const size_t copy_bytes = max_rb * ns * 768u;
     for (size_t g = 0; g < n_groups; g++) {
-        for (size_t rb = 0; rb < nrb; rb++) {
+        const float *g_src = raw_uncached + g * nrb * ns * 192u;
+        fast_copy_from_uncached(grp_buf, g_src, copy_bytes);
+        for (size_t rb = 0; rb < max_rb; rb++) {
             for (size_t s = 0; s < ns; s++) {
-                const float *tile_base = raw_cached + (((g * nrb + rb) * ns + s) * 192u);
+                const float *strip = grp_buf + (rb * ns + s) * 192u;
                 for (size_t i = 0; i < 3u; i++) {
                     for (size_t j = 0; j < 4u; j++) {
                         const size_t col = (g * ns + s) * 16u + j * 4u;
@@ -700,7 +708,7 @@ static void unpack_c_tiles_fast(const float *raw_cached, size_t n_groups, size_t
                         for (size_t r = 0; r < 4u; r++) {
                             size_t row = rb * 12u + i * 4u + r;
                             if (row >= valid_rows) continue;
-                            const float *src4 = tile_base + ((i * 4u + j) * 4u + r) * 4u;
+                            const float *src4 = strip + ((i * 4u + j) * 4u + r) * 4u;
                             memcpy(out + row * logical_N + col, src4, n_copy * sizeof(float));
                         }
                     }
@@ -1028,6 +1036,48 @@ static int run_q4m_down_arena(prefill_ctx *ctx, const uint32_t b_heads[4]) {
  * 5. Routed MoE & Resident Dense Q8_0 NPU Execution + Persistent Worker Thread
  * ============================================================================ */
 
+/* Pack gathered row pointers `row_ptrs[0..rows-1]` directly into A DMA slice layout (zero gu_inputs memcpy!) */
+static void pack_a_slices_ptrs(const float *const *row_ptrs, size_t rows, size_t K,
+                               int use_q8k_recon, uint16_t *packed_base, size_t head) {
+    float recon_buf[24 * 2048];
+    const float *eff_ptrs[24];
+    for (size_t r = 0; r < rows; r++) {
+        if (use_q8k_recon) {
+            recon_rows_q8k(row_ptrs[r], recon_buf + r * K, 1u, K);
+            eff_ptrs[r] = recon_buf + r * K;
+        } else {
+            eff_ptrs[r] = row_ptrs[r];
+        }
+    }
+    const size_t rb = 2u, ks = 32u, nslices = K / 128u;
+    uint16_t *dst = packed_base + head * nslices * rb * ks * 48u;
+    for (size_t slice = 0; slice < nslices; slice++) {
+        const size_t k_base = slice * 128u;
+        for (size_t rblk = 0; rblk < rb; rblk++) {
+            const size_t row_base = rblk * 12u;
+            for (size_t kk = 0; kk < ks; kk++) {
+                const size_t k_off = k_base + kk * 4u;
+                for (size_t r = 0; r < 12u; r++) {
+                    size_t row = row_base + r;
+                    if (row < rows) {
+                        const float *src = eff_ptrs[row] + k_off;
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+                        float16x4_t h4 = vcvt_f16_f32(vld1q_f32(src));
+                        vst1_u16(dst, vreinterpret_u16_f16(h4));
+#else
+                        for (size_t k = 0; k < 4u; k++) dst[k] = q4k_f32_to_f16(src[k]);
+#endif
+                    } else {
+                        uint64_t z = 0;
+                        memcpy(dst, &z, 8u);
+                    }
+                    dst += 4u;
+                }
+            }
+        }
+    }
+}
+
 static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
                                      const float *input, size_t n_rows,
                                      const npu_moe_tile *tiles, size_t n_tiles,
@@ -1048,12 +1098,10 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
 
     const size_t raw_gu   = (2048u * 512u / 256u) * 84u;
     const size_t raw_down = (512u * 2048u / 256u) * 144u;
-    float *gu_inputs = ctx->gu_inputs_scratch;
     float *gate_out  = ctx->gate_out_scratch;
     float *up_out    = ctx->up_out_scratch;
     float *activated = ctx->act_scratch;
     float *down_out  = ctx->down_out_scratch;
-    float *c_host    = ctx->c_host_scratch;
 
     for (size_t gbase = 0; gbase < n_tiles; gbase += 4u) {
         int expert_ids[4], arena_slots[4], counts[4];
@@ -1067,25 +1115,23 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
                 arena_slots[h] = tl->arena_slot;
                 if (arena_slots[h] < 0) all_in_arena = 0;
                 counts[h] = tl->count;
-                float *h_in = gu_inputs + (size_t) h * 24u * 2048u;
+                const float *row_ptrs[24];
                 for (int r = 0; r < counts[h]; r++) {
-                    const float *src_row = input + (size_t) tl->rows[r] * 2048u;
-                    if (use_q8k_recon) {
-                        recon_rows_q8k(src_row, h_in + (size_t) r * 2048u, 1u, 2048u);
-                    } else {
-                        memcpy(h_in + (size_t) r * 2048u, src_row, 2048u * sizeof(float));
-                    }
+                    row_ptrs[r] = input + (size_t) tl->rows[r] * 2048u;
                 }
-                pack_a_slices_f32_fast(h_in, (size_t) counts[h], 2048u,
-                                       (uint16_t *) ctx->a_gu_buf.va, (size_t) h);
+                pack_a_slices_ptrs(row_ptrs, (size_t) counts[h], 2048u, use_q8k_recon,
+                                   (uint16_t *) ctx->a_gu_buf.va, (size_t) h);
             } else {
                 expert_ids[h] = expert_ids[0];
                 arena_slots[h] = arena_slots[0];
                 counts[h] = 0;
-                pack_a_slices_f32_fast(gu_inputs, 0u, 2048u,
-                                       (uint16_t *) ctx->a_gu_buf.va, (size_t) h);
+                pack_a_slices_ptrs(NULL, 0u, 2048u, 0,
+                                   (uint16_t *) ctx->a_gu_buf.va, (size_t) h);
             }
         }
+
+        const float *c_gu_va = (const float *) ctx->c_gu_buf.va;
+        const float *c_dn_va = (const float *) ctx->c_buf.va;
 
         if (all_in_arena) {
             uint32_t g_addrs[4], u_addrs[4], d_addrs[4];
@@ -1097,22 +1143,20 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
             }
             if (run_q2k_gu_arena(ctx, g_addrs) != 0) return -1;
             ctx->completed_gate_jobs++; ctx->completed_jobs++;
-            fast_copy_from_uncached(c_host, ctx->c_gu_buf.va, NPU_F16_C_BYTES);
             for (size_t h = 0; h < active_heads; h++) {
-                unpack_c_tiles_fast(c_host + h * (NPU_F16_C_BYTES / 16u),
-                                    NPU_F16_NGROUPS, 2u, NPU_F16_NS,
-                                    (size_t) counts[h], 512u,
-                                    gate_out + h * 24u * 512u);
+                unpack_c_tiles_direct(c_gu_va + h * (NPU_F16_C_BYTES / 16u),
+                                      NPU_F16_NGROUPS, 2u, NPU_F16_NS,
+                                      (size_t) counts[h], 512u,
+                                      gate_out + h * 24u * 512u);
             }
 
             if (run_q2k_gu_arena(ctx, u_addrs) != 0) return -1;
             ctx->completed_up_jobs++; ctx->completed_jobs++;
-            fast_copy_from_uncached(c_host, ctx->c_gu_buf.va, NPU_F16_C_BYTES);
             for (size_t h = 0; h < active_heads; h++) {
-                unpack_c_tiles_fast(c_host + h * (NPU_F16_C_BYTES / 16u),
-                                    NPU_F16_NGROUPS, 2u, NPU_F16_NS,
-                                    (size_t) counts[h], 512u,
-                                    up_out + h * 24u * 512u);
+                unpack_c_tiles_direct(c_gu_va + h * (NPU_F16_C_BYTES / 16u),
+                                      NPU_F16_NGROUPS, 2u, NPU_F16_NS,
+                                      (size_t) counts[h], 512u,
+                                      up_out + h * 24u * 512u);
             }
 
             for (int h = 0; h < 4; h++) {
@@ -1148,12 +1192,11 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
                 return -1;
             }
             ctx->completed_gate_jobs++; ctx->completed_jobs++;
-            memcpy(c_host, ctx->c_gu_buf.va, NPU_F16_C_BYTES);
             for (size_t h = 0; h < active_heads; h++) {
-                unpack_c_tiles_fast(c_host + h * (NPU_F16_C_BYTES / 16u),
-                                    NPU_F16_NGROUPS, 2u, NPU_F16_NS,
-                                    (size_t) counts[h], 512u,
-                                    gate_out + h * 24u * 512u);
+                unpack_c_tiles_direct(c_gu_va + h * (NPU_F16_C_BYTES / 16u),
+                                      NPU_F16_NGROUPS, 2u, NPU_F16_NS,
+                                      (size_t) counts[h], 512u,
+                                      gate_out + h * 24u * 512u);
             }
 
             if (prefill_stage_q2k_experts_layer(ctx, layer_idx, up_exps_q2k,
@@ -1162,12 +1205,11 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
                 return -1;
             }
             ctx->completed_up_jobs++; ctx->completed_jobs++;
-            memcpy(c_host, ctx->c_gu_buf.va, NPU_F16_C_BYTES);
             for (size_t h = 0; h < active_heads; h++) {
-                unpack_c_tiles_fast(c_host + h * (NPU_F16_C_BYTES / 16u),
-                                    NPU_F16_NGROUPS, 2u, NPU_F16_NS,
-                                    (size_t) counts[h], 512u,
-                                    up_out + h * 24u * 512u);
+                unpack_c_tiles_direct(c_gu_va + h * (NPU_F16_C_BYTES / 16u),
+                                      NPU_F16_NGROUPS, 2u, NPU_F16_NS,
+                                      (size_t) counts[h], 512u,
+                                      up_out + h * 24u * 512u);
             }
 
             for (int h = 0; h < 4; h++) {
@@ -1201,12 +1243,11 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
             }
             ctx->completed_down_jobs++; ctx->completed_jobs++;
         }
-        fast_copy_from_uncached(c_host, ctx->c_buf.va, NPU_Q4M_DOWN_C_BYTES);
         for (size_t h = 0; h < active_heads; h++) {
-            unpack_c_tiles_fast(c_host + h * (NPU_Q4M_DOWN_C_BYTES / 16u),
-                                43u, 2u, NPU_Q4M_DOWN_NS,
-                                (size_t) counts[h], 2048u,
-                                down_out + h * 24u * 2048u);
+            unpack_c_tiles_direct(c_dn_va + h * (NPU_Q4M_DOWN_C_BYTES / 16u),
+                                  43u, 2u, NPU_Q4M_DOWN_NS,
+                                  (size_t) counts[h], 2048u,
+                                  down_out + h * 24u * 2048u);
         }
 
         for (size_t h = 0; h < active_heads; h++) {
@@ -1361,14 +1402,12 @@ static int run_dense_q8_0_prepared(prefill_ctx *ctx, int slot_id,
 
     const size_t ng_total = (N + 47u) / 48u;
     float *a_recon = ctx->dense_a_scratch; /* NPU_DENSE_MAX_ROWS * NPU_DENSE_MAX_K floats */
-    float *c_host  = ctx->c_host_scratch;  /* NPU_DENSE_C_BYTES */
 
     size_t r0 = 0;
     while (r0 < M) {
         size_t rem = M - r0;
         size_t chunk_m = rem;
         if (chunk_m > NPU_DENSE_MAX_ROWS) {
-            /* Balance multi-launch splits into even 24-row multiples <= 336 rows */
             size_t half_even = (((rem + 1u) / 2u + 23u) / 24u) * 24u;
             chunk_m = (half_even <= NPU_DENSE_MAX_ROWS) ? half_even : NPU_DENSE_MAX_ROWS;
         }
@@ -1405,20 +1444,20 @@ static int run_dense_q8_0_prepared(prefill_ctx *ctx, int slot_id,
         ctx->completed_jobs++;
 
         float *c_dst = C + r0 * N;
-        if (allow_omp && ng_total >= 16u) {
+        const size_t active_nrb = (chunk_m + 11u) / 12u;
+        const size_t max_rb = active_nrb < (size_t) nrb ? active_nrb : (size_t) nrb;
+        if (allow_omp && ng_total >= 8u) {
             int bad = 0;
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(8) schedule(static) reduction(|:bad) if (!omp_in_parallel())
 #endif
             for (size_t g = 0; g < ng_total; g++) {
-                size_t grp_bytes = (size_t) nrb * 2304u;
-                float *g_host = c_host + g * (grp_bytes / sizeof(float));
-                fast_copy_from_uncached(g_host,
-                                        (const uint8_t *) ctx->c_dense_buf.va + g * grp_bytes,
-                                        grp_bytes);
-                for (size_t rb = 0; rb < (size_t) nrb; rb++) {
+                float grp_buf[NPU_DENSE_MAX_NRB * 3u * 192u];
+                const uint8_t *g_src = (const uint8_t *) ctx->c_dense_buf.va + g * (size_t) nrb * 2304u;
+                fast_copy_from_uncached(grp_buf, g_src, max_rb * 2304u);
+                for (size_t rb = 0; rb < max_rb; rb++) {
                     for (size_t s = 0; s < 3u; s++) {
-                        const float *tile_base = g_host + (rb * 3u + s) * 192u;
+                        const float *strip = grp_buf + (rb * 3u + s) * 192u;
                         for (size_t i = 0; i < 3u; i++) {
                             for (size_t j = 0; j < 4u; j++) {
                                 size_t col = (g * 3u + s) * 16u + j * 4u;
@@ -1427,7 +1466,7 @@ static int run_dense_q8_0_prepared(prefill_ctx *ctx, int slot_id,
                                 for (size_t r = 0; r < 4u; r++) {
                                     size_t row = rb * 12u + i * 4u + r;
                                     if (row >= chunk_m) continue;
-                                    const float *src4 = tile_base + ((i * 4u + j) * 4u + r) * 4u;
+                                    const float *src4 = strip + ((i * 4u + j) * 4u + r) * 4u;
                                     for (size_t k = 0; k < n_copy; k++) {
                                         if (!isfinite(src4[k])) bad = 1;
                                         c_dst[row * N + col + k] = src4[k];
@@ -1440,8 +1479,8 @@ static int run_dense_q8_0_prepared(prefill_ctx *ctx, int slot_id,
             }
             if (bad) { errno = EDOM; return -1; }
         } else {
-            fast_copy_from_uncached(c_host, ctx->c_dense_buf.va, plan.c_need_bytes);
-            unpack_c_tiles_fast(c_host, ng_total, (size_t) nrb, 3u, chunk_m, N, c_dst);
+            unpack_c_tiles_direct((const float *) ctx->c_dense_buf.va,
+                                  ng_total, (size_t) nrb, 3u, chunk_m, N, c_dst);
             for (size_t i = 0; i < chunk_m * N; i++) {
                 if (!isfinite(c_dst[i])) { errno = EDOM; return -1; }
             }
@@ -1607,17 +1646,15 @@ int prefill_init(prefill_ctx *ctx, zhouyi_dev *dev, int layer_idx, const char *a
     }
 
     /* Allocate persistent host staging scratch (max of MoE 4*24*2048 and Dense 24*4096 / C 1.18 MB) */
-    ctx->gu_inputs_scratch    = malloc(4u * 24u * 2048u * sizeof(float));
     ctx->gate_out_scratch     = malloc(4u * 24u * 512u  * sizeof(float));
     ctx->up_out_scratch       = malloc(4u * 24u * 512u  * sizeof(float));
     ctx->act_scratch          = malloc(4u * 24u * 512u  * sizeof(float));
     ctx->down_out_scratch     = malloc(4u * 24u * 2048u * sizeof(float));
     ctx->dense_a_scratch      = malloc(NPU_DENSE_MAX_ROWS * NPU_DENSE_MAX_K * sizeof(float));
-    ctx->c_host_scratch       = malloc(NPU_DENSE_C_BYTES);
     ctx->bundle_stage_scratch = malloc(NPU_BUNDLE_RAW_BYTES);
-    if (!ctx->gu_inputs_scratch || !ctx->gate_out_scratch || !ctx->up_out_scratch ||
+    if (!ctx->gate_out_scratch || !ctx->up_out_scratch ||
         !ctx->act_scratch || !ctx->down_out_scratch || !ctx->dense_a_scratch ||
-        !ctx->c_host_scratch || !ctx->bundle_stage_scratch) {
+        !ctx->bundle_stage_scratch) {
         prefill_cleanup(ctx);
         return -1;
     }
@@ -1675,13 +1712,11 @@ void prefill_cleanup(prefill_ctx *ctx) {
         free(ctx->panels[i].bytes);
         memset(&ctx->panels[i], 0, sizeof(ctx->panels[i]));
     }
-    free(ctx->gu_inputs_scratch);    ctx->gu_inputs_scratch    = NULL;
     free(ctx->gate_out_scratch);     ctx->gate_out_scratch     = NULL;
     free(ctx->up_out_scratch);       ctx->up_out_scratch       = NULL;
     free(ctx->act_scratch);          ctx->act_scratch          = NULL;
     free(ctx->down_out_scratch);     ctx->down_out_scratch     = NULL;
     free(ctx->dense_a_scratch);      ctx->dense_a_scratch      = NULL;
-    free(ctx->c_host_scratch);       ctx->c_host_scratch       = NULL;
     free(ctx->bundle_stage_scratch); ctx->bundle_stage_scratch = NULL;
     ctx->panel_bytes = 0;
     ctx->ready = 0;
