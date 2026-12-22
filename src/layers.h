@@ -232,6 +232,7 @@ typedef struct {
     float   *scratch_iq;
     float   *scratch_ik;
     float   *scratch_attnflat;
+    float   *scratch_part_acc;
     uint8_t *scratch_keep;
     int     *scratch_sel;
 } attention_ctx;

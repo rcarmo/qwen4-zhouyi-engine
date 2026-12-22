@@ -1,0 +1,59 @@
+# Prefix Caching, CoW State Arenas & Speculative Decoding
+
+This document covers the Copy-on-Write (CoW) recurrent state arena, multi-offset in-pass checkpoint export (`vllm#75424`), reasoning-aware eviction (`vllm#75697`), Ranked Adaptive N-Gram + `MTP2` speculation, and the `DFlash2` roofline comparison.
+
+---
+
+## 1. Refcounted 2 MiB Copy-on-Write (CoW) Recurrent Slabs (`src/layers.{h,c}`)
+
+Each of Qwen4's 30 Gated Delta-Net blocks maintains a `[32, 128, 128]` FP32 recurrent state (`2 MiB` per block, `60 MiB` across all 30 blocks).
+- Instead of copying `60 MiB` on every speculative verification step or prefix checkpoint, `qwen4_recurrent_state` manages a pool of lazily allocated 2 MiB slabs (`slabs[40]`, `refcnt[40]`).
+- Saving a checkpoint (`ssm_cow_snap_retain`) or restoring a checkpoint (`ssm_cow_restore_from_snap`) is an **$O(1)$ integer refcount update (`0 B` `memcpy`, `~2 us`)**.
+- During `ssm_run_multi_ex()`, if `refcnt[active_slab] == 1`, the recurrence updates the slab in-place in L1 registers; if `refcnt > 1`, `gdn_scale_dot_cow_128()` streams from the shared read-only slab into a freshly claimed slab in the same pass without a separate copy.
+
+---
+
+## 2. Multi-Offset In-Pass Export & Non-Destructive Branched KV (`vllm#75424`)
+
+Adapted from [`vllm-project/vllm#75424`](https://github.com/vllm-project/vllm/pull/75424):
+1. **Unsplit Multi-Offset In-Pass Checkpoint Export:**
+   - Splitting prefill into small chunks to capture intermediate checkpoints starves the Zhouyi NPU's `336`-row dense and `24`-row MoE kernels.
+   - Instead, `qwen4_session_generate()` runs wide unsplit `1,344`-token NPU chunks and passes ascending intra-chunk offsets `snap_indices[]` into `forward_pass_run_{greedy_}multi_ex()` (`ple_run_multi_ex()` + `ssm_run_multi_ex()`), exporting in **one pass**:
+     - Every `256`-token full-block boundary (`QWEN4_CHECKPOINT_STRIDE`),
+     - A `64`-token prefix-match-unit fallback (`(n_prompt - 16) & ~63`, `QWEN4_PREFIX_MATCH_UNIT`) strictly before trailing prompt/template edits, and
+     - The fine-grained `n_prompt - 1` prompt state (`1`-token exact replay).
+2. **Lazy Divergent-Tail QSA + MTP KV Preservation (`A -> Sibling B -> Replay A -> Replay B`):**
+   - While a checkpoint `C` lies on the active live KV trunk (`in_live_kv == 1`), it stores **`0 B`** of QSA/MTP KV.
+   - When a sibling request `B` branches at `cut_pos < C->pos`, `session_preserve_divergent_kv_above()` lazily packs **only** `C`'s divergent suffix `[cut_pos & ~3 .. C->pos)` (`~50.9 KiB/token` across 10 trunk + 1 MTP QSA layers) into `C->kv_tail_blob` instead of invalidating `C`.
+   - On a 1,359-token `AGENTS.md` Q&A test (`A -> Sibling B -> Replay A -> Replay B`):
+     - Sibling `B` hits `cached_tokens = 1,280` (**`3.40 s` vs `38.29 s` = `11.3x` faster TTFT**),
+     - Replay `A` hits `cached_tokens = 1,358` (**`152.4 ms` = `251x` faster TTFT**; `A`'s fine state survived `B`),
+     - Replay `B` hits `cached_tokens = 1,361` (**`127.2 ms` = `301x` faster TTFT**), with **100% bit-exact greedy token parity** verified in `make check-shards` under ASan+UBSan.
+
+---
+
+## 3. Reasoning-Aware Eviction & Tool-Loop Lineage (`vllm#75697`)
+
+Adapted from [`vllm-project/vllm#75697`](https://github.com/vllm-project/vllm/pull/75697):
+- Chat templates with `preserve_thinking: false` (including Pi's `zhouyi-qwen4` provider config) retain `<think>...</think>` *within* an active tool loop (`i > last_user_idx`), then **strip** all prior `<think>...</think>` blocks when the next `user` turn arrives.
+- Pure LRU eviction ages out the tool loop's initial prompt state during multi-step reasoning/tool calls while keeping final-answer `<think>` output states that can never be matched again.
+- `qwen4_session` tracks continuation lineage (`lineage_base_slot`, `lineage_prev_out_slot`, `lineage_full_tokens`) and inspects the last 8 generated tokens (`_TOOL_CALL_END_WINDOW = 8`) for `</tool_call>`:
+  - **`ALWAYS` / `AUTO`:** refreshes the request's prompt state at finish (`priority = 1`) and keeps output state in normal LRU (`priority = 1`).
+  - **`NEVER`:** refreshes prompt state (`priority = 1`) and deprioritizes output state (`priority = 0`, evicted first).
+  - **`WITHIN_TOOL_LOOP` (auto-selected when `preserve_thinking: false`):** pins & refreshes `lineage_base_slot` (`priority = 2`); on a tool call, keeps the tool-call output state in normal LRU (`priority = 1`) for the upcoming `role: "tool"` turn; on a final answer, deprioritizes (`priority = 0`) intermediate prompt, prior tool-call output, and final-answer output states so the next user message resumes directly from `lineage_base_slot` (**`13.4x` faster Turn-2 TTFT** on 1.4K-token Q&A).
+
+---
+
+## 4. Speculative Decoding: Ranked Adaptive N-Gram + `MTP2` vs `DFlash2`
+
+1. **Ranked Adaptive N-Gram (`size_n = 6, size_m = 127`):**
+   - Scans up to 16 recent suffix matches within 4,096 tokens, ranking candidates by longest backwards context match (up to 128 tokens) and adapting width across `{8, 12, 31, 63, 127}` based on measured verify throughput (`<50%` accept yields one round to MTP).
+2. **2-Bit Rescored `MTP2` (`blk.40` + `output_q2h`) & KV-Only Catchup:**
+   - Shares trunk `token_embd.weight` and `output.weight` `mmap` pages (`-1.08 GiB` RAM).
+   - `q2h_pack_from_q8_0()` compresses `output.weight` (`540 MiB` `Q8_0`) to a `151.5 MiB` 2-bit coarse head (`3.57x` smaller) and rescores the top-256 shortlist against exact `Q8_0` (`matmul_q2h_rescore_q8_0()`), cutting MTP draft time to `~8.5 ms` with identical acceptance.
+   - Chains a 2nd MTP draft token (`mtp_draft_max = 2`) only when step-0 top-10 confidence `>= 0.75` (`QWEN4_MTP_CHAIN_PMIN`).
+   - Partial accepts use matmul-free `forward_pass_fast_forward_accepted()` (`tail_replays = 0`).
+3. **Why `MTP2` Beats `Qwen4-35B-A3B-Dflash2` on CIX P1 (`43 GB/s` LPDDR5):**
+   - `DFlash2` (`395M` dense parameters, `412 MiB` `Q8_0` + `244 MiB` selector across 5 GQA+conv layers tapping blocks `[19, 23, 27, 31, 35]`) verifies `T = 8` parallel tokens per step.
+   - On a 256-expert Top-8 MoE over `43 GB/s` LPDDR5, each extra verify row activates ~5–6 distinct experts/layer (`+25.8 ms/row`: measured `T = 1` `87.7 ms`, `T = 2` `113.7 ms`, `T = 3` `139.4 ms`, `T = 7` `264.9 ms`, `T = 8` $\approx$ `292 ms`).
+   - Even assuming RadixArk's unpublished `sglang-day0-qwen4` tap and GB300 acceptance lengths (`AL = 3.01` MT-Bench, `4.66` pooled), `T = 8` (`~310 ms`/step) yields `9.7–15.0 tok/s` vs **`15.07–17.80 tok/s`** for `MTP2` + Ranked N-Gram, while reading `6x` more drafter body weights (`412 MiB` vs `68 MiB`) and losing `blk.40`'s terminal-layer `16 MiB` KV-only prefill shortcut.

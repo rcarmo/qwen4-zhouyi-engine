@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B Zhouyi Engine — Implementation Checklist
 
-**Single authoritative tracker.** Read [`AGENTS.md`](AGENTS.md) for operating rules and [`ARCHITECTURE.md`](ARCHITECTURE.md) for the consolidated code map, exact `qwen4exp` math, and Zhouyi v3 NPU launch spec.
+**Single authoritative tracker.** Read [`AGENTS.md`](AGENTS.md) for operating rules and [`docs/architecture.md`](docs/architecture.md) (plus [`docs/`](docs/)) for the consolidated code map, exact `qwen4exp` math, Zhouyi v3 NPU kernels, prefix caching, benchmarks, and Pi provider setup.
 
 **Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. All `A1–A3`, `B1–B2`, `C1–C3`, `D1–D3`, and `E2–E4` checklist gates are now implemented and verified.
 
@@ -121,8 +121,8 @@
 - [x] **Reasoning-aware prefix-cache eviction & tool-loop lineage (`vllm#75697`)**
   - Source: `https://github.com/vllm-project/vllm/pull/75697`
   - Status: adapted in `src/speculative.{h,c}`, `tools/engine_server.c`, and `tools/check_cpu.c` (`qwen4_reasoning_reuse`: `ALWAYS`/`WITHIN_TOOL_LOOP`/`NEVER`, `_TOOL_CALL_END_WINDOW = 8`, `preserve_thinking`, `tool_call_end_token_ids`; `13.4x` faster Turn-2 TTFT under `preserve_thinking: false`)
-- [x] **Dynamic host topology, ISA, and RAM auto-discovery (`src/hw_caps.h`, `Makefile`)**
-  - Status: complete (zero hardcoded CPU IDs, `num_threads(8)`, or fixed RAM caps; `.gitattributes` sets Linguist language to C)
+- [x] **Dynamic host topology, ISA, RAM auto-discovery & local Pi provider (`src/hw_caps.h`, `tools/engine_server.c`, `docs/pi-provider.md`)**
+  - Status: complete (zero hardcoded CPU IDs, `num_threads(8)`, or fixed RAM caps; persistent OpenMP inference worker thread, tool-call ID native token-stream replay, register-tiled 8-head QSA + `O(N)` quickselect Indexer boosting 3K-context `pi` tool-loop decode by `+19–30%` to `11.2–15.4 tok/s`; `.gitattributes` sets Linguist language to C)
 - [ ] **`Qwen4-35B-A3B-Dflash2` 5-layer parallel block drafter**
   - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-dflash2-20261208.md`, `/home/me/models/Qwen4-35B-A3B-Dflash2/`
   - Status: rejected after roofline & hardware audit (`412 MiB` dense 5-layer drafter vs `68 MiB` sparse `blk.40`; `+25.8 ms`/row MoE unsharing makes `T=8` `~292 ms`, yielding `6.9–13.0 tok/s` on measured taps and `9.7–15.0 tok/s` even at GB300 `AL`, while forfeiting `blk.40`'s `16 MiB` KV-only prefill catchup)
@@ -156,12 +156,12 @@ Engine source & vendored Llama Web UI SHA-256s (22 Dec 2026):
 ```text
 179eef9824d78f8f293b1b08de45627dea4408d8ea1a29d3386255ae02af9687  src/zhouyi_tec.c
 1c40476226dcc154322dfe3c72d8aa868d8c46ff551ee3732c552f303f966c7d  src/engine.c
-b900f420310c46ee3da591182d748aefb1cc6e47cb3051db0fb0996ec949ee84  src/layers.c
+f9cacc6f01f17c0ad24785561d190737d9581abc1028a3e0e4bf49c89dec997f  src/layers.c
 1141907fb051e362f2a94921bf18bdde15330803b997773123a4db02976e585f  src/npu_prefill.c
 7f9de087503ef68c66884a653287b11954fc160d59325d04b84e57d13f41e1e1  src/quant.c
 10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/quant_sve.c
 74711cfbfccf9fc5b5de94ba47e5de802bead24137bd822e0e37db4f4a1c363c  src/speculative.c
-d1ba025cd96219b8ce75ddc37cc1f15fdbb520fcc2374826c28d2a9ce6c2440e  tools/engine_server.c
+c3bb7cb7798e6895bd69c4d5d59974751a0a4166d1472328066b3249227dc3ac  tools/engine_server.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
 d241c307c10b742605ed4f7e9e0cb3b1a133b74e41a951c8fde4586e138a94f4  webui/build.json
 ```

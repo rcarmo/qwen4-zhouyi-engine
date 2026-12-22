@@ -1,0 +1,100 @@
+# Using `engine_server` as a Local Pi Provider
+
+`engine_server` implements the OpenAI Chat Completions streaming API (`/v1/chat/completions`), Qwen4 XML tool-call parsing (`read`, `bash`, `edit`, `write`), `<think>` $\to$ `reasoning_content` splitting, native tool-call ID token-stream replay, and `preserve_thinking: false` reasoning-aware prefix caching (`vllm#75697`).
+
+---
+
+## 1. Start `engine_server`
+
+```bash
+BUILD=$(make -s -f Makefile <<< $'print:\n\t@echo $(BUILD)' print 2>/dev/null || echo /tmp/llama-cpp/build/zhouyi-engine)
+
+"$BUILD/engine_server" \
+  --host 0.0.0.0 --port 9932 \
+  --npu \
+  --mtp-model /home/me/models/Qwen4-35B-A3B/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  /home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf \
+  /home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf \
+  /home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
+```
+
+---
+
+## 2. Configure `~/.pi/agent/models.json`
+
+Add the `zhouyi-qwen4` provider entry under `"providers"` in `~/.pi/agent/models.json`:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "zhouyi-qwen4": {
+      "name": "Zhouyi Qwen4 Engine (CIX P1 NPU + SVE2)",
+      "baseUrl": "http://127.0.0.1:9932/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": true,
+        "supportsUsageInStreaming": true,
+        "supportsFinishReason": true,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "chat-template",
+        "thinkingTokenBudgetField": "thinking_budget_tokens",
+        "chatTemplateKwargs": {
+          "enable_thinking": { "$var": "thinking.enabled" },
+          "reasoning_effort": { "$var": "thinking.effort" },
+          "preserve_thinking": false
+        }
+      },
+      "models": [
+        {
+          "id": "qwen4-35b-a3b",
+          "name": "Qwen4 35B-A3B Q2_K + MTP2 (Zhouyi NPU, CIX P1)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh"
+          },
+          "input": ["text"],
+          "contextWindow": 32768,
+          "maxTokens": 8192,
+          "promptCache": { "short": 300, "long": 3600 },
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    }
+  }
+}
+```
+
+---
+
+## 3. Run Interactive or Headless Pi Sessions
+
+```bash
+# Interactive TUI session (use /model and /thinking to switch effort levels)
+pi --model zhouyi-qwen4/qwen4-35b-a3b:low
+
+# Non-interactive agentic run + multi-turn continuation (-c)
+pi -p --model zhouyi-qwen4/qwen4-35b-a3b:low \
+  "Read hello.c, fix the bug in add() using edit, and verify with gcc."
+pi -p -c --model zhouyi-qwen4/qwen4-35b-a3b:low \
+  "Now add multiply(int a, int b) and verify output."
+```
+
+---
+
+## 4. How Pi Agentic Prefix Caching Works Under the Hood
+
+1. **Exact Tool-Call Token-ID Replay (`REPLY_CACHE_SLOTS = 64`):**
+   - OpenAI clients trim whitespace-only assistant `content` to `null` and `JSON.stringify()` tool arguments on replay, which would normally alter 1–3 BPE tokens around `<tool_call>` and miss the recurrent GDN output checkpoint.
+   - `engine_server` tags every tool-call response with a deterministic ID (`call_chatcmpl-<seq>_0`) and caches the exact generated token IDs, so subsequent `role: "tool"` turns hit **99.2–99.5% of the prompt (`eval = 14–23` new tokens in `0.65–1.16 s` at `3,000` context)**.
+2. **Reasoning-Aware Tool-Loop Pinning (`preserve_thinking: false`):**
+   - Within an active tool loop (`read` $\to$ `edit` $\to$ `bash` $\to$ final answer), `<think>` blocks stay intact and resume from each tool-call output state (`12.3–13.8 tok/s` decode).
+   - When the next user message arrives (`pi -c`), prior `<think>` blocks are dropped and the session resumes directly from the pinned tool-loop base checkpoint (`91.8%+` cached tokens).

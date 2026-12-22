@@ -59,11 +59,13 @@
 #define MAX_STOP_SEQS         8
 #define MAX_STOP_LEN          128
 #define MAX_TOOL_CALLS        16
-#define REPLY_CACHE_SLOTS     16
+#define REPLY_CACHE_SLOTS     64
 
 typedef struct {
     int    valid;
     int    includes_think_end;
+    int    has_tools;
+    char   first_tool_id[80];
     char  *content;
     size_t content_len;
     char  *reasoning;
@@ -700,17 +702,47 @@ static void append_assistant_tool_call(tok_vec *tv, const qwen_tokenizer *tok,
     tv_push_id(tv, sp->id_tool_end);
 }
 
+static void trim_span(const char *s, size_t n, const char **out_s, size_t *out_n) {
+    size_t a = 0, b = n;
+    while (a < b && (s[a] == ' ' || s[a] == '\n' || s[a] == '\r' || s[a] == '\t')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\n' || s[b - 1] == '\r' || s[b - 1] == '\t')) b--;
+    *out_s = s + a;
+    *out_n = b - a;
+}
+
 static const assistant_reply_entry *lookup_reply_cache(
         const assistant_reply_entry cache[REPLY_CACHE_SLOTS],
+        int has_tcalls, const char *first_tool_id, int keep_turn_think,
         const char *content, size_t content_len,
         const char *reasoning, size_t reasoning_len) {
     if (!cache) return NULL;
+    if (has_tcalls) {
+        if (!first_tool_id || !first_tool_id[0]) return NULL;
+        for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
+            const assistant_reply_entry *e = &cache[i];
+            if (!e->valid || !e->has_tools) continue;
+            if (strcmp(e->first_tool_id, first_tool_id) != 0) continue;
+            if (!keep_turn_think && e->reasoning_len > 0) return NULL;
+            return e;
+        }
+        return NULL;
+    }
+    const char *tc = NULL, *tr = NULL;
+    size_t tcl = 0, trl = 0;
+    trim_span(content, content_len, &tc, &tcl);
+    trim_span(reasoning, reasoning_len, &tr, &trl);
+
     for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
         const assistant_reply_entry *e = &cache[i];
-        if (!e->valid) continue;
-        if (e->content_len != content_len || e->reasoning_len != reasoning_len) continue;
-        if (content_len > 0 && memcmp(e->content, content, content_len) != 0) continue;
-        if (reasoning_len > 0 && memcmp(e->reasoning, reasoning, reasoning_len) != 0) continue;
+        if (!e->valid || e->has_tools) continue;
+        if (!keep_turn_think && e->reasoning_len > 0) continue;
+        const char *ec = NULL, *er = NULL;
+        size_t ecl = 0, erl = 0;
+        trim_span(e->content, e->content_len, &ec, &ecl);
+        trim_span(e->reasoning, e->reasoning_len, &er, &erl);
+        if (ecl != tcl || (keep_turn_think && erl != trl)) continue;
+        if (tcl > 0 && memcmp(ec, tc, tcl) != 0) continue;
+        if (keep_turn_think && trl > 0 && memcmp(er, tr, trl) != 0) continue;
         return e;
     }
     return NULL;
@@ -818,11 +850,12 @@ static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids
 
             const jval *tcalls = jobj_get(m, "tool_calls");
             const int has_tcalls = (tcalls && tcalls->type == J_ARR && tcalls->count > 0);
-            const assistant_reply_entry *cached_rep = !has_tcalls
-                ? lookup_reply_cache(reply_cache,
-                                     cbuf.data ? cbuf.data : "", cbuf.len,
-                                     rbuf.data ? rbuf.data : "", rbuf.len)
-                : NULL;
+            const char *first_tid = (has_tcalls && tcalls->items[0] && tcalls->items[0]->type == J_OBJ)
+                                  ? jobj_str(tcalls->items[0], "id") : NULL;
+            const assistant_reply_entry *cached_rep = lookup_reply_cache(
+                reply_cache, has_tcalls, first_tid, keep_turn_think,
+                cbuf.data ? cbuf.data : "", cbuf.len,
+                rbuf.data ? rbuf.data : "", rbuf.len);
 
             tv_push_id(tv, sp->id_im_start);
             tv_push_text(tv, tok, "assistant\n");
@@ -1399,6 +1432,22 @@ typedef struct {
     int                npu_ready;
 
     pthread_mutex_t    infer_lock;
+    pthread_mutex_t    exec_mu;
+    pthread_cond_t     exec_cv_req;
+    pthread_cond_t     exec_cv_done;
+    pthread_t          exec_thread;
+    int                exec_alive;
+    int                exec_stop;
+    int                exec_pending;
+    int                exec_rc;
+    const int         *exec_prompt_ids;
+    size_t             exec_prompt_len;
+    const qwen4_generate_params *exec_params;
+    int               *exec_out_ids;
+    int                exec_out_cap;
+    qwen4_token_cb     exec_cb;
+    void              *exec_cb_user;
+    qwen4_generate_result *exec_result;
     volatile int       is_processing;
     volatile int       active_workers;
 
@@ -1422,7 +1471,64 @@ typedef struct {
     int                reply_cache_next;
 } server_ctx;
 
+static void *infer_exec_worker_main(void *arg) {
+    server_ctx *srv = (server_ctx *) arg;
+    (void) pin_perf_cores();
+    pthread_mutex_lock(&srv->exec_mu);
+    while (!srv->exec_stop) {
+        while (!srv->exec_pending && !srv->exec_stop) {
+            pthread_cond_wait(&srv->exec_cv_req, &srv->exec_mu);
+        }
+        if (srv->exec_stop) break;
+        pthread_mutex_unlock(&srv->exec_mu);
+
+        int rc = qwen4_session_generate(&srv->session,
+                                        srv->exec_prompt_ids, srv->exec_prompt_len,
+                                        srv->exec_params,
+                                        srv->exec_out_ids, srv->exec_out_cap,
+                                        srv->exec_cb, srv->exec_cb_user,
+                                        srv->exec_result);
+
+        pthread_mutex_lock(&srv->exec_mu);
+        srv->exec_rc = rc;
+        srv->exec_pending = 0;
+        pthread_cond_signal(&srv->exec_cv_done);
+    }
+    pthread_mutex_unlock(&srv->exec_mu);
+    return NULL;
+}
+
+static int server_run_session_generate(server_ctx *srv,
+                                       const int *prompt_ids, size_t prompt_len,
+                                       const qwen4_generate_params *params,
+                                       int *out_ids, int out_cap,
+                                       qwen4_token_cb cb, void *cb_user,
+                                       qwen4_generate_result *result) {
+    if (!srv->exec_alive) {
+        return qwen4_session_generate(&srv->session, prompt_ids, prompt_len,
+                                      params, out_ids, out_cap, cb, cb_user, result);
+    }
+    pthread_mutex_lock(&srv->exec_mu);
+    srv->exec_prompt_ids = prompt_ids;
+    srv->exec_prompt_len = prompt_len;
+    srv->exec_params     = params;
+    srv->exec_out_ids    = out_ids;
+    srv->exec_out_cap    = out_cap;
+    srv->exec_cb         = cb;
+    srv->exec_cb_user    = cb_user;
+    srv->exec_result     = result;
+    srv->exec_pending    = 1;
+    pthread_cond_signal(&srv->exec_cv_req);
+    while (srv->exec_pending) {
+        pthread_cond_wait(&srv->exec_cv_done, &srv->exec_mu);
+    }
+    int rc = srv->exec_rc;
+    pthread_mutex_unlock(&srv->exec_mu);
+    return rc;
+}
+
 static void record_reply_cache(server_ctx *srv, int includes_think_end,
+                               int has_tools, const char *first_tool_id,
                                const char *content, size_t content_len,
                                const char *reasoning, size_t reasoning_len,
                                const int *gen_ids, int n_gen, int eos_id) {
@@ -1453,6 +1559,10 @@ static void record_reply_cache(server_ctx *srv, int includes_think_end,
     if (reasoning_len > 0) memcpy(e->reasoning, reasoning, reasoning_len);
     e->reasoning[reasoning_len] = '\0';
     e->reasoning_len = reasoning_len;
+    e->has_tools = has_tools;
+    if (first_tool_id && first_tool_id[0]) {
+        snprintf(e->first_tool_id, sizeof(e->first_tool_id), "%s", first_tool_id);
+    }
     memcpy(e->body_ids, gen_ids, n_body * sizeof(int));
     e->n_body_ids = n_body;
     e->includes_think_end = includes_think_end;
@@ -1683,11 +1793,15 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
 
     qwen4_generate_result gres;
     int *gen_ids = malloc((size_t) gp.max_tokens * sizeof(int));
-    int gen_rc = gen_ids ? qwen4_session_generate(&srv->session, prompt_tv.ids, prompt_tv.len,
-                                                  &gp, gen_ids, gp.max_tokens,
-                                                  on_server_token, &st, &gres) : -1;
-    if (gen_rc == 0 && is_chat && st.n_tools == 0 && !st.hit_stop_seq && !raw_reasoning_inline) {
-        record_reply_cache(srv, starts_in_think,
+    int gen_rc = gen_ids ? server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
+                                                       &gp, gen_ids, gp.max_tokens,
+                                                       on_server_token, &st, &gres) : -1;
+    if (gen_rc == 0 && is_chat && !st.hit_stop_seq && !raw_reasoning_inline) {
+        char first_tid[80] = "";
+        if (st.n_tools > 0) {
+            snprintf(first_tid, sizeof(first_tid), "call_%s_0", req_id);
+        }
+        record_reply_cache(srv, starts_in_think, st.n_tools > 0, first_tid,
                            st.content_buf.data ? st.content_buf.data : "", st.content_buf.len,
                            st.reasoning_buf.data ? st.reasoning_buf.data : "", st.reasoning_buf.len,
                            gen_ids, gres.generated_tokens, srv->tokenizer.eos_id);
@@ -2493,7 +2607,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    qwen4_setup_omp_topology(argv, "100000");
+    qwen4_setup_omp_topology(argv, "300000");
 
     if (pin_perf_cores() != 0) {
         fprintf(stderr, "engine_server: warning: could not pin performance CPUs: %s\n", strerror(errno));
@@ -2684,6 +2798,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    pthread_mutex_init(&srv->exec_mu, NULL);
+    pthread_cond_init(&srv->exec_cv_req, NULL);
+    pthread_cond_init(&srv->exec_cv_done, NULL);
+    if (pthread_create(&srv->exec_thread, NULL, infer_exec_worker_main, srv) == 0) {
+        srv->exec_alive = 1;
+    }
+
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         perror("socket");
@@ -2758,6 +2879,17 @@ shutdown:
         struct timespec ts = {0, 10000000L}; /* 10 ms */
         nanosleep(&ts, NULL);
     }
+    if (srv->exec_alive) {
+        pthread_mutex_lock(&srv->exec_mu);
+        srv->exec_stop = 1;
+        pthread_cond_signal(&srv->exec_cv_req);
+        pthread_mutex_unlock(&srv->exec_mu);
+        pthread_join(srv->exec_thread, NULL);
+        srv->exec_alive = 0;
+    }
+    pthread_cond_destroy(&srv->exec_cv_done);
+    pthread_cond_destroy(&srv->exec_cv_req);
+    pthread_mutex_destroy(&srv->exec_mu);
     srv->engine.npu_prefill = NULL;
     srv->engine.npu_dev = NULL;
     srv->mtp.qsa.npu = NULL;

@@ -17,14 +17,15 @@ with zero runtime Python, tinygrad, or llama.cpp dependencies.
    Model** starting sequence. Record every phase, decision, measurement, and
    blocker in `plan.md` before starting the next step; never report progress
    from memory or chat alone.
-2. **[`ARCHITECTURE.md`](ARCHITECTURE.md) — Consolidated code map, math spec & history:**
-   Maps all 9 `src/` C modules (`zhouyi`, `zhouyi_tec`, `npu_prefill`, `gguf`,
-   `quant`/`quant_sve`, `tokenizer`, `layers`, `engine`, `speculative`), all
-   `tools/` binaries (`engine_main`, `engine_server`, test/hardware runners),
-   the 3-shard `ggml-org` Q2_K checkpoint (`882` tensors) + MTP `blk.40`
-   sidecar, the exact `qwen4exp` 4-stream HC / PLE / CoW Gated Delta-Net /
-   KV-head-centric QSA / MoE equations, the Zhouyi v3 TCB + `q2k`/`q4m`/`q8f`
-   contract, and the bring-up history.
+2. **[`docs/architecture.md`](docs/architecture.md) & [`docs/`](docs/) — Structured technical reference:**
+   Maps all 10 `src/` C modules (`hw_caps`, `zhouyi`, `zhouyi_tec`, `npu_prefill`,
+   `gguf`, `quant`/`quant_sve`, `tokenizer`, `layers`, `engine`, `speculative`),
+   all `tools/` binaries, the 3-shard `ggml-org` Q2_K checkpoint (`882` tensors)
+   + MTP `blk.40` sidecar, the Zhouyi v3 TCB + `q2k`/`q4m`/`q8f` contract
+   ([`docs/npu-kernels.md`](docs/npu-kernels.md)), CoW/`vllm#75424`/`vllm#75697`
+   prefix caching ([`docs/prefix-caching-and-speculation.md`](docs/prefix-caching-and-speculation.md)),
+   benchmarks ([`docs/benchmarks.md`](docs/benchmarks.md)), and local Pi provider
+   setup ([`docs/pi-provider.md`](docs/pi-provider.md)).
 3. **Code work markers & build entry points:**
    - Locate remaining tasks by ID: `rg -n 'TODO\(|FIXME\(|NOTE\(' src tools Makefile`
    - Offline compile + unit/mock checks (never opens `/dev/aipu`): `make check-offline`

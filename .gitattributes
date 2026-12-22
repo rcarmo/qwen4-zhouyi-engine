@@ -1,15 +1,16 @@
-# GitHub Linguist metadata: classify C headers as C and mark vendored UI/assets
+# GitHub Linguist metadata: classify C headers as C and mark vendored UI/assets/docs
 *.c linguist-language=C
 *.h linguist-language=C
 Makefile linguist-language=Makefile
-*.md linguist-documentation
-*.js linguist-vendored
-*.mjs linguist-vendored
-*.css linguist-vendored
-*.html linguist-vendored
-*.svg linguist-vendored
-*.ts linguist-vendored
-webui/* linguist-vendored
-webui/**/* linguist-vendored
-assets/* linguist-vendored
-assets/**/* linguist-vendored
+*.md linguist-documentation=true
+docs/* linguist-documentation=true
+*.js linguist-vendored=true
+*.mjs linguist-vendored=true
+*.css linguist-vendored=true
+*.html linguist-vendored=true
+*.svg linguist-vendored=true
+*.ts linguist-vendored=true
+webui/* linguist-vendored=true
+webui/**/* linguist-vendored=true
+assets/* linguist-vendored=true
+assets/**/* linguist-vendored=true
