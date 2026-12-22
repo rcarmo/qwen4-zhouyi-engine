@@ -7,24 +7,25 @@ For current task status, gates, and next steps, read [`plan.md`](plan.md).
 
 ## 1. Repository Layout (Consolidated)
 
-All runtime C sources live flat under `src/` (8 modules). All build outputs go to `$PROJECT_TMP_ROOT/build/zhouyi-engine` (never inside this folder).
+All runtime C sources live flat under `src/` (9 modules / 10 `.c` files). All build outputs go to `$PROJECT_TMP_ROOT/build/zhouyi-engine` (never inside this folder).
 
 | Path | Role | Current Status |
 |---|---|---|
-| `src/zhouyi.{h,c}` | `/dev/aipu` v3 ioctl layer: `QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, checked ASID0 addresses, 128-B TCB chain builder, job submit/wait, quarantine & buffer pinning, mockable ops table | Verified (`make check-offline`, `make hw-m1`) |
-| `src/npu_prefill.{h,c}` | 13-task `q4m` Q4_K down + `gemm_f16` Q2_K gate/up launch planner (`4/4/4/1` groups), pinned `blob.bin` + `desc.bin` loader, bounded panel cache; routed MoE prefill hook | Verified (`14.361 ms` warm vs `60.253 ms` CPU) |
+| `src/zhouyi.{h,c}` | `/dev/aipu` v3 ioctl layer: `QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, `BUF_CACHE_INVALID`/`FLUSH`, checked ASID0 addresses, 128-B TCB chain builder, cross-thread job wait (`of_this_thread=0`), quarantine & buffer pinning | Verified (`make check-offline`, `make hw-m1`) |
+| `src/zhouyi_tec.{h,c}` | Pure-C Zhouyi X2 VLIW 128-bit TEC machine-code assembler & 32-B DMA descriptor builder: `ZHOUYI_KERN_F16`, `ZHOUYI_KERN_Q2K` (native 2-bit `Q2_K`), and `ZHOUYI_KERN_Q8F` (resident `Q8_0` with dynamic `nrb = 2..28`, up to 336 rows/launch) | Verified byte-exact vs `assets/gemm_f16` (`check_cpu`) & live `/dev/aipu` |
+| `src/npu_prefill.{h,c}` | 13-task `q4m` / `q2k` / `q8f` launch planners (`4/4/4/1`), zero-copy ASID0 `720`-bundle expert arena (`18`/layer), `168` resident dense `Q8_0` slots, direct L2-group burst C-unpacking (`unpack_c_tiles_direct`), and persistent async `pthread` NPU/CPU worker | Verified (`6.37 ms` warm vs `64.14 ms` CPU; `47.92–48.27 tok/s` resident prefill) |
 | `src/gguf.{h,c}` | GGUF v3 `MAP_SHARED` mmap reader, canonical GGML type table, `general.alignment`, `dims[0]` row-major byte sizing, KV queries, 3-shard `gguf_model_set` lookup | Verified (`make check-shards`, ASan/UBSan) |
-| `src/quant.{h,c}`, `src/quant_sve.c` | Armv9.2 Cortex-A720 SVE2/NEON `4x2`/`4x1` multi-row & single-row kernels, hardware `FCVT` FP16/BF16, `q4k_pack_expert` (`q4m`), Q4_K / Q2_K / Q8_0 / IQ4_NL primitives | Verified (`9.55 tok/s` target-only, `22.49 tok/s` CPU prefill) |
+| `src/quant.{h,c}`, `src/quant_sve.c` | Armv9.2 Cortex-A720 SVE2/NEON `4x2`/`3x2`/`2x2` `Q8_0`, `1x2`/`4x1`/`2x1` `Q2_K` & `Q4_K`, zero-copy indexed `matmul_q2k_q8k_indexed`, L2-blocked `4x2`/`3x2`/`2x2` `BF16`, `q2k_pack_expert`, `q4k_pack_expert`, `q8_0_pack_q8f_matrix`, and `q2h` 2-bit coarse + exact-`Q8_0` top-256 rescored draft head | Verified (`11.08 tok/s` `T=1`, `15.64–17.80 tok/s` speculative decode) |
 | `src/tokenizer.{h,c}` | Standalone GPT-2/Qwen4 BPE tokenizer (`parse_special=false` anti-injection + special-token ID lookup) | Verified (`check_cpu` roundtrip & llama.cpp parity) |
-| `src/layers.{h,c}` | 4-stream Hyper-Connections, Block-1 PLE + 4-way **Engram** `(key_normed, value)` cache, 30x head-outer L2-resident Gated Delta-Net, 10x 8-thread QSA + Indexer, Top-8 Router, Shared Expert, Bounded Expert Cache | Verified (bit-exact batch/incremental & golden parity) |
-| `src/engine.{h,c}` | 40-block Qwen4-35B-A3B session, 4-tile `MUL_MAT_ID` MoE batching, hybrid GDN/PLE/MTP checkpoints, and matmul-free partial-accept fast-forward | Verified (zero target replays) |
-| `src/speculative.{h,c}` | MTP (`blk.40` NextN sidecar sharing trunk `token_embd`/`output` pages) + Ranked Adaptive N-Gram (`6/127`, `8/12/31/63/127` ladder) + multi-checkpoint prefix cache (`qwen4_session`) | Verified (`13.30–14.03 tok/s`, 100% greedy parity) |
-| `tools/engine_main.c` | Standalone CLI (`--check-model`, `--prompt`, `--prompt-file`, `--npu`, `--mtp-model`, `--spec-type ngram-simple,draft-mtp`) | Verified |
-| `tools/engine_server.c` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server (`0.0.0.0:9932`) serving the vendored Llama Chat Web UI (`/`, `/props`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/slots`, `/tools`, `/tokenize`) | Verified over LAN TCP |
-| `webui/` | Vendored Llama Chat Web UI (`1cca1774b`, build `13144`) + 214 pre-compressed `_gzip/` assets (`PROVENANCE.md`) | Verified (71 linked assets + SPA + ETag 304) |
+| `src/layers.{h,c}` | 8-thread 4-stream Hyper-Connections, Block-1 PLE + 4-way **Engram** `(key_normed, value)` cache, 30x **CoW 2 MiB recurrent-slab** Gated Delta-Net, 10x **KV-head-centric 8:1 GQA + 8-thread KV-split** QSA + `attention_populate_kv`, Top-8 Router, fused Shared Expert, $O(1)$ Expert Cache | Verified (bit-exact batch/incremental & golden parity) |
+| `src/engine.{h,c}` | 40-block Qwen4-35B-A3B session, persistent workspaces, cooperative NPU/CPU MoE + 8-subtile dynamic CPU `MUL_MAT_ID`, CoW hybrid checkpoints, and matmul-free partial-accept fast-forward | Verified (zero target replays) |
+| `src/speculative.{h,c}` | MTP (`blk.40` NextN sidecar sharing trunk `token_embd`/`output` pages, `151.5 MiB` `q2h` rescored head, KV-only `blk.40` catchup, confidence-gated `MTP2`) + Ranked Adaptive N-Gram (`6/127`) + 672-aligned CoW prefix cache (`qwen4_session`) | Verified (`15.64–17.80 tok/s`, 100% greedy parity) |
+| `tools/engine_main.c` | Standalone CLI (`--check-model`, `--prompt`, `--prompt-file`, `--npu`/`--no-npu`, `--mtp-model`, `--mtp-draft-max`, `--spec-type ngram-simple,draft-mtp`) | Verified |
+| `tools/engine_server.c` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server (`0.0.0.0:9932`) serving the vendored Llama Chat Web UI (`/`, `/props`, `/v1/models`, `/v1/chat/completions`, `/v1/chat/completions/control`, `/v1/completions`, `/slots`, `/tools`, `/tokenize`) | Verified over LAN TCP |
+| `webui/` | Vendored Llama Chat Web UI (`1cca1774b`, build `13144`) + 214 pre-compressed `_gzip/` assets + 286-package license manifest (`make check-webui`) | Verified (509 SHA-256 checksums + SPA + ETag 304) |
 | `tools/check_cpu.c` | Offline & 3-shard test runner (`make check-offline` / `make check-shards`, ASan/UBSan clean) | Verified |
 | `tools/gguf_inspect.c`, `m4_pack.c`, `m1_devtest.c`, `m2_replay.c`, `npu_prefill_test.c` | Inspector, packer verifier, and opt-in Zhouyi `/dev/aipu` hardware targets | Verified |
-| `assets/q4m_24x512x2048/`, `assets/gemm_f16_24x2048x512/` | Pinned Zhouyi v3 `q4m` and `gemm_f16` blobs (`blob.bin`), DMA descriptors (`desc.bin`), `SHA256SUMS` | Pinned from tinygrad `35d7790` |
+| `assets/q4m_24x512x2048/`, `assets/gemm_f16_24x2048x512/` | Pinned Zhouyi v3 `q4m` and reference `gemm_f16` blobs (`blob.bin`), DMA descriptors (`desc.bin`), `SHA256SUMS` (`assets/SHIPPING_EXCEPTION.md`) | Pinned from tinygrad `35d7790` |
 
 ---
 
@@ -86,19 +87,19 @@ In GGML, **`dims[0]` is always the contiguous input width** (`K` in `x[M, K] @ W
 
 ---
 
-## 4. Zhouyi NPU v3 & `q4m` Launch Contract
+## 4. Zhouyi NPU v3, Pure-C TEC Codegen (`src/zhouyi_tec.c`), & Cooperative Launch Contract
 
-- **Device & driver:** `/dev/aipu` (`CIXH4000:00`, DKMS `aipu` 6.2.0-1, header `/usr/src/aipu-6.2.0-1/armchina-npu/include/armchina_aipu.h`), ISA v3 (`version=5`), 1 cluster, 3 cores, 4 TECs, `asid0=0x0`, 32-bit ASID0 window `< 0xC0000000`.
+- **Device & driver:** `/dev/aipu` (`CIXH4000:00`, DKMS `aipu` 6.2.0-1, header `/usr/src/aipu-6.2.0-1/armchina-npu/include/armchina_aipu.h`), ISA v3 (`version=5`), 1 cluster, 3 cores, 4 TECs (`12` active TECs total), `asid0=0x0`, 32-bit ASID0 window `< 0xC0000000`.
 - **Two address spaces — never mix them:**
   1. `AIPU_IOCTL_SCHEDULE_JOB` (`head_tcb_pa`, `first_task_tcb_pa`, `last_task_tcb_pa`, `tail_tcb_pa`) takes **64-bit physical addresses** (`tcbs.pa + off`).
   2. Pointers *inside* TCBs (`next`, `spc`, `cp`, `sp`, `pp`, `dp`, `tcbp`) and kernel parameter words (`a`, `b`, `c`, `desc`) take **32-bit ASID0-relative device addresses** (`pa - asid0`).
   3. Task stack pointer `sp` MUST be set to **stack top** (`stack_dev_addr + 8192`), never stack base.
-- **Validated 24-row x 4-expert `q4m` Q4_K down operator (`src/npu_prefill.c`):**
-  - Pinned kernel: `assets/q4m_24x512x2048/blob.bin` (`12,384` B `MM_TEXT` + `4,096` B `MM_STATIC`) + `desc.bin` (`160` B).
-  - Logical buffer sizes: `A = 98,304` B (packed FP16), `B = 2,641,920` B (4 x `660,480` B `q4k_pack_expert`), `C = 792,576` B (padded `N=2064` floats).
-  - TCB topology: 3 head TCBs + 13 task TCBs (`2,048` B total) across 4 groups of widths `[4, 4, 4, 1]` with `dep = [0, 0, 0, 32]`.
-  - **Only Q4_K (`ffn_down_exps`) uses `q4m`!** Routed `gate`/`up` are **Q2_K** (`type 10`) and need either an FP16 `gemm_gs` blob fed by `q2k_dequant_tensor` panels or a dedicated Q2_K kernel (`TODO(A3)`).
-- **Mandatory safety rules:**
+- **Three hardware-verified NPU operators (`src/zhouyi_tec.c`, `src/npu_prefill.c`):**
+  1. **Native 2-bit `Q2_K` routed `gate`/`up` (`ZHOUYI_KERN_Q2K`):** emitted directly in C (`q2k_pack_expert`: `1,536 B` 2-bit codes + `1,536 B` `(a, b)` FP16 scales = `3,072 B/slice`, **`540,672 B/expert`** — 3.88x smaller than FP16, LSRAM double-buffered `BPF = 1`).
+  2. **4-bit `Q4_K` routed `down` (`q4m`, `assets/q4m_24x512x2048`):** `660,480 B/expert`, `4/4/4/1` 13-task TCB chain (`2,048 B`). Together with `ZHOUYI_KERN_Q2K`, up to `720` `(gate_q2k, up_q2k, down_q4k)` expert bundles (`18`/layer x 40 layers, `1,744,896 B` 4 KB-aligned stride) reside directly in ASID0 memory (`expert_arena_buf`) with zero per-launch weight `memcpy` (`6.37 ms` warm 24-row mixed `Q2_K`+`Q4_K` vs `64.14 ms` CPU).
+  3. **Dynamic Multi-Row-Block Resident Dense `Q8_0` (`ZHOUYI_KERN_Q8F`):** emitted directly in C (`q8_0_pack_q8f_matrix`, `6,528 B/slice`, dynamic `c_stride = r5 * 2304` for `nrb = 2..28` = up to `336` rows per single launch) across `168` ASID0-resident slots (`attn_qkv_gate`, `ssm_out`, `attn_q`, `attn_output`, `hc_attn_down_inject`, `hc_attn_up`, and MTP `blk.40` `eh_proj`/`qsa`/`hc_attn`), dispatched asynchronously via a persistent worker `pthread` overlapped with 8-core Cortex-A720 SVE2 execution.
+- **Mandatory safety & coherency rules:**
+  - Issue `AIPU_IOCTL_BUF_CACHE_FLUSH` + `dsb sy` before `SCHEDULE_JOB` and `AIPU_IOCTL_BUF_CACHE_INVALID` + `dsb sy` after `AIPU_JOB_STATE_DONE`; query job status with `of_this_thread = 0` for cross-thread polling.
   - Never unload `aipu` with a job outstanding.
   - Never retry a timed-out job (`ETIMEDOUT` -> `ZHOUYI_JOB_UNKNOWN`): keep `dev->quarantined = 1`, leave all pinned DMA buffers mapped/allocated, and fall back to CPU on separate host buffers.
 

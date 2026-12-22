@@ -18,11 +18,13 @@ with zero runtime Python, tinygrad, or llama.cpp dependencies.
    blocker in `plan.md` before starting the next step; never report progress
    from memory or chat alone.
 2. **[`ARCHITECTURE.md`](ARCHITECTURE.md) — Consolidated code map, math spec & history:**
-   Maps all 6 `src/` C modules (`zhouyi`, `npu_prefill`, `gguf`, `quant`,
-   `layers`, `engine`), all `tools/` binaries, the 3-shard `ggml-org` Q2_K
-   checkpoint (`882` tensors), the exact `qwen4exp` 4-stream HC / PLE / Gated
-   Delta-Net / QSA / MoE equations, the Zhouyi v3 TCB + `q4m` contract, and the
-   high-level bring-up history (Phase 0 and M1–M4).
+   Maps all 9 `src/` C modules (`zhouyi`, `zhouyi_tec`, `npu_prefill`, `gguf`,
+   `quant`/`quant_sve`, `tokenizer`, `layers`, `engine`, `speculative`), all
+   `tools/` binaries (`engine_main`, `engine_server`, test/hardware runners),
+   the 3-shard `ggml-org` Q2_K checkpoint (`882` tensors) + MTP `blk.40`
+   sidecar, the exact `qwen4exp` 4-stream HC / PLE / CoW Gated Delta-Net /
+   KV-head-centric QSA / MoE equations, the Zhouyi v3 TCB + `q2k`/`q4m`/`q8f`
+   contract, and the bring-up history.
 3. **Code work markers & build entry points:**
    - Locate remaining tasks by ID: `rg -n 'TODO\(|FIXME\(|NOTE\(' src tools Makefile`
    - Offline compile + unit/mock checks (never opens `/dev/aipu`): `make check-offline`
