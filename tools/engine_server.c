@@ -2464,7 +2464,7 @@ int main(int argc, char **argv) {
     int ngram_m = 127;
     int ngram_adaptive = 1;
     int ngram_rank = 1;
-    int mtp_draft_max = 1;
+    int mtp_draft_max = 2;
     const char *paths[3] = {NULL, NULL, NULL};
     int npaths = 0;
 
@@ -2613,6 +2613,10 @@ int main(int argc, char **argv) {
                 srv->npu_ready = 1;
                 srv->engine.npu_dev = &srv->npu_dev;
                 srv->engine.npu_prefill = &srv->npu_prefill;
+                if (srv->mtp_ready) {
+                    srv->mtp.qsa.npu = &srv->npu_prefill;
+                    srv->mtp.hc_attn.npu = &srv->npu_prefill;
+                }
             }
         }
     }
@@ -2706,6 +2710,8 @@ shutdown:
     }
     srv->engine.npu_prefill = NULL;
     srv->engine.npu_dev = NULL;
+    srv->mtp.qsa.npu = NULL;
+    srv->mtp.hc_attn.npu = NULL;
     for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
         free(srv->reply_cache[i].content);
         free(srv->reply_cache[i].reasoning);

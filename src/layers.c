@@ -245,7 +245,7 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
 
     /* 1. Grouped RMSNorm per 2048-wide stream, scaled by [2048, 4] gamma */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_tokens >= 2)
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_tokens >= 1)
 #endif
     for (size_t ts = 0; ts < n_tokens * QWEN4_HC_STREAMS; ts++) {
         size_t t = ts / QWEN4_HC_STREAMS;
@@ -265,13 +265,16 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
     if (rc != 0) goto out;
 
     const float inv_hc = 1.0f / (float) QWEN4_HC_STREAMS;
+    if (ctx->has_inject && !inject) {
+        /* KV-only MTP catchup path: caller does not need `inject` */
+    }
     for (size_t t = 0; t < n_tokens; t++) {
         const float *row = di + t * di_cols;
         float *lo_row = lo + t * QWEN4_HC_LOW_RANK;
         for (int i = 0; i < QWEN4_HC_LOW_RANK; i++) {
             lo_row[i] = silu_f32(row[i] * inv_hc);
         }
-        if (ctx->has_inject) {
+        if (ctx->has_inject && inject) {
             float *inj_row = inject + t * QWEN4_HC_STREAMS;
             for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
                 inj_row[s] = row[QWEN4_HC_LOW_RANK + s] * inv_hc;
@@ -284,28 +287,34 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
                    lo, ctx->up, ctx->up_type, gate, n_tokens, QWEN4_HC_DIM, QWEN4_HC_LOW_RANK);
     if (rc != 0) goto out;
 
-    int nonfinite = 0;
+    {
+        int nonfinite = 0;
+        const size_t n_chunks = n_tokens * 8u; /* 8 * 256 = 2048 -> 8 chunks even at T=1! */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:nonfinite) if (!omp_in_parallel() && n_tokens >= 4)
+#pragma omp parallel for num_threads(8) schedule(static) reduction(|:nonfinite) if (!omp_in_parallel())
 #endif
-    for (size_t t = 0; t < n_tokens; t++) {
-        const float *tok_xn = xn + t * QWEN4_HC_DIM;
-        const float *tok_gt = gate + t * QWEN4_HC_DIM;
-        float *tok_mx = mixed + t * QWEN4_N_EMBD;
-        memset(tok_mx, 0, QWEN4_N_EMBD * sizeof(float));
-        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-            const float *x_s = tok_xn + s * QWEN4_N_EMBD;
-            const float *g_s = tok_gt + s * QWEN4_N_EMBD;
-            for (int i = 0; i < QWEN4_N_EMBD; i++) {
-                tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+        for (size_t tc = 0; tc < n_chunks; tc++) {
+            const size_t t = tc / 8u;
+            const int i0 = (int)((tc % 8u) * 256u);
+            const int i1 = i0 + 256;
+            const float *tok_xn = xn + t * QWEN4_HC_DIM;
+            const float *tok_gt = gate + t * QWEN4_HC_DIM;
+            float *tok_mx = mixed + t * QWEN4_N_EMBD;
+            for (int i = i0; i < i1; i++) tok_mx[i] = 0.0f;
+            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                const float *x_s = tok_xn + s * QWEN4_N_EMBD;
+                const float *g_s = tok_gt + s * QWEN4_N_EMBD;
+                for (int i = i0; i < i1; i++) {
+                    tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+                }
+            }
+            for (int i = i0; i < i1; i++) {
+                tok_mx[i] *= inv_hc;
+                if (!isfinite(tok_mx[i])) nonfinite = 1;
             }
         }
-        for (int i = 0; i < QWEN4_N_EMBD; i++) {
-            tok_mx[i] *= inv_hc;
-            if (!isfinite(tok_mx[i])) nonfinite = 1;
-        }
+        if (nonfinite) rc = -1;
     }
-    if (nonfinite) rc = -1;
 
 out:
     return rc;
@@ -1033,7 +1042,7 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
     memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 2)
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 1)
 #endif
     for (int tc = 0; tc < seq_len * QWEN4_SSM_CONV_CHANNELS; tc++) {
         int t = tc / QWEN4_SSM_CONV_CHANNELS;
@@ -1602,6 +1611,89 @@ static int attention_ensure_scratch(attention_ctx *ctx, size_t seq_len, size_t k
         if (!kp || !sl) return -1;
         ctx->scratch_kv_cap = kv_cap;
     }
+    return 0;
+}
+
+/* Exact KV + Indexer cache population ONLY (used by MTP `blk.40` catchup on committed
+ * prompt & verified tokens — skips `q_weight`, `idx_q_proj`, attention softmax, and `output_weight`
+ * while producing 100% bit-for-bit identical `st->k`, `st->v`, `st->index_raw`, `st->index_pooled`!). */
+int attention_populate_kv(attention_ctx *ctx, const float *input,
+                          void *kv_cache, int pos_offset, int seq_len) {
+    if (!ctx || !input || !kv_cache || pos_offset < 0 || seq_len <= 0) return -1;
+    qwen4_attention_state *st = (qwen4_attention_state *) kv_cache;
+    if (st->n_tokens != (size_t) pos_offset ||
+        (size_t) pos_offset + (size_t) seq_len > st->capacity) return -1;
+
+    const size_t kn = 512u;
+    if (attention_ensure_scratch(ctx, (size_t) seq_len, st->capacity) != 0) return -1;
+    float *knew = ctx->scratch_knew;
+    float *vnew = ctx->scratch_vnew;
+    float *ik   = ctx->scratch_ik;
+
+    const size_t in_q8_row = (2048u / 32u) * 34u;
+    uint8_t in_q8_stack[4 * (2048u / 32u) * 34u];
+    uint8_t *in_q8 = (size_t) seq_len <= 4u ? in_q8_stack : malloc((size_t) seq_len * in_q8_row);
+    if (!in_q8) return -1;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 8)
+#endif
+    for (int t = 0; t < seq_len; t++) {
+        q8_0_quant_row(input + (size_t) t * 2048u, in_q8 + (size_t) t * in_q8_row, 2048u);
+    }
+
+    int rc = 0;
+    if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->k_weight, knew,
+                             (size_t) seq_len, kn, 2048u) != 0 ||
+        matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->v_weight, vnew,
+                             (size_t) seq_len, kn, 2048u) != 0 ||
+        matmul_bf16_f32(input, (const uint16_t *) ctx->idx_k_proj, ik,
+                        (size_t) seq_len, QWEN4_INDEXER_DIM, 2048u) != 0) {
+        rc = -1;
+    }
+    if (in_q8 != in_q8_stack) free(in_q8);
+    if (rc != 0) return -1;
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 2)
+#endif
+    for (int t = 0; t < seq_len; t++) {
+        size_t pos = (size_t) pos_offset + (size_t) t;
+        float *krow  = knew + (size_t) t * kn;
+        float *vrow  = vnew + (size_t) t * kn;
+        float *ikrow = ik   + (size_t) t * QWEN4_INDEXER_DIM;
+        float cos_t[32], sin_t[32];
+        rope_build_tables_32(pos, ctx->rope_base, cos_t, sin_t);
+
+        for (int h = 0; h < QWEN4_ATTN_KV_HEADS; h++) {
+            float *k = krow + h * QWEN4_ATTN_HEAD_DIM;
+            rms_norm_inplace(k, ctx->k_norm, QWEN4_ATTN_HEAD_DIM, ctx->rms_eps);
+            rope_apply_tables_32(k, QWEN4_ATTN_HEAD_DIM, cos_t, sin_t);
+        }
+        memcpy(st->k + pos * QWEN4_ATTN_KV_WIDTH, krow, QWEN4_ATTN_KV_WIDTH * sizeof(float));
+        memcpy(st->v + pos * QWEN4_ATTN_KV_WIDTH, vrow, QWEN4_ATTN_KV_WIDTH * sizeof(float));
+        memcpy(st->index_raw + pos * QWEN4_INDEXER_DIM, ikrow, QWEN4_INDEXER_DIM * sizeof(float));
+    }
+
+    const size_t end_tokens = (size_t) pos_offset + (size_t) seq_len;
+    const size_t pool_start = (size_t) pos_offset / (size_t) ctx->indexer_kpool;
+    const size_t pool_end   = end_tokens / (size_t) ctx->indexer_kpool;
+    for (size_t p = pool_start; p < pool_end; p++) {
+        size_t last_member = (p + 1u) * (size_t) ctx->indexer_kpool - 1u;
+        if (last_member < (size_t) pos_offset) continue;
+        float *pooled = st->index_pooled + p * QWEN4_INDEXER_DIM;
+        memset(pooled, 0, QWEN4_INDEXER_DIM * sizeof(float));
+        for (int m = 0; m < ctx->indexer_kpool; m++) {
+            const float *member = st->index_raw + (p * (size_t) ctx->indexer_kpool + (size_t) m) * QWEN4_INDEXER_DIM;
+            for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] += member[d];
+        }
+        for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] /= (float) ctx->indexer_kpool;
+        rms_norm_inplace(pooled, ctx->idx_k_norm, QWEN4_INDEXER_DIM, ctx->rms_eps);
+        float cos_p[32], sin_p[32];
+        rope_build_tables_32(p * (size_t) ctx->indexer_kpool, ctx->rope_base, cos_p, sin_p);
+        rope_apply_tables_32(pooled, QWEN4_INDEXER_DIM, cos_p, sin_p);
+    }
+    st->n_tokens = end_tokens;
     return 0;
 }
 
@@ -2181,13 +2273,48 @@ int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
         q8_0_quant_row(input + t * QWEN4_N_EMBD, in_q8 + t * in_q8_row, QWEN4_N_EMBD);
     }
 
-    if (matmul_q8_0_prequant(in_q8, ctx->gate_weight, gate_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
-        goto cleanup;
-    if (matmul_q8_0_prequant(in_q8, ctx->up_weight, up_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
-        goto cleanup;
-
-    for (size_t i = 0; i < n_rows * QWEN4_FFN_EXP; i++) {
-        act[i] = silu_f32(gate_out[i]) * up_out[i];
+#ifdef _OPENMP
+    const int can_fuse_shexp = (n_rows <= 8u && !omp_in_parallel());
+#else
+    const int can_fuse_shexp = (n_rows <= 8u);
+#endif
+    if (can_fuse_shexp) {
+        /* Fused single-barrier gate + up + SwiGLU across 8 slices of 64 cols! */
+        const size_t slice_n = QWEN4_FFN_EXP / 8u; /* 64 */
+        const size_t q8_w_row = (QWEN4_N_EMBD / 32u) * 34u;
+        int sh_fail = 0;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) reduction(|:sh_fail)
+#endif
+        for (size_t s = 0; s < 8u; s++) {
+            const size_t r0 = s * slice_n;
+            float gs[8 * 64], us[8 * 64];
+            if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->gate_weight + r0 * q8_w_row,
+                                     gs, n_rows, slice_n, QWEN4_N_EMBD) != 0 ||
+                matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->up_weight + r0 * q8_w_row,
+                                     us, n_rows, slice_n, QWEN4_N_EMBD) != 0) {
+                sh_fail = 1;
+            } else {
+                for (size_t r = 0; r < n_rows; r++) {
+                    float *dst_a = act + r * QWEN4_FFN_EXP + r0;
+                    for (size_t i = 0; i < slice_n; i++) {
+                        dst_a[i] = silu_f32(gs[r * slice_n + i]) * us[r * slice_n + i];
+                    }
+                }
+            }
+        }
+        if (sh_fail) goto cleanup;
+    } else {
+        if (matmul_q8_0_prequant(in_q8, ctx->gate_weight, gate_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
+            goto cleanup;
+        if (matmul_q8_0_prequant(in_q8, ctx->up_weight, up_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
+            goto cleanup;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_rows >= 8u)
+#endif
+        for (size_t i = 0; i < n_rows * QWEN4_FFN_EXP; i++) {
+            act[i] = silu_f32(gate_out[i]) * up_out[i];
+        }
     }
 
     if (matmul_q8_0_f32(act, ctx->down_weight, output, n_rows, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0)

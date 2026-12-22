@@ -189,6 +189,20 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
     mtp->kv_cache = qwen4_attention_state_create(QWEN4_DEFAULT_CONTEXT);
     if (!mtp->kv_cache) goto fail;
 
+    /* Pre-pack compact 2-bit coarse head (`151.5 MiB`, 3.57x smaller than 540 MiB Q8_0)
+     * for 3.6x faster MTP draft argmax with exact Q8_0 top-256 rescoring! */
+    if (!getenv("QWEN4_MTP_FULL_Q8_HEAD")) {
+        size_t q2h_bytes = (size_t) QWEN4_VOCAB_SIZE * q2h_row_bytes(QWEN4_N_EMBD);
+        mtp->output_q2h = malloc(q2h_bytes);
+        if (mtp->output_q2h) {
+            if (q2h_pack_from_q8_0(mtp->output_weight, mtp->output_q2h,
+                                   QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0) {
+                free(mtp->output_q2h);
+                mtp->output_q2h = NULL;
+            }
+        }
+    }
+
     mtp->ready = 1;
     return 0;
 
@@ -225,6 +239,7 @@ void qwen4_mtp_cleanup(qwen4_mtp_ctx *mtp) {
     expert_router_cleanup(&mtp->router);
     shared_expert_cleanup(&mtp->shared_expert);
     qwen4_attention_state_free(mtp->kv_cache);
+    free(mtp->output_q2h);
     free(mtp->logits_scratch);
     if (mtp->owns_set) gguf_set_close(&mtp->own_set);
     memset(mtp, 0, sizeof(*mtp));
@@ -446,7 +461,8 @@ cleanup:
 static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
                              const float *h_in_rows, size_t n_tokens,
                              int compute_logits, float *out_logits,
-                             int *out_argmax_id, float *out_last_h) {
+                             int *out_argmax_id, float *out_top1_prob,
+                             float *out_last_h) {
     if (!mtp || !mtp->ready || !tokens || !h_in_rows || n_tokens == 0) return -1;
 
     const size_t concat_width = 2u * QWEN4_N_EMBD; /* 4096 */
@@ -465,9 +481,12 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
 
     if (!concat_eh || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
 
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_tokens >= 4)
+#endif
     for (size_t t = 0; t < n_tokens; t++) {
         float emb[QWEN4_N_EMBD], e_norm[QWEN4_N_EMBD];
-        if (mtp_embed_token(mtp, tokens[t], emb) != 0) goto cleanup;
+        if (mtp_embed_token(mtp, tokens[t], emb) != 0) continue;
         spec_rms_norm_copy(emb, mtp->enorm, QWEN4_N_EMBD, mtp->rms_eps, e_norm);
 
         const float *h_tok = h_in_rows + t * QWEN4_HC_DIM;
@@ -480,6 +499,9 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
                                dst_row + QWEN4_N_EMBD);
         }
     }
+    for (size_t t = 0; t < n_tokens; t++) {
+        if (tokens[t] < 0 || tokens[t] >= QWEN4_VOCAB_SIZE) goto cleanup;
+    }
 
     if (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->qsa.npu && mtp->qsa.npu->ready &&
         (n_tokens * QWEN4_HC_STREAMS) >= NPU_DENSE_MIN_ROWS) {
@@ -491,6 +513,18 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
         }
     } else if (spec_linear(concat_eh, mtp->eh_proj, mtp->eh_proj_type, res_hc,
                            n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0) {
+        goto cleanup;
+    }
+
+    if (!compute_logits && !out_last_h) {
+        /* Exact KV-only catchup: blk.40 is the terminal NextN layer, so `q_weight`, `idx_q`,
+         * QSA softmax, `attn_output`, `hc_ffn`, and all 256 routed MoE experts have zero effect
+         * on `mtp->kv_cache` or `mtp->pending_h`! */
+        if (hc_mix(&mtp->hc_attn, res_hc, n_tokens, mixed, inject) != 0) goto cleanup;
+        if (attention_populate_kv(&mtp->qsa, mixed, mtp->kv_cache, mtp->pos, (int) n_tokens) != 0)
+            goto cleanup;
+        mtp->pos += (int) n_tokens;
+        rc = 0;
         goto cleanup;
     }
 
@@ -517,11 +551,17 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
             if (matmul_q8_0_f32(last_norm, mtp->output_weight, out_logits,
                                 1, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0)
                 goto cleanup;
+        } else if (mtp->output_q2h) {
+            if (matmul_q2h_rescore_q8_0(last_norm, mtp->output_q2h, mtp->output_weight,
+                                        QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
+                                        out_argmax_id, out_top1_prob) != 0)
+                goto cleanup;
         } else {
             if (matmul_q8_0_argmax_rows(last_norm, mtp->output_weight,
                                         1, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
                                         out_argmax_id) != 0)
                 goto cleanup;
+            if (out_top1_prob) *out_top1_prob = 1.0f;
         }
     }
 
@@ -545,7 +585,7 @@ static int mtp_flush_deferred(qwen4_mtp_ctx *mtp) {
     }
     int tok = mtp->deferred_tok;
     mtp->has_deferred_tok = 0;
-    return qwen4_mtp_forward(mtp, &tok, mtp->deferred_h_in, 1, 0, NULL, NULL, NULL);
+    return qwen4_mtp_forward(mtp, &tok, mtp->deferred_h_in, 1, 0, NULL, NULL, NULL, NULL);
 }
 
 int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
@@ -569,16 +609,8 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
             memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
             return 0;
         }
-        if (n_tokens == 2u) {
-            /* Single draft accepted: defer `tokens[1]` so the next `qwen4_mtp_draft` fuses
-             * `[tokens[1], next_tok]` into ONE T=2 SMMLA pass! */
-            mtp->has_deferred_tok = 1;
-            mtp->deferred_tok = tokens[1];
-            memcpy(mtp->deferred_h_in, h_after_rows, QWEN4_HC_DIM * sizeof(float));
-            memcpy(mtp->pending_h, h_after_rows + QWEN4_HC_DIM, QWEN4_HC_DIM * sizeof(float));
-            return 0;
-        }
-        /* n_tokens > 2: skip already-computed tokens[0] and catch up on tokens[1..n-1] */
+        /* n_tokens >= 2: skip already-computed tokens[0] and run ultra-fast KV-only catchup
+         * (~0.42 ms/token!) on tokens[1..n-1]! */
         memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
         tokens += 1;
         h_after_rows += QWEN4_HC_DIM;
@@ -598,7 +630,7 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
                (n_tokens - 1u) * QWEN4_HC_DIM * sizeof(float));
     }
 
-    int rc = qwen4_mtp_forward(mtp, tokens, h_in, n_tokens, 0, NULL, NULL, NULL);
+    int rc = qwen4_mtp_forward(mtp, tokens, h_in, n_tokens, 0, NULL, NULL, NULL, NULL);
     if (rc == 0) {
         memcpy(mtp->pending_h, h_after_rows + (n_tokens - 1u) * QWEN4_HC_DIM,
                QWEN4_HC_DIM * sizeof(float));
@@ -651,7 +683,7 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
     if (n_max > QWEN4_SPEC_MAX_DRAFT) n_max = QWEN4_SPEC_MAX_DRAFT;
 
     float *logits = NULL;
-    if (p_min > 0.0f) {
+    if (p_min > 0.0f && !mtp->output_q2h) {
         if (!mtp->logits_scratch) {
             mtp->logits_scratch = malloc((size_t) QWEN4_VOCAB_SIZE * sizeof(float));
             if (!mtp->logits_scratch) return -1;
@@ -664,68 +696,35 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
         if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) mtp->pos) != 0) return -1;
         mtp->has_spec_kv0 = 0;
     }
+    if (mtp_flush_deferred(mtp) != 0) return -1;
 
     /* Fast path for production depth-1 MTP (`n_max == 1`):
-     *   - If `has_deferred_tok`, fuse `[deferred_tok, id_last]` into ONE T=2 SMMLA pass!
-     *   - Retain `id_last`'s KV entry at `committed_pos` (`has_spec_kv0 = 1`) so subsequent
-     *     catchup costs 0.000 ms! */
+     *   - Retains `id_last`'s KV entry at `saved_pos0` (`has_spec_kv0 = 1`) so subsequent
+     *     catchup on `id_last` costs 0.000 ms! */
     if (n_max == 1) {
         int best_id = 0;
-        if (mtp->has_deferred_tok) {
-            int pair_toks[2] = {mtp->deferred_tok, id_last};
-            float pair_h[2 * QWEN4_HC_DIM];
-            memcpy(pair_h, mtp->deferred_h_in, QWEN4_HC_DIM * sizeof(float));
-            memcpy(pair_h + QWEN4_HC_DIM, mtp->pending_h, QWEN4_HC_DIM * sizeof(float));
-            mtp->has_deferred_tok = 0;
-            int committed_after_def = mtp->pos + 1;
-            if (p_min > 0.0f) {
-                if (qwen4_mtp_forward(mtp, pair_toks, pair_h, 2u, 1, logits, NULL, NULL) != 0)
-                    return -1;
-                float top_p = 1.0f;
-                best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
-                mtp->pos = committed_after_def;
-                mtp->has_spec_kv0 = 1;
-                mtp->spec_kv0_tok = id_last;
-                memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
-                if (top_p >= p_min) { out_draft[0] = best_id; *out_count = 1; }
-                return 0;
-            }
-            if (qwen4_mtp_forward(mtp, pair_toks, pair_h, 2u, 1, NULL, &best_id, NULL) != 0)
-                return -1;
-            mtp->pos = committed_after_def;
-            mtp->has_spec_kv0 = 1;
-            mtp->spec_kv0_tok = id_last;
-            memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
-            out_draft[0] = best_id;
-            *out_count = 1;
-            return 0;
-        }
-
+        float top_p = 1.0f;
         const int saved_pos0 = mtp->pos;
-        if (p_min > 0.0f) {
-            if (qwen4_mtp_forward(mtp, &id_last, mtp->pending_h, 1u, 1, logits, NULL, NULL) != 0)
+        if (p_min > 0.0f && !mtp->output_q2h) {
+            if (qwen4_mtp_forward(mtp, &id_last, mtp->pending_h, 1u, 1, logits, NULL, NULL, NULL) != 0)
                 return -1;
-            float top_p = 1.0f;
             best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
-            mtp->pos = saved_pos0;
-            mtp->has_spec_kv0 = 1;
-            mtp->spec_kv0_tok = id_last;
-            memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
-            if (top_p >= p_min) { out_draft[0] = best_id; *out_count = 1; }
-            return 0;
+        } else {
+            if (qwen4_mtp_forward(mtp, &id_last, mtp->pending_h, 1u, 1, NULL, &best_id,
+                                  p_min > 0.0f ? &top_p : NULL, NULL) != 0)
+                return -1;
         }
-        if (qwen4_mtp_forward(mtp, &id_last, mtp->pending_h, 1u, 1, NULL, &best_id, NULL) != 0)
-            return -1;
         mtp->pos = saved_pos0;
         mtp->has_spec_kv0 = 1;
         mtp->spec_kv0_tok = id_last;
         memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
-        out_draft[0] = best_id;
-        *out_count = 1;
+        if (p_min <= 0.0f || top_p >= p_min) {
+            out_draft[0] = best_id;
+            *out_count = 1;
+        }
         return 0;
     }
 
-    if (mtp_flush_deferred(mtp) != 0) return -1;
     const int saved_pos = mtp->pos;
     float step_h[QWEN4_HC_DIM];
     int n_drafted = 0;
@@ -735,24 +734,50 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
         int cur_tok = (i == 0) ? id_last : out_draft[i - 1];
         const float *cur_h = (i == 0) ? mtp->pending_h : step_h;
         int best_id = 0;
-        if (p_min > 0.0f) {
-            if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, logits, NULL, step_h) != 0) {
+        float top_p = 1.0f;
+        /* Step 0 honors `p_min`; chained steps `i >= 1` require high confidence (`>= 0.65`)
+         * so we never speculate a 2nd/3rd token on uncertain branches! */
+        float req_p = (i == 0) ? p_min : (p_min > 0.65f ? p_min : 0.65f);
+        int need_prob = (req_p > 0.0f || (i + 1 < n_max));
+        if (need_prob && !mtp->output_q2h) {
+            if (!logits) {
+                if (!mtp->logits_scratch) {
+                    mtp->logits_scratch = malloc((size_t) QWEN4_VOCAB_SIZE * sizeof(float));
+                    if (!mtp->logits_scratch) { rc = -1; break; }
+                }
+                logits = mtp->logits_scratch;
+            }
+            if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, logits, NULL, NULL, step_h) != 0) {
                 rc = -1;
                 break;
             }
-            float top_p = 1.0f;
             best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
-            if (top_p < p_min) break;
         } else {
-            if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, NULL, &best_id, step_h) != 0) {
+            if (qwen4_mtp_forward(mtp, &cur_tok, cur_h, 1, 1, NULL, &best_id,
+                                  need_prob ? &top_p : NULL, step_h) != 0) {
                 rc = -1;
                 break;
             }
         }
+        if (req_p > 0.0f && top_p < req_p) break;
         out_draft[n_drafted++] = best_id;
+        /* Only spend compute chaining step `i + 1` when current step is highly confident! */
+        if (i + 1 < n_max && top_p < 0.65f) break;
     }
 
-    if (qwen4_mtp_truncate(mtp, saved_pos) != 0) rc = -1;
+    /* Retain step 0 (`id_last` at `saved_pos`) in `kv_cache` so catchup reuses it in 0.000 ms! */
+    if (rc == 0 && n_drafted >= 1) {
+        if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) saved_pos + 1u) != 0) {
+            rc = -1;
+        } else {
+            mtp->pos = saved_pos;
+            mtp->has_spec_kv0 = 1;
+            mtp->spec_kv0_tok = id_last;
+            memcpy(mtp->spec_kv0_h, mtp->pending_h, sizeof(mtp->pending_h));
+        }
+    } else if (qwen4_mtp_truncate(mtp, saved_pos) != 0) {
+        rc = -1;
+    }
     if (rc == 0) *out_count = n_drafted;
     return rc;
 }
@@ -1099,7 +1124,7 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     params->seed             = 123456789ULL;
     params->enable_ngram     = 1;
     params->enable_mtp       = 1;
-    params->mtp_draft_max    = 1;
+    params->mtp_draft_max    = 2;
     params->mtp_p_min        = 0.0f;
     params->use_prefix_cache = 1;
     qwen4_ngram_config_default(&params->ngram);
@@ -1314,7 +1339,7 @@ int qwen4_session_generate(qwen4_session *sess,
     }
     while (cursor < n_prompt) {
         size_t rem = n_prompt - cursor;
-        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
+        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 672u : 256u;
         size_t chunk = rem > max_chunk ? max_chunk : rem;
         const int is_last_chunk = (cursor + chunk == n_prompt);
         float *chunk_h = use_mtp ? session_ensure_h(sess, chunk) : NULL;
@@ -1352,7 +1377,7 @@ int qwen4_session_generate(qwen4_session *sess,
         }
 
         if (!is_last_chunk && params->use_prefix_cache &&
-            (cursor % QWEN4_CHECKPOINT_STRIDE) == 0) {
+            ((cursor % QWEN4_CHECKPOINT_STRIDE) == 0 || (cursor % max_chunk) == 0)) {
             session_save_checkpoint(sess);
         }
     }

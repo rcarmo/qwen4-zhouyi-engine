@@ -256,6 +256,8 @@ void  qwen4_attention_state_free(void *cache);
 int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
 int  attention_run(attention_ctx *ctx, const float *input, float *output,
                    void *kv_cache, int pos_offset, int seq_len);
+int  attention_populate_kv(attention_ctx *ctx, const float *input,
+                           void *kv_cache, int pos_offset, int seq_len);
 void attention_cleanup(attention_ctx *ctx);
 
 /* ============================================================================

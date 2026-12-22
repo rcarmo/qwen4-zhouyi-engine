@@ -51,7 +51,7 @@ $(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
 $(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/zhouyi.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^

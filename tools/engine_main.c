@@ -170,6 +170,10 @@ static int generate_speculative(const char *prompt, int max_tokens,
                 npu_ready = 1;
                 ctx.npu_dev = &npu_dev;
                 ctx.npu_prefill = &npu_prefill;
+                if (mtp_ok) {
+                    mtp.qsa.npu = &npu_prefill;
+                    mtp.hc_attn.npu = &npu_prefill;
+                }
                 fprintf(stderr, "engine_main: Zhouyi NPU active (resident dense Q8_0 + 2-bit Q2_K gate/up + 4-bit Q4_K down + async CPU overlap)\n");
             } else {
                 fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
@@ -308,6 +312,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
     free(prompt_ids);
     free(generated);
     ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
+    mtp.qsa.npu = NULL; mtp.hc_attn.npu = NULL;
     qwen4_session_cleanup(&sess);
     if (npu_ready) prefill_cleanup(&npu_prefill);
     if (npu_opened && zhouyi_close(&npu_dev) != 0) rc = 1;
@@ -505,7 +510,7 @@ int main(int argc, char **argv) {
         .ngram_m        = 127,
         .ngram_adaptive = 1,
         .ngram_rank     = 1,
-        .mtp_draft_max  = 1,
+        .mtp_draft_max  = 2,
         .repeat_warm    = 0,
     };
     const char *paths[3] = {NULL, NULL, NULL};

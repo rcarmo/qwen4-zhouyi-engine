@@ -88,8 +88,20 @@ int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
                            const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K);
 int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
+
+/* Compact 2-bit coarse + exact-Q8_0 top-K rescored speculative draft head (`10 B` per 32 weights) */
+size_t q2h_row_bytes(size_t K);
+int    q2h_pack_from_q8_0(const uint8_t *B_q8, uint8_t *B_q2h, size_t N, size_t K);
+int    matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
+                               size_t N, size_t K, int *out_best_id, float *out_top1_prob);
+
 #ifdef __ARM_FEATURE_SVE
+void  q2h_dot_pair_sve128(const uint8_t *aq, const float *a2, const float *abias,
+                          const uint8_t *r0, const uint8_t *r1, size_t npairs,
+                          float *out0, float *out1);
 float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);
+void  q2k_q8k_dot_pair_sve128(const uint8_t *q2_0, const uint8_t *q2_1,
+                              const uint8_t *q8, size_t blocks, float *out0, float *out1);
 void  q2k_q8k_dot_2x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out2);
 void  q2k_q8k_dot_2ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
@@ -100,6 +112,8 @@ void  q2k_q8k_dot_4ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uin
                                const uint8_t *q8_2, const uint8_t *q8_3,
                                size_t blocks, float *out4);
 float q4k_q8k_dot_sve128(const uint8_t *q4, const uint8_t *q8, size_t blocks);
+void  q4k_q8k_dot_pair_sve128(const uint8_t *q4_0, const uint8_t *q4_1,
+                              const uint8_t *q8, size_t blocks, float *out0, float *out1);
 void  q4k_q8k_dot_2x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
                              size_t blocks, float *out2);
 void  q4k_q8k_dot_4x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
@@ -110,6 +124,10 @@ void q8_0_q8_0_dot_pair_sve128(const uint8_t *aq, const uint8_t *bq0,
 void q8_0_q8_0_dot_2x2_sve128(const uint8_t *aq, size_t aq_stride,
                               const uint8_t *bq0, const uint8_t *bq1,
                               size_t blocks, float *c0, float *c1, size_t c_col1_off);
+void q8_0_q8_0_dot_3x2_sve128(const uint8_t *aq, size_t aq_stride,
+                              const uint8_t *bq0, const uint8_t *bq1,
+                              size_t blocks, float *c0, float *c1, float *c2,
+                              size_t c_col1_off);
 void q8_0_q8_0_dot_4x2_sve128(const uint8_t *aq, size_t aq_stride,
                               const uint8_t *bq0, const uint8_t *bq1,
                               size_t blocks, float *c0, float *c1, float *c2, float *c3,

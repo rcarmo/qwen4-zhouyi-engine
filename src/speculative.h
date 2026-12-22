@@ -37,6 +37,7 @@ typedef struct {
 
     const uint8_t    *token_embd_weight; /* [2048, 248320] Q8_0 (shared with trunk when identical) */
     const uint8_t    *output_weight;     /* [2048, 248320] Q8_0 (shared with trunk when identical) */
+    uint8_t          *output_q2h;        /* [2048, 248320] 2-bit coarse head (151.5 MiB, top-256 Q8_0 rescored) */
     int               shares_embd;
     int               shares_output;
 

@@ -798,86 +798,95 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 if (!agw[u] || !auw[u] || !adw[u]) { acq_ok = 0; break; }
             }
             int any_fail = !acq_ok;
-            const size_t n_tiles = n_cpu_u * 4u;
             if (acq_ok) {
+                const size_t n_sub = 8u; /* 8 sub-tiles/expert -> 96+ tiles at T=2, zero Wave-2 idle cores! */
+                const size_t n_tiles = n_cpu_u * n_sub;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:any_fail)
+#pragma omp parallel num_threads(8) reduction(|:any_fail)
 #endif
-                for (size_t tile = 0; tile < n_tiles; tile++) {
-                    size_t u = cpu_active_u[tile / 4u];
-                    size_t s = tile % 4u;
-                    size_t off = cpu_start[u];
-                    size_t cnt = cpu_cnt[u];
-                    const size_t slice_n = QWEN4_FFN_EXP / 4u; /* 128 */
-                    const size_t r0 = s * slice_n;
-                    const size_t q2_row_bytes = (QWEN4_N_EMBD / 256u) * 84u;
-                    float gs_stack[8 * 128], us_stack[8 * 128];
-                    float *gs = cnt <= 8 ? gs_stack : malloc(cnt * slice_n * sizeof(float));
-                    float *us = cnt <= 8 ? us_stack : malloc(cnt * slice_n * sizeof(float));
-                    if (!gs || !us) {
-                        if (gs != gs_stack) free(gs);
-                        if (us != us_stack) free(us);
-                        any_fail = 1;
-                        continue;
-                    }
-                    if (matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
-                                               agw[u] + r0 * q2_row_bytes,
-                                               gs, cnt, slice_n, QWEN4_N_EMBD) != 0 ||
-                        matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
-                                               auw[u] + r0 * q2_row_bytes,
-                                               us, cnt, slice_n, QWEN4_N_EMBD) != 0) {
-                        any_fail = 1;
-                    } else {
-                        for (size_t r = 0; r < cnt; r++) {
-                            float *dst_act = act_all + (off + r) * QWEN4_FFN_EXP + r0;
-                            for (size_t i = 0; i < slice_n; i++) {
-                                float g = gs[r * slice_n + i];
-                                dst_act[i] = (g / (1.0f + expf(-g))) * us[r * slice_n + i];
-                            }
-                        }
-                    }
-                    if (gs != gs_stack) free(gs);
-                    if (us != us_stack) free(us);
-                }
-
-                if (!any_fail) {
-                    for (size_t ci = 0; ci < n_cpu_u; ci++) {
-                        size_t u = cpu_active_u[ci];
-                        for (size_t p = cpu_start[u]; p < cpu_start[u] + cpu_cnt[u]; p++) {
-                            q8k_quant_row(act_all + p * QWEN4_FFN_EXP,
-                                          act_q8k + p * q8k_act_row, QWEN4_FFN_EXP);
-                        }
-                    }
+                {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:any_fail)
+#pragma omp for schedule(dynamic, 1)
 #endif
                     for (size_t tile = 0; tile < n_tiles; tile++) {
-                        size_t u = cpu_active_u[tile / 4u];
-                        size_t s = tile % 4u;
+                        size_t u = cpu_active_u[tile / n_sub];
+                        size_t s = tile % n_sub;
                         size_t off = cpu_start[u];
                         size_t cnt = cpu_cnt[u];
-                        const size_t slice_n = QWEN4_N_EMBD / 4u; /* 512 */
+                        const size_t slice_n = QWEN4_FFN_EXP / n_sub; /* 64 */
                         const size_t r0 = s * slice_n;
-                        const size_t q4_row_bytes = (QWEN4_FFN_EXP / 256u) * 144u;
-                        float ds_stack[8 * 512];
-                        float *ds = cnt <= 8 ? ds_stack : malloc(cnt * slice_n * sizeof(float));
-                        if (!ds) {
+                        const size_t q2_row_bytes = (QWEN4_N_EMBD / 256u) * 84u;
+                        float gs_stack[8 * 64], us_stack[8 * 64];
+                        float *gs = cnt <= 8 ? gs_stack : malloc(cnt * slice_n * sizeof(float));
+                        float *us = cnt <= 8 ? us_stack : malloc(cnt * slice_n * sizeof(float));
+                        if (!gs || !us) {
+                            if (gs != gs_stack) free(gs);
+                            if (us != us_stack) free(us);
                             any_fail = 1;
                             continue;
                         }
-                        if (matmul_q4k_q8k_prequant(act_q8k + off * q8k_act_row,
-                                                    adw[u] + r0 * q4_row_bytes,
-                                                    ds, cnt, slice_n, QWEN4_FFN_EXP) != 0) {
+                        if (matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
+                                                   agw[u] + r0 * q2_row_bytes,
+                                                   gs, cnt, slice_n, QWEN4_N_EMBD) != 0 ||
+                            matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
+                                                   auw[u] + r0 * q2_row_bytes,
+                                                   us, cnt, slice_n, QWEN4_N_EMBD) != 0) {
                             any_fail = 1;
                         } else {
                             for (size_t r = 0; r < cnt; r++) {
-                                size_t dst_slot = assign_tok[off + r] * QWEN4_TOP_K +
-                                                  (size_t) assign_slot[off + r];
-                                memcpy(all_exp_out + dst_slot * QWEN4_N_EMBD + r0,
-                                       ds + r * slice_n, slice_n * sizeof(float));
+                                float *dst_act = act_all + (off + r) * QWEN4_FFN_EXP + r0;
+                                for (size_t i = 0; i < slice_n; i++) {
+                                    float g = gs[r * slice_n + i];
+                                    dst_act[i] = (g / (1.0f + expf(-g))) * us[r * slice_n + i];
+                                }
                             }
                         }
-                        if (ds != ds_stack) free(ds);
+                        if (gs != gs_stack) free(gs);
+                        if (us != us_stack) free(us);
+                    }
+
+                    if (!any_fail) {
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                        for (size_t ci = 0; ci < n_cpu_u; ci++) {
+                            size_t u = cpu_active_u[ci];
+                            for (size_t p = cpu_start[u]; p < cpu_start[u] + cpu_cnt[u]; p++) {
+                                q8k_quant_row(act_all + p * QWEN4_FFN_EXP,
+                                              act_q8k + p * q8k_act_row, QWEN4_FFN_EXP);
+                            }
+                        }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                        for (size_t tile = 0; tile < n_tiles; tile++) {
+                            size_t u = cpu_active_u[tile / n_sub];
+                            size_t s = tile % n_sub;
+                            size_t off = cpu_start[u];
+                            size_t cnt = cpu_cnt[u];
+                            const size_t slice_n = QWEN4_N_EMBD / n_sub; /* 256 */
+                            const size_t r0 = s * slice_n;
+                            const size_t q4_row_bytes = (QWEN4_FFN_EXP / 256u) * 144u;
+                            float ds_stack[8 * 256];
+                            float *ds = cnt <= 8 ? ds_stack : malloc(cnt * slice_n * sizeof(float));
+                            if (!ds) {
+                                any_fail = 1;
+                                continue;
+                            }
+                            if (matmul_q4k_q8k_prequant(act_q8k + off * q8k_act_row,
+                                                        adw[u] + r0 * q4_row_bytes,
+                                                        ds, cnt, slice_n, QWEN4_FFN_EXP) != 0) {
+                                any_fail = 1;
+                            } else {
+                                for (size_t r = 0; r < cnt; r++) {
+                                    size_t dst_slot = assign_tok[off + r] * QWEN4_TOP_K +
+                                                      (size_t) assign_slot[off + r];
+                                    memcpy(all_exp_out + dst_slot * QWEN4_N_EMBD + r0,
+                                           ds + r * slice_n, slice_n * sizeof(float));
+                                }
+                            }
+                            if (ds != ds_stack) free(ds);
+                        }
                     }
                 }
             }
