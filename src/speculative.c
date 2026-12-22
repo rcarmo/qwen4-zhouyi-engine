@@ -244,7 +244,8 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
         }
     }
 
-    mtp->kv_cache = qwen4_attention_state_create(QWEN4_DEFAULT_CONTEXT);
+    size_t mtp_ctx_cap = (trunk && trunk->context_len > 0) ? trunk->context_len : QWEN4_DEFAULT_CONTEXT;
+    mtp->kv_cache = qwen4_attention_state_create(mtp_ctx_cap);
     if (!mtp->kv_cache) goto fail;
 
     /* Pre-pack compact 2-bit coarse head (`151.5 MiB`, 3.57x smaller than 540 MiB Q8_0)
@@ -1237,7 +1238,7 @@ int qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_
     memset(sess, 0, sizeof(*sess));
     sess->engine = engine;
     sess->mtp = mtp;
-    sess->capacity = QWEN4_DEFAULT_CONTEXT;
+    sess->capacity = engine->context_len > 0 ? engine->context_len : QWEN4_DEFAULT_CONTEXT;
     sess->tokens = malloc(sess->capacity * sizeof(int));
     sess->lineage_full_tokens = malloc(sess->capacity * sizeof(int));
     sess->step_ckpt = calloc(1, sizeof(qwen4_state_checkpoint));

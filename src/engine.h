@@ -50,6 +50,7 @@ typedef struct {
     float rms_eps;
     float expert_weights_scale;
     int   pos;               /* Current sequence position for stateful decode */
+    size_t context_len;      /* Configured KV/session context window (default 32768) */
 
     const uint8_t *token_embd_weight; /* [2048, 248320] Q8_0 (2176 B / row) */
     const uint8_t *output_weight;     /* [2048, 248320] Q8_0 */

@@ -17,7 +17,7 @@
   - **Speculative decode (`MTP2` `q2h` + `Q4_K` `blk.40` + Ranked Adaptive N-Gram `6/127`):** **`15.20 tok/s`** pure prose (`0` n-gram hits), **`16.59 tok/s`** C-code generation (**+73.4%** vs initial C `T=1`), **`17.69–17.80 tok/s`** code/header edits, and **`> 1.2 GiB` lower persistent RSS** (`-704 MiB` `FP16` KV + `-423 MiB` `Q4_K` MTP + `-77 MiB` `Q8_0` `hc_ffn_down`).
   - **Uncached `--npu` prefill:** **`39.87 tok/s`** cold / **`40.73 tok/s`** resident `MTP2 + N-Gram` (**+81.1%** vs `22.49` baseline, **+56.2%** vs `26.08` CPU; **`39.11 tok/s`** at `2,547` tok; **`37.06 tok/s`** at `3,879` tok) and **`43.62 tok/s`** cold / **`~52+ tok/s`** resident 40-layer trunk.
   - **Prefix / Branched / Tool-Loop TTFT:** **`127.2 ms`** exact continuation (`301x`), **`152.4 ms`** `Replay A` after `Sibling B` (`251x`), **`3.40 s`** `Sibling B` suffix edit (`11.3x`, `vllm#75424`), **`2.84 s`** `preserve_thinking: false` Turn 2 (`13.4x`, `vllm#75697`), and **`0.65–1.37 s`** live `pi` tool-result turns (`99.2–99.5%` cached even at `3,981` tok).
-- **Live OpenAI Server, `systemd` Unit & Local Pi Provider:** `qwen4-zhouyi-engine.service` (`systemd/user/qwen4-zhouyi-engine.service`, staged via `make install-service` into `~/.local/lib/qwen4-zhouyi-engine/`) serves `http://0.0.0.0:9932/` (Web UI + `/v1/chat/completions`, `/v1/chat/completions/control`, `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tools`, `/tokenize`, `/detokenize`, `/health`) with clean `SIGTERM` `/dev/aipu` teardown (`329 ms`, `ExecMainStatus=0`, `aipu_refcnt=0`) and is configured in `~/.pi/agent/models.json` as `zhouyi-qwen4/qwen4-35b-a3b`.
+- **Live OpenAI Server, `systemd` Unit (`128K` ctx) & Local Pi Provider:** `qwen4-zhouyi-engine.service` (`systemd/user/qwen4-zhouyi-engine.service`, `--ctx-size 131072`, staged via `make install-service` into `~/.local/lib/qwen4-zhouyi-engine/`) serves `http://0.0.0.0:9932/` with unbounded-to-EOS generation (`max_tokens` / `n_predict <= 0` uses full remaining `128K` context window, never capped at `2048`/`8192`), clean `SIGTERM` `/dev/aipu` teardown (`329 ms`, `ExecMainStatus=0`, `aipu_refcnt=0`), and `contextWindow: 131072, maxTokens: 131072` in `~/.pi/agent/models.json` (`zhouyi-qwen4/qwen4-35b-a3b`).
 
 ---
 
@@ -136,10 +136,10 @@ dc1e0e4dd6ac7d5f9d97e3ce52cfad9aa18f22a52d7d4def7c1bfb8410b91870  src/npu_prefil
 10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/quant_sve.c
 516193ff973362ddf56d7f990e5d20ac55decf9fe16a686346ef00b4502f02ab  src/tokenizer.c
 3408cc75ea67a06c0a5ef4a07437f02676912a6b12db60ef73e96c2a2a7e503d  src/layers.c
-8604e14b4a0c8d95cc816a4d7a9329bf6f25c847c973b6115db31e68b2e918a6  src/engine.c
-950c6a985e873fc958579682bc3c1f7c4ccabfea88c84d7011ff85a4597f3a6d  src/speculative.c
-7fe41bb266e368dbdfe55d76f5631d29887b563f471c4f03ad606fa2884226cd  tools/engine_main.c
-264bbead4c8076893e7e8d246dda44e9d1156e1038584271e681b7a3401f7e91  tools/engine_server.c
+4f2c59b9601f116a0a850b28317b21ac325cd22a902df8236a0206378eb27cea  src/engine.c
+1ba678682a9a0098f9681af09eea3431beb6c121d85f434850d24fb77a987ad9  src/speculative.c
+b9fea4c3ab293f81bf8e91d25f1d9f6e159197ee5b491e86a1a833331e383410  tools/engine_main.c
+18d9578022c93a83277c181e7875e3e06784354b5706ec50c05db71be73bad11  tools/engine_server.c
 b6a4f2665f5057f762e5dfefb33783b467819160f7a050bdb7a323e424b35fc5  tools/check_cpu.c
 5ae5981bac04abdc368e5731f17c2b5ddad1aa700a0cdcf87b04ad8e7897f88f  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html

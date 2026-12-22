@@ -71,8 +71,8 @@ Add the `zhouyi-qwen4` provider entry under `"providers"` in `~/.pi/agent/models
             "xhigh": "xhigh"
           },
           "input": ["text"],
-          "contextWindow": 32768,
-          "maxTokens": 8192,
+          "contextWindow": 131072,
+          "maxTokens": 131072,
           "promptCache": { "short": 300, "long": 3600 },
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
         }

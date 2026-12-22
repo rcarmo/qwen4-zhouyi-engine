@@ -1614,13 +1614,15 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
                               jobj_num(req, "max_tokens",
                                        jobj_num(req, "n_predict", -1.0)));
     int max_toks = (int) raw_max;
-    /* Llama Chat Web UI sends `max_tokens: -1` / `n_predict: -1` for unbounded up to EOS */
-    if (max_toks <= 0) max_toks = 2048;
-    if (max_toks > 8192) max_toks = 8192;
-    if (prompt_len + 8u < srv->session.capacity) {
-        int room = (int) (srv->session.capacity - prompt_len - 4u);
-        if (max_toks > room) max_toks = room;
+    /* Unbounded by default (`max_tokens <= 0` or `-1` from Llama Chat Web UI / omitted OpenAI field):
+     * allow generating all the way up to EOS or the remaining context window (never cap at 2048/8192!). */
+    int room = 0;
+    if (prompt_len + 4u < srv->session.capacity) {
+        room = (int)(srv->session.capacity - prompt_len - 4u);
+    } else if (prompt_len < srv->session.capacity) {
+        room = (int)(srv->session.capacity - prompt_len);
     }
+    if (max_toks <= 0 || max_toks > room) max_toks = room;
     if (max_toks < 1) max_toks = 1;
 
     gp->max_tokens       = max_toks;
@@ -1732,13 +1734,17 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         gp.reasoning_reuse = inferred_reuse;
     }
 
-    if (prompt_tv.len + (size_t) gp.max_tokens > srv->session.capacity) {
+    if (prompt_tv.len >= srv->session.capacity ||
+        prompt_tv.len + (size_t) gp.max_tokens > srv->session.capacity) {
+        char err_msg[128];
+        snprintf(err_msg, sizeof(err_msg),
+                 "Prompt (%zu tokens) exceeds configured context window (%zu)",
+                 prompt_tv.len, srv->session.capacity);
         srv->is_processing = 0;
         pthread_mutex_unlock(&srv->infer_lock);
         free(prompt_tv.ids);
         jval_free(req);
-        send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error",
-                          "Prompt + max_tokens exceeds configured context window (32768)");
+        send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error", err_msg);
         return;
     }
 
@@ -2609,6 +2615,8 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
 
     qwen4_setup_omp_topology(argv, "300000");
+    /* Default server context window to 128K (131072) unless overridden by QWEN4_CTX_SIZE / --ctx-size */
+    setenv("QWEN4_CTX_SIZE", "131072", 0);
 
     if (pin_perf_cores() != 0) {
         fprintf(stderr, "engine_server: warning: could not pin performance CPUs: %s\n", strerror(errno));
@@ -2671,6 +2679,8 @@ int main(int argc, char **argv) {
             ngram_rank = 0;
         } else if (strcmp(argv[i], "--mtp-draft-max") == 0 && i + 1 < argc) {
             mtp_draft_max = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "--ctx-size") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
+            setenv("QWEN4_CTX_SIZE", argv[++i], 1);
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
         } else if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) {

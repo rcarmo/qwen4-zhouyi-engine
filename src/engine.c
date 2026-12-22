@@ -92,9 +92,18 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
         blk->down_exps = (const uint8_t *) dd;
     }
 
+    size_t ctx_cap = QWEN4_DEFAULT_CONTEXT;
+    {
+        const char *env_ctx = getenv("QWEN4_CTX_SIZE");
+        if (env_ctx && *env_ctx) {
+            long v = strtol(env_ctx, NULL, 10);
+            if (v >= 512 && v <= 1048576) ctx_cap = (size_t) v;
+        }
+    }
+    ctx->context_len = ctx_cap;
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         if (ctx->blocks[b].is_qsa) {
-            ctx->kv_cache[b] = qwen4_attention_state_create(QWEN4_DEFAULT_CONTEXT);
+            ctx->kv_cache[b] = qwen4_attention_state_create(ctx_cap);
             if (!ctx->kv_cache[b]) goto fail;
         } else {
             ctx->ssm_state[b] = qwen4_recurrent_state_create();

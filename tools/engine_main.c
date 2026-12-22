@@ -87,8 +87,8 @@ typedef struct {
 static int generate_speculative(const char *prompt, int max_tokens,
                                 const char *const paths[3], int use_npu,
                                 const cli_spec_opts *sopts) {
-    if (!prompt || max_tokens < 1 || max_tokens > 4096 || !sopts) {
-        fprintf(stderr, "engine_main: invalid prompt or --max-tokens (expected 1..4096)\n");
+    if (!prompt || max_tokens == 0 || !sopts) {
+        fprintf(stderr, "engine_main: invalid prompt or --max-tokens\n");
         return 2;
     }
     gguf_model_set set;
@@ -180,9 +180,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
 
     size_t prompt_cap = strlen(prompt) * 4 + 64;
     int *prompt_ids = malloc(prompt_cap * sizeof(int));
-    int *generated = malloc((size_t) max_tokens * sizeof(int));
-    if (!prompt_ids || !generated) {
-        free(prompt_ids); free(generated);
+    if (!prompt_ids) {
         qwen4_session_cleanup(&sess);
         if (npu_ready) prefill_cleanup(&npu_prefill);
         if (npu_opened) zhouyi_close(&npu_dev);
@@ -195,9 +193,24 @@ static int generate_speculative(const char *prompt, int max_tokens,
 
     size_t prompt_n = 0;
     if (tokenizer_encode(&tokenizer, prompt, prompt_ids, prompt_cap, &prompt_n) != 0 ||
-        prompt_n == 0 || prompt_n + (size_t) max_tokens > QWEN4_DEFAULT_CONTEXT) {
+        prompt_n == 0 || prompt_n >= sess.capacity) {
         fprintf(stderr, "engine_main: tokenization failed or prompt exceeds context\n");
-        free(prompt_ids); free(generated);
+        free(prompt_ids);
+        qwen4_session_cleanup(&sess);
+        if (npu_ready) prefill_cleanup(&npu_prefill);
+        if (npu_opened) zhouyi_close(&npu_dev);
+        qwen4_mtp_cleanup(&mtp);
+        forward_pass_cleanup(&ctx);
+        tokenizer_cleanup(&tokenizer);
+        gguf_set_close(&set);
+        return 1;
+    }
+    if (max_tokens < 0 || prompt_n + (size_t) max_tokens > sess.capacity) {
+        max_tokens = (int)(sess.capacity - prompt_n);
+    }
+    int *generated = malloc((size_t) max_tokens * sizeof(int));
+    if (!generated) {
+        free(prompt_ids);
         qwen4_session_cleanup(&sess);
         if (npu_ready) prefill_cleanup(&npu_prefill);
         if (npu_opened) zhouyi_close(&npu_dev);
@@ -323,8 +336,8 @@ static char *read_prompt_file(const char *path) {
 }
 
 static int generate(const char *prompt, int max_tokens, const char *const paths[3], int use_npu) {
-    if (!prompt || max_tokens < 1 || max_tokens > 4096) {
-        fprintf(stderr, "engine_main: invalid prompt or --max-tokens (expected 1..4096)\n");
+    if (!prompt || max_tokens == 0) {
+        fprintf(stderr, "engine_main: invalid prompt or --max-tokens\n");
         return 2;
     }
     gguf_model_set set;
@@ -380,11 +393,14 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
 
     size_t prompt_n = 0;
     if (tokenizer_encode(&tokenizer, prompt, prompt_ids, prompt_cap, &prompt_n) != 0 ||
-        prompt_n == 0 || prompt_n > QWEN4_DEFAULT_CONTEXT) {
+        prompt_n == 0 || prompt_n >= ctx.context_len) {
         fprintf(stderr, "engine_main: tokenization failed or prompt exceeds context\n");
         free(prompt_ids); free(logits);
         forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
         return 1;
+    }
+    if (max_tokens < 0 || prompt_n + (size_t) max_tokens > ctx.context_len) {
+        max_tokens = (int)(ctx.context_len - prompt_n);
     }
 
     printf("timing: begins after GGUF/tokenizer/model/state initialization\n"
@@ -403,7 +419,13 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
     double prefill_cpu = cpu_ms() - c_prefill;
 
     int rc = 0;
-    int generated[4096];
+    int *generated = malloc((size_t) max_tokens * sizeof(int));
+    if (!generated) {
+        fprintf(stderr, "engine_main: allocation failed\n");
+        free(prompt_ids); free(logits);
+        forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
+        return 1;
+    }
     int ngenerated = 0;
     double decode_sum_ms = 0.0;
     double decode_cpu_sum = 0.0;
@@ -459,7 +481,7 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
            (unsigned long long) (npu_ready ? (npu_prefill.completed_gate_jobs + npu_prefill.completed_up_jobs + npu_prefill.completed_down_jobs) : 0),
            tokenizer.eos_id);
 
-    free(prompt_ids); free(logits);
+    free(generated); free(prompt_ids); free(logits);
     ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
     if (npu_ready) prefill_cleanup(&npu_prefill);
     if (npu_opened && zhouyi_close(&npu_dev) != 0) rc = 1;
