@@ -980,28 +980,45 @@ int prefill_ensure_expert_bundle(prefill_ctx *ctx, int layer_idx, int expert_id,
     return slot;
 }
 
-static int run_q2k_gu_arena(prefill_ctx *ctx, const uint32_t b_heads[4]) {
+static int run_q2k_gu_fused_arena(prefill_ctx *ctx, const uint32_t g_heads[4]) {
     zhouyi_dev *dev = ctx->dev;
     uint32_t a_addr = 0, c_addr = 0, desc_addr = 0;
-    if (zhouyi_dev_addr_checked(dev, &ctx->a_gu_buf, &a_addr) != 0 ||
+    if (ctx->c_gu_buf.nbytes < 2u * NPU_F16_C_BYTES ||
+        zhouyi_dev_addr_checked(dev, &ctx->a_gu_buf, &a_addr) != 0 ||
         zhouyi_dev_addr_checked(dev, &ctx->c_gu_buf, &c_addr) != 0 ||
         zhouyi_dev_addr_checked(dev, &ctx->gu_job.desc_buf, &desc_addr) != 0) {
         return -1;
     }
+    if ((uint64_t) c_addr + 2u * NPU_F16_C_BYTES > ZHOUYI_ASID0_LIMIT) {
+        errno = ERANGE;
+        return -1;
+    }
+    for (int h = 0; h < 4; h++) {
+        if ((uint64_t) g_heads[h] + 2u * NPU_Q2K_EXPERT_BYTES > ZHOUYI_ASID0_LIMIT) {
+            errno = ERANGE;
+            return -1;
+        }
+    }
     npu_q4m_plan plan;
     if (npu_build_q2k_gu_plan(&plan, a_addr, (size_t) ctx->a_gu_buf.nbytes,
-                              b_heads[0], NPU_Q2K_B_BYTES,
+                              g_heads[0], NPU_Q2K_B_BYTES,
                               c_addr, (size_t) ctx->c_gu_buf.nbytes, desc_addr) != 0) {
         return -1;
     }
-    const uint32_t b_group = 16u * ZHOUYI_Q2K_SLICE_BYTES;
-    const uint32_t ng_piece[3] = {4u, 4u, 3u};
+    plan.c_need_bytes = 2u * NPU_F16_C_BYTES;
+    /* Concatenate 11 gate N-groups + 11 up N-groups = 22 contiguous groups ({8, 7, 7} across 3 TECs/head)! */
+    const uint32_t b_group      = 16u * ZHOUYI_Q2K_SLICE_BYTES;
+    const uint32_t c_group      = 2u * NPU_F16_NS * 768u;
+    const uint32_t c_fused_head = 22u * c_group;
+    const uint32_t ng_piece[3]  = {8u, 7u, 7u};
     for (uint32_t i = 0; i < 12u; i++) {
         uint32_t h = i / 3u, pc = i % 3u, g0 = 0;
         for (uint32_t p = 0; p < pc; p++) g0 += ng_piece[p];
-        plan.words[i][1] = b_heads[h] + g0 * b_group;
+        plan.words[i][1] = g_heads[h] + g0 * b_group;
+        plan.words[i][2] = c_addr + h * c_fused_head + g0 * c_group;
+        plan.words[i][8] = ng_piece[pc];
     }
-    plan.words[12][1] = b_heads[0];
+    plan.words[12][1] = g_heads[0];
     return npu_job_exec_prepared(&ctx->gu_job, &plan,
                                  &ctx->a_gu_buf, &ctx->expert_arena_buf, &ctx->c_gu_buf);
 }
@@ -1134,29 +1151,23 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
         const float *c_dn_va = (const float *) ctx->c_buf.va;
 
         if (all_in_arena) {
-            uint32_t g_addrs[4], u_addrs[4], d_addrs[4];
+            uint32_t g_addrs[4], d_addrs[4];
             for (int h = 0; h < 4; h++) {
                 uint32_t base_a = ctx->expert_arena_base + (uint32_t) arena_slots[h] * NPU_BUNDLE_STRIDE;
                 g_addrs[h] = base_a + NPU_BUNDLE_GATE_OFF;
-                u_addrs[h] = base_a + NPU_BUNDLE_UP_OFF;
                 d_addrs[h] = base_a + NPU_BUNDLE_DOWN_OFF;
             }
-            if (run_q2k_gu_arena(ctx, g_addrs) != 0) return -1;
-            ctx->completed_gate_jobs++; ctx->completed_jobs++;
+            if (run_q2k_gu_fused_arena(ctx, g_addrs) != 0) return -1;
+            ctx->completed_gate_jobs++;
+            ctx->completed_up_jobs++;
+            ctx->completed_jobs++;
+            const size_t c_half_floats = NPU_F16_C_BYTES / 16u;
             for (size_t h = 0; h < active_heads; h++) {
-                unpack_c_tiles_direct(c_gu_va + h * (NPU_F16_C_BYTES / 16u),
-                                      NPU_F16_NGROUPS, 2u, NPU_F16_NS,
-                                      (size_t) counts[h], 512u,
-                                      gate_out + h * 24u * 512u);
-            }
-
-            if (run_q2k_gu_arena(ctx, u_addrs) != 0) return -1;
-            ctx->completed_up_jobs++; ctx->completed_jobs++;
-            for (size_t h = 0; h < active_heads; h++) {
-                unpack_c_tiles_direct(c_gu_va + h * (NPU_F16_C_BYTES / 16u),
-                                      NPU_F16_NGROUPS, 2u, NPU_F16_NS,
-                                      (size_t) counts[h], 512u,
-                                      up_out + h * 24u * 512u);
+                const float *ch = c_gu_va + h * (2u * c_half_floats);
+                unpack_c_tiles_direct(ch,                 NPU_F16_NGROUPS, 2u, NPU_F16_NS,
+                                      (size_t) counts[h], 512u, gate_out + h * 24u * 512u);
+                unpack_c_tiles_direct(ch + c_half_floats, NPU_F16_NGROUPS, 2u, NPU_F16_NS,
+                                      (size_t) counts[h], 512u, up_out   + h * 24u * 512u);
             }
 
             for (int h = 0; h < 4; h++) {
@@ -1635,7 +1646,7 @@ int prefill_init(prefill_ctx *ctx, zhouyi_dev *dev, int layer_idx, const char *a
 
     if (zhouyi_req_buf(dev, &ctx->a_gu_buf,    NPU_F16_A_BYTES,      AIPU_MM_DATA_TYPE_REUSE) != 0 ||
         zhouyi_req_buf(dev, &ctx->b_gu_buf,    NPU_Q2K_B_BYTES,      AIPU_MM_DATA_TYPE_REUSE) != 0 ||
-        zhouyi_req_buf(dev, &ctx->c_gu_buf,    NPU_F16_C_BYTES,      AIPU_MM_DATA_TYPE_REUSE) != 0 ||
+        zhouyi_req_buf(dev, &ctx->c_gu_buf,    2u * NPU_F16_C_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||
         zhouyi_req_buf(dev, &ctx->a_buf,       NPU_Q4M_DOWN_A_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||
         zhouyi_req_buf(dev, &ctx->b_down_buf,  NPU_Q4M_DOWN_B_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||
         zhouyi_req_buf(dev, &ctx->c_buf,       NPU_Q4M_DOWN_C_BYTES, AIPU_MM_DATA_TYPE_REUSE) != 0 ||

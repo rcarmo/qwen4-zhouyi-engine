@@ -95,6 +95,12 @@ int    q2h_pack_from_q8_0(const uint8_t *B_q8, uint8_t *B_q2h, size_t N, size_t 
 int    matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
                                size_t N, size_t K, int *out_best_id, float *out_top1_prob);
 
+/* Column-equilibrated BF16 -> Q8_0 quantizer (eliminates channel/singular-value outliers!) */
+int    bf16_SmoothQuant_to_q8_0(const uint16_t *B_bf16, uint8_t *B_q8, float *out_col_scale,
+                                size_t N, size_t K, float alpha);
+int    q8_0_requant_q2k(const uint8_t *src_q8, uint8_t *dst_q2k, size_t n_rows, size_t K);
+int    q8_0_requant_q4k(const uint8_t *src_q8, uint8_t *dst_q4k, size_t n_rows, size_t K);
+
 #ifdef __ARM_FEATURE_SVE
 void  q2h_dot_pair_sve128(const uint8_t *aq, const float *a2, const float *abias,
                           const uint8_t *r0, const uint8_t *r1, size_t npairs,

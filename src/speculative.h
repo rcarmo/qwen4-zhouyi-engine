@@ -69,6 +69,9 @@ typedef struct {
     const uint8_t    *gate_exps;
     const uint8_t    *up_exps;
     const uint8_t    *down_exps;
+    uint8_t          *owned_gate_exps;
+    uint8_t          *owned_up_exps;
+    uint8_t          *owned_down_exps;
     uint32_t          gate_exp_type;
     uint32_t          up_exp_type;
     uint32_t          down_exp_type;

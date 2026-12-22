@@ -8,12 +8,12 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 
 | Workload | `llama.cpp` Baseline | Initial C Baseline | Current Engine | Gain vs Initial C | Gain vs `llama.cpp` |
 |---|---:|---:|---:|---:|---:|
-| **Single-token target-only (`T=1`, no speculation)** | `7.66–8.43 tok/s` (`118.6–130.6 ms`) | `8.79–9.57 tok/s` (`104.5–113.7 ms`) | **`11.08 tok/s`** (`85.9–90.3 ms`) | **+15.8% to +26.0%** | **+31.4% to +44.6%** |
-| **Short-prompt chat/summary (`MTP2 + N-Gram`)** | ~`10.3 tok/s` | `9.17–10.92 tok/s` | **`13.90–14.43 tok/s`** (`69.3–71.9 ms`) | **+32.1% to +51.6%** | **+35% to +40%** |
-| **Pure prose generation (64 tok, `0` n-gram hits)** | `10.26 tok/s` | ~`11.4 tok/s` | **`15.07 tok/s`** (`66.4 ms`, `32/39` MTP2) | **+32.2%** | **+46.9%** |
-| **Pure C-code generation (128 tok, quicksort)** | ~`12.5 tok/s` | ~`12.9 tok/s` | **`15.68 tok/s`** (`63.8 ms`, `chain_pmin=0.75`) | **+21.6%** (**+63.8%** vs `T=1`) | **+25.4%** (**+104.7%** vs `T=1`) |
+| **Single-token target-only (`T=1`, no speculation)** | `7.66–8.43 tok/s` (`118.6–130.6 ms`) | `8.79–9.57 tok/s` (`104.5–113.7 ms`) | **`11.23–11.88 tok/s`** (`84.2–89.1 ms`) | **+17.3% to +35.2%** | **+33.2% to +55.1%** |
+| **Short-prompt chat/summary (`MTP2 + N-Gram`)** | ~`10.3 tok/s` | `9.17–10.92 tok/s` | **`13.90–14.65 tok/s`** (`68.3–71.9 ms`) | **+32.1% to +59.8%** | **+35% to +42%** |
+| **Pure prose generation (128 tok, `Q4_K` `blk.40`)** | `10.26 tok/s` | ~`11.4 tok/s` | **`15.20 tok/s`** (`65.8 ms`, `60/78` MTP2) | **+33.3%** | **+48.1%** |
+| **Pure C-code generation (128 tok, quicksort)** | ~`12.5 tok/s` | ~`12.9 tok/s` | **`16.59 tok/s`** (`60.3 ms`, `68/76` MTP2) | **+28.6%** (**+73.4%** vs init `T=1`) | **+32.7%** (**+116.6%** vs `T=1`) |
 | **Code / C-header edit (240 tok, `N-Gram 6/127 + MTP2`)** | `13.11 tok/s` | `13.30–14.03 tok/s` | **`17.69–17.80 tok/s`** (`56.2–56.5 ms`) | **+26.9% to +33.8%** (**+86.0%** vs `T=1`) | **+35.8%** (**+132.4%** vs `T=1`) |
-| **Live `pi` agentic tool-loop (`2.5K–3.2K` tok context)** | — | `8.22–11.58 tok/s` *(pre-QSA/worker opt)* | **`11.23–15.44 tok/s`** (`13.57` `edit`, `13.83` `bash`) | **+19% to +30%** across 9 turns | — |
+| **Live `pi` agentic tool-loop (`2.5K–4.0K` tok context)** | — | `8.22–11.58 tok/s` *(pre-QSA/worker opt)* | **`10.59–15.44 tok/s`** (`FP16` KV `QSA=11.3 ms`) | **+19% to +30%** (`-1.2 GiB` RSS) | — |
 
 ---
 
@@ -24,11 +24,10 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 | **366 tok** (`MTP2 + N-Gram`, resident ASID0) | `27.59 tok/s` (`13.26 s`) | `22.49 tok/s` | **`37.00–37.50 tok/s`** (`9.76–9.89 s`) | **+35.9%** vs CPU (**+66.7%** vs baseline) |
 | **366 tok** (`40`-layer Trunk, resident ASID0) | `28.00 tok/s` (`13.07 s`) | `22.49 tok/s` | **`48.27 tok/s`** (`7.58 s`) | **+72.4%** vs CPU (**+114.6%** vs baseline) |
 | **730 tok** (`MTP2 + N-Gram` C-header prompt) | ~`26.5 tok/s` (`27.5 s`) | `22.49 tok/s` | **`38.20 tok/s`** (`19.11 s`) | **+44.2%** vs CPU (**+69.9%** vs baseline) |
-| **1,292–1,359 tok** (`MTP2 + N-Gram`, cold ASID0) | `26.08 tok/s` (`49.54 s`) | `22.49 tok/s` | **`35.49 tok/s`** (`38.29 s`) | **+36.1%** vs CPU (**+57.8%** vs baseline) |
-| **1,292–1,347 tok** (`MTP2 + N-Gram`, resident ASID0) | `26.08 tok/s` (`49.54 s`) | `22.49 tok/s` | **`37.58–38.42 tok/s`** (`35.01–35.84 s`) | **+47.3%** vs CPU (**+70.8%** vs baseline) |
-| **1,292 tok** (`40`-layer Trunk, resident ASID0) | `26.08 tok/s` (`49.54 s`) | `22.49 tok/s` | **`47.92 tok/s`** (`26.96 s`) | **+83.7%** vs CPU (**+113.1%** vs baseline) |
-| **1,489 tok** (`40`-layer Trunk, cold / resident ASID0) | `24.87 tok/s` (`59.88 s`) | `22.49 tok/s` | **`40.66 / 47.62 tok/s`** (`36.62 / 31.27 s`) | **+63.5% / +91.5%** vs CPU (**+111.7%** vs baseline) |
-| **2,441 tok** (`pi` cold system + tools prompt, `MTP2`) | — | `22.49 tok/s` | **`35.21 tok/s`** (`69.32 s`, cold ASID0) | **+56.6%** vs baseline |
+| **1,292–1,359 tok** (`MTP2 + N-Gram`, cold ASID0 + WY `BT=64`) | `26.08 tok/s` (`49.54 s`) | `22.49 tok/s` | **`39.87 tok/s`** (`33.44 s`) | **+52.9%** vs CPU (**+77.3%** vs baseline) |
+| **1,295 tok** (`MTP2 + N-Gram`, resident ASID0 + WY `BT=64`) | `26.08 tok/s` (`49.54 s`) | `22.49 tok/s` | **`40.73 tok/s`** (`31.79 s`) | **+56.2%** vs CPU (**+81.1%** vs baseline) |
+| **1,310 tok** (`40`-layer Trunk, cold ASID0 + fused `gu` + WY `BT=64`) | `26.08 tok/s` (`49.54 s`) | `22.49 tok/s` | **`43.62 tok/s`** (`30.03 s`, `29.33 s` fwd) | **+67.3%** vs CPU (**+93.9%** vs baseline) |
+| **2,547–3,879 tok** (`pi` deep-context uncached, `MTP2 + N-Gram`) | — | `22.49 tok/s` | **`39.11 / 37.06 tok/s`** (`65.1 / 104.7 s`) | **+64.8% to +73.9%** vs baseline |
 
 ---
 
@@ -48,11 +47,11 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 
 | Component | Baseline | Optimized | Notes |
 |---|---:|---:|---|
-| **Zhouyi NPU 24-row Mixed `Q2_K`+`Q4_K` MoE (`hw-prefill`)** | `14.36 ms` (FP16) / `99.1 ms` CPU | **`5.98–6.26 ms` warm** | `2.3x` faster than FP16 NPU, `12–15x` faster than CPU |
-| **40-layer `forward(T=1)` (`pos < 64`)** | `105.3 ms` | **`87.7 ms`** | `HC=14.9, GDN=29.0, QSA=8.1, MoE=22.6, head=13.1 ms` |
-| **40-layer `forward(T=2)` (`pos < 64` / `pos = 3,000`)** | `122.5 ms` / `163.8 ms` | **`111.5 ms` / `125.4 ms`** | Register-tiled 8-head QSA cut `pos=3K` QSA `42 ms -> 17.3 ms` |
-| **40-layer `forward(T=3)` (`pos < 64` / `pos = 3,000`)** | `152.1 ms` / `231.2 ms` | **`136.3 ms` / `163.3 ms`** | Single-pass `3x2` `Q8_0` & `BF16` + persistent OpenMP worker |
-| **40-layer `forward(T=9)` (`pos = 3,000` n-gram verify)** | `533.6 ms` (`QSA=138.5 ms`) | **`368.6 ms`** (`QSA=62.7 ms`) | `-165 ms/step` on wide n-gram verifications |
+| **Zhouyi NPU 24-row Mixed `Q2_K`+`Q4_K` MoE (`hw-prefill`)** | `14.36 ms` (FP16) / `103.5 ms` CPU | **`5.84 ms` warm** | Fused single-launch `gate+up` (`22` N-groups) + `q4m` `down` |
+| **40-layer `forward(T=1)` (`pos < 64` / `pos = 2,434`)** | `105.3 ms` | **`84.2 ms` / `88.1 ms`** | `HC=13.2` (`Q8_0` `hc_ffn_down`), `QSA=11.3 ms` @ `pos=2.4K` (`FP16` KV) |
+| **40-layer `forward(T=2)` (`pos < 64` / `pos = 2,434`)** | `122.5 ms` / `163.8 ms` | **`105.6 ms` / `113.7 ms`** | `FP16` KV + `Q8_0` `hc_ffn_down` cut `pos=2.4K` `QSA` to `13.6 ms` |
+| **40-layer `forward(T=3)` (`pos < 64` / `pos = 2,434`)** | `152.1 ms` / `231.2 ms` | **`134.0 ms` / `140.7 ms`** | `QSA=16.4 ms` @ `score_n=2,048` (`-35%` vs `FP32` KV) |
+| **30-layer Gated Delta-Net (`T=1,310` prefill)** | `10,133 ms` (serial) | **`7,745 ms` (`BT=64` WY)** | `-2.39 s/pass` via `4x4` NEON `S_prev * {K,Q}^T` + rank-64 update |
 
 ---
 

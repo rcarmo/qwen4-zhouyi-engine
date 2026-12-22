@@ -50,6 +50,10 @@ typedef struct {
     float       *scratch_di;
     float       *scratch_lo;
     float       *scratch_gate;
+    float       *owned_norm;    /* optional column-equilibrated norm [8192] */
+    float       *up_col_scale;  /* optional column-equilibrated scale [256] */
+    uint8_t     *owned_up_q8;   /* optional equilibrated BF16->Q8_0 up projection */
+    uint8_t     *owned_down_q8; /* optional equilibrated BF16->Q8_0 down_inject projection */
     struct prefill_ctx *npu;
     int          npu_slot_down; /* >=0 for Q8_0 hc_attn_down_inject on Zhouyi NPU */
     int          npu_slot_up;   /* >=0 for Q8_0 hc_attn_up on Zhouyi NPU */
@@ -248,12 +252,12 @@ typedef struct {
 #define QWEN4_ROPE_DIM            64
 
 typedef struct {
-    size_t capacity;
-    size_t n_tokens;
-    float *k;            /* [capacity, 2, 256] */
-    float *v;            /* [capacity, 2, 256] */
-    float *index_raw;    /* [capacity, 128] */
-    float *index_pooled; /* [pool_capacity, 128] */
+    size_t    capacity;
+    size_t    n_tokens;
+    uint16_t *k;            /* [capacity, 2, 256] IEEE FP16 (halves KV RAM & scattered DRAM gathers!) */
+    uint16_t *v;            /* [capacity, 2, 256] IEEE FP16 */
+    float    *index_raw;    /* [capacity, 128] */
+    float    *index_pooled; /* [pool_capacity, 128] */
 } qwen4_attention_state;
 
 void *qwen4_attention_state_create(size_t capacity);

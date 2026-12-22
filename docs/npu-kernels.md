@@ -32,9 +32,9 @@ All 128-bit Zhouyi X2 VLIW instruction bundles (`text`) and 32-byte DMA descript
 
 1. **Zero-Copy Routed Expert Bundle Arena (`expert_arena_buf`):**
    - Stores up to **`720` complete `(gate_q2k, up_q2k, down_q4k)` expert bundles** (`18` hottest experts/layer x `40` layers, `1,744,896 B` 4 KB-aligned stride, `~1.17 GiB` default via `QWEN4_NPU_EXPERT_MB`) directly inside ASID0 memory.
-   - `run_q2k_gu_arena()` and `run_q4m_down_arena()` point each TEC group's 32-bit `B` base address directly into `expert_arena_buf` (**`0 B` per-launch weight `memcpy`**).
-2. **Resident Dense `Q8_0` Slots (`168` slots, `QWEN4_NPU_DENSE_MB`):**
-   - Packs dense `Q8_0` matrices once on first cold prefill (`>= 64` rows) using OpenMP-parallel `q8_0_pack_q8f_matrix()` and reuses them across all subsequent requests with zero weight copies.
+   - `run_q2k_gu_fused_arena()` streams all **`22` contiguous `(gate_q2k, up_q2k)` N-groups (`{8, 7, 7}` across 3 TECs/head)** in a single `ZHOUYI_KERN_Q2K` launch (cutting ASID0 MoE NPU launches by `33%` and halving `A` DMA reads; **`5.84 ms` warm** in `make hw-prefill`), followed by `run_q4m_down_arena()` (**`0 B` per-launch weight `memcpy`**).
+2. **Resident Dense `Q8_0` Slots (`256` slots, `QWEN4_NPU_DENSE_MB`):**
+   - Packs full-TEC (`N >= 576`) dense `Q8_0` matrices once on first cold prefill (`>= 64` rows) using OpenMP-parallel `q8_0_pack_q8f_matrix()` and reuses them across all subsequent requests; narrow `N = 260` HC down projections stay on 8-core SVE2 `4x2` to avoid 50% TEC under-utilization.
 3. **Direct Burst Unpacking & Async Worker Overlap:**
    - `pack_a_slices_ptrs()` gathers routed token activations directly from row pointers without intermediate `gu_inputs` staging.
    - `unpack_c_tiles_direct()` streams each complete `(max_rb * ns * 768 B)` group (`<= 64.5 KiB`) from uncached `/dev/aipu` `mmap` memory in one unbroken 64-B NEON `vld1q_u8_x4` AXI4 burst into stack L1/L2 before scattering to row-major output (eliminating `17.3 MiB` of host staging buffers).

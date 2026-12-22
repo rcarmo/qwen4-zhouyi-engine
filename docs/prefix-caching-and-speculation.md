@@ -9,7 +9,7 @@ This document covers the Copy-on-Write (CoW) recurrent state arena, multi-offset
 Each of Qwen4's 30 Gated Delta-Net blocks maintains a `[32, 128, 128]` FP32 recurrent state (`2 MiB` per block, `60 MiB` across all 30 blocks).
 - Instead of copying `60 MiB` on every speculative verification step or prefix checkpoint, `qwen4_recurrent_state` manages a pool of lazily allocated 2 MiB slabs (`slabs[40]`, `refcnt[40]`).
 - Saving a checkpoint (`ssm_cow_snap_retain`) or restoring a checkpoint (`ssm_cow_restore_from_snap`) is an **$O(1)$ integer refcount update (`0 B` `memcpy`, `~2 us`)**.
-- During `ssm_run_multi_ex()`, if `refcnt[active_slab] == 1`, the recurrence updates the slab in-place in L1 registers; if `refcnt > 1`, `gdn_scale_dot_cow_128()` streams from the shared read-only slab into a freshly claimed slab in the same pass without a separate copy.
+- During `ssm_run_multi_ex()`, short decode/verify batches (`seq_len < 32`) update the slab in-place in L1 registers (`gdn_scale_dot_cow_128` when `refcnt > 1`), while prefill (`seq_len >= 32`) factors **`BT = 64` WY chunks** into L1-resident `4x4` NEON `S_prev * {K,Q}^T` GEMMs + triangular `L`/`M` solves + rank-64 state updates (`-23.6%` GDN prefill time, `< 1e-5` FP32 state parity).
 
 ---
 
@@ -24,7 +24,7 @@ Adapted from [`vllm-project/vllm#75424`](https://github.com/vllm-project/vllm/pu
      - The fine-grained `n_prompt - 1` prompt state (`1`-token exact replay).
 2. **Lazy Divergent-Tail QSA + MTP KV Preservation (`A -> Sibling B -> Replay A -> Replay B`):**
    - While a checkpoint `C` lies on the active live KV trunk (`in_live_kv == 1`), it stores **`0 B`** of QSA/MTP KV.
-   - When a sibling request `B` branches at `cut_pos < C->pos`, `session_preserve_divergent_kv_above()` lazily packs **only** `C`'s divergent suffix `[cut_pos & ~3 .. C->pos)` (`~50.9 KiB/token` across 10 trunk + 1 MTP QSA layers) into `C->kv_tail_blob` instead of invalidating `C`.
+   - When a sibling request `B` branches at `cut_pos < C->pos`, `session_preserve_divergent_kv_above()` lazily packs **only** `C`'s divergent suffix `[cut_pos & ~3 .. C->pos)` (**`~28.9 KiB/token`** with IEEE `FP16` `st->k`/`st->v` across 10 trunk + 1 MTP QSA layers) into `C->kv_tail_blob` instead of invalidating `C`.
    - On a 1,359-token `AGENTS.md` Q&A test (`A -> Sibling B -> Replay A -> Replay B`):
      - Sibling `B` hits `cached_tokens = 1,280` (**`3.40 s` vs `38.29 s` = `11.3x` faster TTFT**),
      - Replay `A` hits `cached_tokens = 1,358` (**`152.4 ms` = `251x` faster TTFT**; `A`'s fine state survived `B`),
@@ -48,8 +48,8 @@ Adapted from [`vllm-project/vllm#75697`](https://github.com/vllm-project/vllm/pu
 
 1. **Ranked Adaptive N-Gram (`size_n = 6, size_m = 127`):**
    - Scans up to 16 recent suffix matches within 4,096 tokens, ranking candidates by longest backwards context match (up to 128 tokens) and adapting width across `{8, 12, 31, 63, 127}` based on measured verify throughput (`<50%` accept yields one round to MTP).
-2. **2-Bit Rescored `MTP2` (`blk.40` + `output_q2h`) & KV-Only Catchup:**
-   - Shares trunk `token_embd.weight` and `output.weight` `mmap` pages (`-1.08 GiB` RAM).
+2. **2-Bit Rescored `MTP2` (`blk.40` `Q4_K` + `output_q2h`) & KV-Only Catchup:**
+   - Shares trunk `token_embd.weight` and `output.weight` `mmap` pages (`-1.08 GiB` RAM) and re-quantizes `blk.40`'s 256 `Q8_0` routed experts (`855 MiB`) at load into `Q4_K` (`432 MiB`, releasing `855 MiB` `Q8_0` `mmap` pages via `MADV_DONTNEED` for **`-423 MiB` RSS** and `2x` lower draft MoE bandwidth with identical draft acceptance; `QWEN4_MTP_Q2K_EXPS=1` uses `Q2_K`/`Q4_K` = `312 MiB`).
    - `q2h_pack_from_q8_0()` compresses `output.weight` (`540 MiB` `Q8_0`) to a `151.5 MiB` 2-bit coarse head (`3.57x` smaller) and rescores the top-256 shortlist against exact `Q8_0` (`matmul_q2h_rescore_q8_0()`), cutting MTP draft time to `~8.5 ms` with identical acceptance.
    - Chains a 2nd MTP draft token (`mtp_draft_max = 2`) only when step-0 top-10 confidence `>= 0.75` (`QWEN4_MTP_CHAIN_PMIN`).
    - Partial accepts use matmul-free `forward_pass_fast_forward_accepted()` (`tail_replays = 0`).

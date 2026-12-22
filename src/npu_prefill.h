@@ -59,7 +59,7 @@
 #define NPU_Q2K_B_BYTES         (4u * NPU_Q2K_EXPERT_BYTES) /* 2,162,688 B */
 
 /* Resident dense Q8_0 (q8f) prefill constants (dynamic nrb = 2..28 -> up to 336 rows/launch!) */
-#define NPU_DENSE_SLOTS         168u     /* 40x2 mixer + 40x2 hc_attn + 4 MTP blk.40 Q8_0 ops */
+#define NPU_DENSE_SLOTS         256u     /* 40x2 mixer + 40x2 hc_attn + 41x2 hc_ffn + MTP blk.40 */
 #define NPU_DENSE_MAX_NRB       28u      /* 28 * 12 = 336 rows per single hardware launch! */
 #define NPU_DENSE_MAX_ROWS      (NPU_DENSE_MAX_NRB * 12u)
 #define NPU_DENSE_MAX_K         8192u

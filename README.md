@@ -10,13 +10,24 @@ No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runti
 
 | Workload | Baseline | Current Engine | Gain |
 |---|---:|---:|---:|
-| **Target-only decode (`T=1`, no speculation)** | `7.66 tok/s` (`llama.cpp`) / `9.57` (init C) | **`11.08 tok/s`** (`85.9–90.3 ms/tok`) | **+44.6%** vs `llama.cpp` |
-| **Pure prose / C-code decode (`MTP2` `q2h`)** | `10.26–12.50 tok/s` | **`15.07 / 15.68 tok/s`** | **+57% to +64%** vs `T=1` |
-| **Code & file-edit decode (`N-Gram 6/127 + MTP2`)** | `13.11 tok/s` | **`17.69–17.80 tok/s`** (`56.2 ms/tok`) | **+86.0%** vs `T=1` |
-| **Live `pi` agentic tool loops (`2.5K–3.2K` ctx)** | `8.22–11.58 tok/s` | **`11.23–15.44 tok/s`** (`99.5%` tool-turn cache) | **+19% to +30%** |
-| **1.3K–1.5K prefill (`MTP2 + N-Gram`, `--npu`)** | `22.49 tok/s` (`26.08` CPU) | **`37.58–38.42 tok/s`** (resident ASID0) | **+70.8%** vs baseline |
-| **1.3K–1.5K prefill (`40`-layer Trunk, `--npu`)** | `22.49 tok/s` (`26.08` CPU) | **`47.62–48.27 tok/s`** (resident ASID0) | **+114.6%** vs baseline |
-| **Prefix / Sibling / Reasoning-Drop TTFT (`1.4K` tok)** | `38.1–38.3 s` uncached | **`0.13 s` exact / `2.84 s` `vllm#75697` / `3.40 s` `vllm#75424`** | **`11.3x–301x` faster** |
+| **Target-only decode (`T=1`, no speculation)** | `7.66 tok/s` (`llama.cpp`) / `9.57` (init C) | **`11.23–11.88 tok/s`** (`84.2–89.1 ms/tok`) | **+46.6% to +55.1%** vs `llama.cpp` |
+| **Pure prose / C-code decode (`MTP2` `q2h` + `Q4_K`)** | `10.26–12.50 tok/s` | **`15.20 / 16.59 tok/s`** (`65.8 / 60.3 ms/tok`) | **+59% to +73%** vs init `T=1` |
+| **Code & file-edit decode (`N-Gram 6/127 + MTP2`)** | `13.11 tok/s` | **`17.69–17.80 tok/s`** (`56.2 ms/tok`) | **+86.0%** vs init `T=1` |
+| **Live `pi` agentic tool loops (`2.5K–4.0K` ctx)** | `8.22–11.58 tok/s` | **`10.59–15.44 tok/s`** (`99.2–99.5%` tool-turn cache) | **+19% to +30%** |
+| **1.3K–3.9K prefill (`MTP2 + N-Gram`, `--npu`)** | `22.49 tok/s` (`26.08` CPU) | **`39.87` cold / `40.73 tok/s` resident** (`37.06` @ `3.9K`) | **+81.1%** vs baseline |
+| **1.3K–1.5K prefill (`40`-layer Trunk, `--npu`)** | `22.49 tok/s` (`26.08` CPU) | **`43.62` cold / `~52+ tok/s` resident** | **+93.9% to +131%** vs baseline |
+| **Prefix / Sibling / Reasoning-Drop TTFT (`1.4K–4.0K`)** | `38.1–104.7 s` uncached | **`0.13 s` exact / `1.37 s` `pi` @ `4K` / `2.84 s` `vllm#75697` / `3.40 s` `vllm#75424`** | **`11.3x–301x` faster** |
+
+---
+
+## Key Highlights
+
+- **Pure-C Zhouyi v3 NPU Prefill (`src/zhouyi_tec.c`, `src/npu_prefill.c`):** Assembles 128-bit Zhouyi X2 VLIW kernels (`q2k`, `q8f`, `f16`) in C, streams **fused single-launch `gate + up` (`22` N-groups)** + `q4m` `down` directly from a `720`-bundle zero-copy ASID0 arena (`5.84 ms` warm 24-row mixed MoE, `-32%` NPU job launches), and overlaps `80%`/`75%` dense `Q8_0` (`nrb = 2..28`) + MoE tiles asynchronously against CPU work.
+- **WY Chunked Gated Delta-Net (`BT = 64`) & CoW Slabs (`src/layers.c`):** Factors 64-token prefill recurrences into L1-resident `4x4` NEON matrix multiplications (`-23.6%` GDN prefill time, `< 1e-5` FP32 state parity) backed by $O(1)$ refcounted 2 MiB Copy-on-Write slabs.
+- **IEEE `FP16` QSA KV Cache & Register-Tiled 8:1 GQA (`src/layers.c`):** Halves scattered deep-context KV bandwidth (`pos = 2.4K` full-top-$k$ `QSA = 11.3 ms` `T=1` / `13.6 ms` `T=2`), saves **`704 MiB`** persistent KV RSS (`32K` ctx), and halves branched checkpoint KV tails.
+- **Compact `MTP2` (`q2h` + `Q4_K` `blk.40`) & `Q8_0` `hc_ffn_down` (`src/quant*.c`, `src/speculative.c`):** Shares trunk `mmap` pages (`-1.08 GiB`), packs a `151.5 MiB` 2-bit coarse + top-256 exact-`Q8_0` rescored draft head, re-quantizes `blk.40` routed experts from `Q8_0` to `Q4_K` at load (`-423 MiB` RSS via `MADV_DONTNEED`, zero acceptance loss), and packs `hc_ffn_down_inject` to `Q8_0` (`-77 MiB`, `16.59 tok/s` C-code decode).
+- **`vllm#75424` + `vllm#75697` Prefix Caching & Local Pi Provider (`src/speculative.c`, `tools/engine_server.c`):** Exports `256`/`64`/fine checkpoints in a single unsplit NPU pass, preserves divergent sibling KV tails, applies reasoning-aware tool-loop eviction (`WITHIN_TOOL_LOOP`), and replays native `call_chatcmpl-<seq>_0` token IDs (`99.2–99.5%` Pi tool-turn cache hits).
+- **Dynamic Hardware Auto-Discovery (`src/hw_caps.h`, `Makefile`):** Zero hardcoded core IDs, thread counts, ISA flags, or RAM caps — automatically detects heterogeneous big/P cores, SVE2/FP16/BF16 support, and host RAM.
 
 ---
 

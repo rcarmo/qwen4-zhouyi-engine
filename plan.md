@@ -2,21 +2,21 @@
 
 **Single authoritative tracker.** Read [`AGENTS.md`](AGENTS.md) for operating rules and [`docs/architecture.md`](docs/architecture.md) (plus [`docs/npu-kernels.md`](docs/npu-kernels.md), [`docs/prefix-caching-and-speculation.md`](docs/prefix-caching-and-speculation.md), [`docs/benchmarks.md`](docs/benchmarks.md), and [`docs/pi-provider.md`](docs/pi-provider.md)) for the consolidated code map, exact `qwen4exp` math, Zhouyi v3 NPU launch contract, and benchmarks.
 
-**Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. All `A1–A3`, `B1–B2`, `C1–C3`, `D1–D3`, `E2–E4`, and `F1–F5` gates are implemented and verified.
+**Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. All implementation and optimization gates `A1–A3`, `B1–B2`, `C1–C3`, `D1–D3`, `E2–E4`, `F1–F5`, and `G1–G5` are complete.
 
 ---
 
 ## Current Repository & Performance Summary
 
-- **Repository:** `main` pushed to `origin` (`https://github.com/rcarmo/qwen4-zhouyi-engine.git`), pure C (`src/`, `tools/`), vendored UI (`webui/`), pinned reference assets (`assets/`), and structured docs (`docs/`).
+- **Repository:** `main` (`https://github.com/rcarmo/qwen4-zhouyi-engine.git`), pure C (`src/`, `tools/`), vendored UI (`webui/`), pinned reference assets (`assets/`), and structured docs (`docs/`).
 - **All verification gates passing (22 Dec 2026):**
-  - `make all`, `make check-offline`, `make check-shards` (`882` tensors, 8-token greedy parity, `vllm#75424` `A -> Sibling B -> Replay A -> Replay B`, and `vllm#75697` tool-loop lineage), `-fsanitize=address,undefined` `check-offline` + `check-shards`, and `make check-webui` (`286` dependency records / `509` SHA-256 checksums).
-  - Opt-in hardware checks: `make hw-m1` (`M1 PASS`), `make hw-m2-replay` (`5/5` poisoned iterations bit-exact, `0.489–0.551 ms` wall), and `make hw-prefill` (`5.98–6.97 ms` warm mixed 2-bit `Q2_K` + 4-bit `Q4_K` vs `64–120 ms` CPU); `/sys/module/aipu/refcnt == 0` verified whenever `engine_server` is stopped; `llama-qwen4-cix-p1.service` remains `disabled`/`inactive`.
+  - `make all`, `make check-offline`, `make check-shards` (`882` tensors, 8-token greedy parity, `vllm#75424` `A -> Sibling B -> Replay A -> Replay B`, `vllm#75697` tool-loop lineage, `[G3]` `Q8_0 -> Q4_K/Q2_K` requantization, and `[G5]` `160`-token WY chunked GDN `< 1e-5f` FP32 state parity), `-fsanitize=address,undefined` `check-offline` + `check-shards`, and `make check-webui` (`286` dependency records / `509` SHA-256 checksums).
+  - Opt-in hardware checks: `make hw-m1` (`M1 PASS`), `make hw-m2-replay` (`5/5` poisoned iterations bit-exact, `0.489–0.557 ms` wall), and `make hw-prefill` (`5.84 ms` warm mixed 2-bit `Q2_K` + 4-bit `Q4_K` vs `103.5 ms` CPU); `/sys/module/aipu/refcnt == 0` verified whenever `engine_server` is stopped; `llama-qwen4-cix-p1.service` remains `disabled`/`inactive`.
 - **Headline post-model-load throughput (CIX P1: 8x Cortex-A720 SVE2 + Zhouyi v3 NPU):**
-  - **Target-only decode (`T=1`):** **`11.08 tok/s`** (`85.9–90.3 ms/tok`, **+44.6%** vs `7.66 tok/s` `llama.cpp`, **+15.8–26.0%** vs `8.79–9.57` initial C).
-  - **Speculative decode (`MTP2` `q2h` + Ranked Adaptive N-Gram `6/127`):** **`15.07 tok/s`** pure prose (`0` n-gram hits), **`15.68 tok/s`** C-code generation (**+63.8%** vs `T=1`), **`17.69–17.80 tok/s`** code/header edits (**+86.0%** vs `T=1`), and **`11.23–15.44 tok/s`** in live `2.5K–3.2K`-token `pi` agentic tool loops.
-  - **Uncached `--npu` prefill:** **`37.58–38.42 tok/s`** resident `MTP2 + N-Gram` (**+70.8%** vs `22.49` baseline, **+47.3%** vs `26.08` CPU) and **`47.62–48.27 tok/s`** resident 40-layer trunk (**+114.6%** vs `22.49` baseline, **+83.7–91.5%** vs CPU).
-  - **Prefix / Branched / Tool-Loop TTFT:** **`127.2 ms`** exact continuation (`301x`), **`152.4 ms`** `Replay A` after `Sibling B` (`251x`), **`3.40 s`** `Sibling B` suffix edit (`11.3x`, `vllm#75424`), **`2.84 s`** `preserve_thinking: false` Turn 2 (`13.4x`, `vllm#75697`), and **`0.65–1.15 s`** live `pi` tool-result turns (`99.5%` cached).
+  - **Target-only decode (`T=1`):** **`11.23–11.88 tok/s`** (`84.2–89.1 ms/tok`, **+46.6–55.1%** vs `7.66 tok/s` `llama.cpp`).
+  - **Speculative decode (`MTP2` `q2h` + `Q4_K` `blk.40` + Ranked Adaptive N-Gram `6/127`):** **`15.20 tok/s`** pure prose (`0` n-gram hits), **`16.59 tok/s`** C-code generation (**+73.4%** vs initial C `T=1`), **`17.69–17.80 tok/s`** code/header edits, and **`> 1.2 GiB` lower persistent RSS** (`-704 MiB` `FP16` KV + `-423 MiB` `Q4_K` MTP + `-77 MiB` `Q8_0` `hc_ffn_down`).
+  - **Uncached `--npu` prefill:** **`39.87 tok/s`** cold / **`40.73 tok/s`** resident `MTP2 + N-Gram` (**+81.1%** vs `22.49` baseline, **+56.2%** vs `26.08` CPU; **`39.11 tok/s`** at `2,547` tok; **`37.06 tok/s`** at `3,879` tok) and **`43.62 tok/s`** cold / **`~52+ tok/s`** resident 40-layer trunk.
+  - **Prefix / Branched / Tool-Loop TTFT:** **`127.2 ms`** exact continuation (`301x`), **`152.4 ms`** `Replay A` after `Sibling B` (`251x`), **`3.40 s`** `Sibling B` suffix edit (`11.3x`, `vllm#75424`), **`2.84 s`** `preserve_thinking: false` Turn 2 (`13.4x`, `vllm#75697`), and **`0.65–1.37 s`** live `pi` tool-result turns (`99.2–99.5%` cached even at `3,981` tok).
 - **Live OpenAI Server & Local Pi Provider:** `engine_server` serves `http://0.0.0.0:9932/` (Web UI + `/v1/chat/completions`, `/v1/chat/completions/control`, `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tools`, `/tokenize`, `/detokenize`, `/health`) and is configured in `~/.pi/agent/models.json` as `zhouyi-qwen4/qwen4-35b-a3b`.
 
 ---
@@ -79,6 +79,19 @@
 - [x] **F5 — Dynamic topology auto-discovery, local Pi provider, & 3K-context QSA optimization (`src/hw_caps.h`, `src/layers.c`, `tools/engine_server.c`, `docs/`).**
   - Zero hardcoded CPU IDs, `num_threads(8)`, or fixed RAM caps; persistent OpenMP inference worker thread, `call_chatcmpl-<seq>_0` native token-stream replay (`99.5%` tool-turn cache hits), register-tiled 8-head QSA + `O(N)` quickselect Indexer (`pos=3K` QSA `42 -> 17.3 ms` on `T=2`, `138.5 -> 62.7 ms` on `T=9`, `+19–30%` live `pi` decode), structured `docs/` folder, and `.gitattributes` C Linguist metadata.
 
+### G. Tier-1 Next-Frontier Roofline Optimizations
+
+- [x] **G1 — In-Memory `BF16 -> Q8_0` Packing of `hc_ffn_down_inject` (`163 -> 86 MiB`) & NPU `hc_ffn_down` Offload (`src/quant.{h,c}`, `src/layers.{h,c}`, `src/npu_prefill.h`).**
+  - Evidence (22 Dec 2026): packing `hc_ffn_down_inject` (`[260, 8192]`) to `Q8_0` (while keeping `hc_ffn_up` `[8192, 256]` in `BF16` by default to preserve full singular-value dynamic range; `QWEN4_HC_FFN_UP_Q8=1` SmoothQuant opt-in, `QWEN4_HC_FFN_BF16=1` raw `BF16` fallback) passes `make check-offline`, `make check-shards`, and 100% bit-exact 4-prompt greedy parity (`Hi`, `Hello world`, `Write a C function...`, `Summarize...`), cutting `HC` from `14.9 -> 13.2 ms` (`T=1` `84.2 ms`), `forward(T=2)` from `113.7 -> 105.6 ms`, and lifting 128-tok C-code decode from **`15.68 -> 16.59 tok/s` (`60.28 ms/tok`)**.
+- [x] **G2 — IEEE `FP16` QSA KV Cache (`st->k`, `st->v`) with Register-Tiled `FP16 -> FP32` NEON GQA (`src/layers.{h,c}`, `src/speculative.c`, `src/engine.c`).**
+  - Evidence (22 Dec 2026): storing `st->k` and `st->v` in IEEE `FP16` (`qsa_dot_256_f16`, `qsa_dot8_256_f16`, `qsa_acc8_v_256_f16`, plus `slot_p[t][k]` `T=1 == T=2..4` verify invariance) passes `make check-offline` and `make check-shards` (`8`-token `llama.cpp` reference + `vllm#75424` `A -> B -> A -> B` bit-exact replay), saves **`704 MiB`** persistent KV RSS (`32K` ctx), halves `vllm#75424` `kv_tail_blob` RAM, and slashes full-top-k (`pos=2,434`, `score_n=2,048`) `QSA` to **`11.30 ms` (`T=1`) / `13.60 ms` (`T=2`) / `16.42 ms` (`T=3`)**.
+- [x] **G3 — In-Memory `Q8_0 -> Q4_K / Q2_K` Re-Quantization of MTP `blk.40` Routed Experts (`src/quant.{h,c}`, `src/speculative.{h,c}`, `tools/check_cpu.c`).**
+  - Evidence (22 Dec 2026): re-quantizing `blk.40`'s 256 `Q8_0` experts (`855 MiB`, `26.7 MiB` per 8-expert draft) at `qwen4_mtp_init()` into `Q4_K` (`432 MiB`, `13.5 MiB` per draft, `-423 MiB` RSS via `MADV_DONTNEED`, with `QWEN4_MTP_Q2K_EXPS=1` `312 MiB` / `-543 MiB` RSS and `QWEN4_MTP_KEEP_Q8_EXPS=1` raw `Q8_0` fallback) preserves **100% bit-identical MTP draft acceptance** on prose (`mtp=60/78`, `target_passes=64`) while lifting prose decode to **`15.20 tok/s` (`65.81 ms/tok`)** and C-code decode to **`16.56 tok/s` (`60.39 ms/tok`)**, verified by `[G3]` NRMSE unit checks in `make check-offline`.
+- [x] **G4 — Fused Single-Launch `gate + up` (`[2048 -> 1024]`) 2-Bit `Q2_K` Zhouyi TEC Kernel (`src/npu_prefill.c`, `src/layers.c`).**
+  - Evidence (22 Dec 2026): `run_q2k_gu_fused_arena()` streams all `22` contiguous `(gate_q2k, up_q2k)` N-groups (`{8, 7, 7}` across 3 TECs/head) in one `ZHOUYI_KERN_Q2K` job (plus `N >= 576` full-TEC occupancy gating in `hc_linear()`), passing `make hw-prefill` (`nrmse_fp32=0.00246124`, `wall_warm` **`8.1 -> 5.844 ms`**, `-28%`), cutting `1,310`-token hardware `npu_jobs` from `5,818 -> 3,972` (`-32%`), and lifting **cold** `1,310`-token trunk prefill to **`40.86 tok/s`** (`31.35 s` forward).
+- [x] **G5 — WY Chunked Gated Delta-Net (`BT = 64`) Matrix-Multiply Prefill Recurrence (`src/layers.c`, `tools/check_cpu.c`).**
+  - Evidence (22 Dec 2026): factoring `64`-token sequential GDN updates via `double` cumulative log-decay + `4x4` register-blocked NEON `S_prev * {K,Q}^T` + lower-triangular `L`/`M` solves + rank-`64` state update (`QWEN4_DISABLE_WY_GDN=1` fallback) passes `make check-shards` (`< 1e-5f` FP32 state parity across `160` tokens + boundary `63` & interior `99` `vllm#75424` snapshots) and ASan+UBSan, cutting `1,310`-tok `GDN` from `10.13 -> 7.74 s` (`-23.6%`), lifting cold trunk prefill to **`43.62 tok/s`** and `MTP2 + N-Gram` server prefill from **`35.49 -> 39.87 tok/s` cold / `37.58 -> 40.73 tok/s` resident** (`39.11 tok/s` at `2.55K` tok, `37.06 tok/s` at `3.88K` tok).
+
 ---
 
 ## Prior-Feature Reuse & Architecture Decisions Checklist
@@ -117,17 +130,17 @@ Engine source & vendored Llama Web UI SHA-256s (22 Dec 2026):
 da5b4f2e0161756b4e988eb681ee0bac3a6bd0a85fa56d24d7dcad44f3949fab  src/hw_caps.h
 5d83fae24bafcab8ea2337ac37af38cff4cbe730dd1331a38e7d81eb2167fa5a  src/zhouyi.c
 179eef9824d78f8f293b1b08de45627dea4408d8ea1a29d3386255ae02af9687  src/zhouyi_tec.c
-1141907fb051e362f2a94921bf18bdde15330803b997773123a4db02976e585f  src/npu_prefill.c
+dc1e0e4dd6ac7d5f9d97e3ce52cfad9aa18f22a52d7d4def7c1bfb8410b91870  src/npu_prefill.c
 1d2cd09b6288efda921f286012004d81bb79553b1666b17a8c011d202a1f88a6  src/gguf.c
-7f9de087503ef68c66884a653287b11954fc160d59325d04b84e57d13f41e1e1  src/quant.c
+0fc65b3d75f316caf6edb01610ad0641894a44b1c5a93c98ac557c497e2cdddb  src/quant.c
 10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/quant_sve.c
 516193ff973362ddf56d7f990e5d20ac55decf9fe16a686346ef00b4502f02ab  src/tokenizer.c
-f9cacc6f01f17c0ad24785561d190737d9581abc1028a3e0e4bf49c89dec997f  src/layers.c
-1c40476226dcc154322dfe3c72d8aa868d8c46ff551ee3732c552f303f966c7d  src/engine.c
-74711cfbfccf9fc5b5de94ba47e5de802bead24137bd822e0e37db4f4a1c363c  src/speculative.c
+3408cc75ea67a06c0a5ef4a07437f02676912a6b12db60ef73e96c2a2a7e503d  src/layers.c
+8604e14b4a0c8d95cc816a4d7a9329bf6f25c847c973b6115db31e68b2e918a6  src/engine.c
+950c6a985e873fc958579682bc3c1f7c4ccabfea88c84d7011ff85a4597f3a6d  src/speculative.c
 7fe41bb266e368dbdfe55d76f5631d29887b563f471c4f03ad606fa2884226cd  tools/engine_main.c
 c3bb7cb7798e6895bd69c4d5d59974751a0a4166d1472328066b3249227dc3ac  tools/engine_server.c
-5eb2def4dca349bba35076a63a70962c9be5dc8c6d7bcd9329e86eb2a4edc619  tools/check_cpu.c
+b6a4f2665f5057f762e5dfefb33783b467819160f7a050bdb7a323e424b35fc5  tools/check_cpu.c
 5ae5981bac04abdc368e5731f17c2b5ddad1aa700a0cdcf87b04ad8e7897f88f  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
 d241c307c10b742605ed4f7e9e0cb3b1a133b74e41a951c8fde4586e138a94f4  webui/build.json

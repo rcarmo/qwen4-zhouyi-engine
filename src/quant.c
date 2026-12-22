@@ -1670,3 +1670,272 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
     }
     return 0;
 }
+
+int bf16_SmoothQuant_to_q8_0(const uint16_t *B_bf16, uint8_t *B_q8, float *out_col_scale,
+                             size_t N, size_t K, float alpha) {
+    if (!B_bf16 || !B_q8 || !out_col_scale || N == 0 || K == 0 || (K % 32u) != 0 || K > 16384u)
+        return -1;
+    const size_t q8_stride = (K / 32u) * 34u;
+
+    for (size_t k = 0; k < K; k++) out_col_scale[k] = 0.0f;
+    for (size_t n = 0; n < N; n++) {
+        const uint16_t *src = B_bf16 + n * K;
+        for (size_t k = 0; k < K; k++) {
+            float av = fabsf(bf16_to_f32_fast(src[k]));
+            if (av > out_col_scale[k]) out_col_scale[k] = av;
+        }
+    }
+    float inv_scale[16384];
+    for (size_t k = 0; k < K; k++) {
+        float s = out_col_scale[k] > 1e-6f ? powf(out_col_scale[k], alpha) : 1.0f;
+        if (s < 1e-4f) s = 1.0f;
+        out_col_scale[k] = s;
+        inv_scale[k]     = 1.0f / s;
+    }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && N >= 64u)
+#endif
+    for (size_t n = 0; n < N; n++) {
+        float row_f32[16384];
+        const uint16_t *src = B_bf16 + n * K;
+        for (size_t k = 0; k < K; k++) row_f32[k] = bf16_to_f32_fast(src[k]) * inv_scale[k];
+        q8_0_quant_row(row_f32, B_q8 + n * q8_stride, K);
+    }
+    return 0;
+}
+
+static inline int qk_nearest_int(float fval) {
+    float val = fval + 12582912.f;
+    int i; memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+
+static float qk_make_qkx2_quants(int n, int nmax, const float *x, const float *weights,
+                                 uint8_t *L, float *the_min, uint8_t *Laux,
+                                 float rmin, float rdelta, int nstep, int use_mad) {
+    float min_v = x[0], max_v = x[0];
+    float sum_w = weights[0], sum_x = sum_w * x[0];
+    for (int i = 1; i < n; i++) {
+        if (x[i] < min_v) min_v = x[i];
+        if (x[i] > max_v) max_v = x[i];
+        float w = weights[i];
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if (min_v > 0.0f) min_v = 0.0f;
+    if (max_v == min_v) {
+        memset(L, 0, (size_t) n);
+        *the_min = -min_v;
+        return 0.0f;
+    }
+    float iscale = (float) nmax / (max_v - min_v);
+    float scale  = 1.0f / iscale;
+    float best_err = 0.0f;
+    for (int i = 0; i < n; i++) {
+        int l = qk_nearest_int(iscale * (x[i] - min_v));
+        if (l < 0) l = 0; else if (l > nmax) l = nmax;
+        L[i] = (uint8_t) l;
+        float diff = scale * (float) l + min_v - x[i];
+        diff = use_mad ? fabsf(diff) : (diff * diff);
+        best_err += weights[i] * diff;
+    }
+    for (int is = 0; is <= nstep; is++) {
+        iscale = (rmin + rdelta * (float) is + (float) nmax) / (max_v - min_v);
+        float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
+        for (int i = 0; i < n; i++) {
+            int l = qk_nearest_int(iscale * (x[i] - min_v));
+            if (l < 0) l = 0; else if (l > nmax) l = nmax;
+            Laux[i] = (uint8_t) l;
+            float w = weights[i];
+            sum_l  += w * (float) l;
+            sum_l2 += w * (float) (l * l);
+            sum_xl += w * (float) l * x[i];
+        }
+        float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D > 0.0f) {
+            float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+            float this_min   = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+            if (this_min > 0.0f) {
+                this_min   = 0.0f;
+                this_scale = sum_xl / sum_l2;
+            }
+            float cur_err = 0.0f;
+            for (int i = 0; i < n; i++) {
+                float diff = this_scale * (float) Laux[i] + this_min - x[i];
+                diff = use_mad ? fabsf(diff) : (diff * diff);
+                cur_err += weights[i] * diff;
+            }
+            if (cur_err < best_err) {
+                memcpy(L, Laux, (size_t) n);
+                best_err = cur_err;
+                scale    = this_scale;
+                min_v    = this_min;
+            }
+        }
+    }
+    *the_min = -min_v;
+    return scale;
+}
+
+int q8_0_requant_q2k(const uint8_t *src_q8, uint8_t *dst_q2k, size_t n_rows, size_t K) {
+    if (!src_q8 || !dst_q2k || n_rows == 0 || K == 0 || (K % 256u) != 0) return -1;
+    const size_t nsb       = K / 256u;
+    const size_t q8_stride = (K / 32u) * 34u;
+    const size_t q2_stride = nsb * 84u;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 32u)
+#endif
+    for (size_t r = 0; r < n_rows; r++) {
+        const uint8_t *srow = src_q8  + r * q8_stride;
+        uint8_t       *drow = dst_q2k + r * q2_stride;
+        float x[256], w[16], mins[16], scales[16];
+        uint8_t L[256], Laux[16];
+
+        for (size_t b = 0; b < nsb; b++) {
+            q8_dequant(srow + b * 8u * 34u, x, 256u);
+            uint8_t *yb = drow + b * 84u;
+            uint8_t *y_sc = yb;
+            uint8_t *y_qs = yb + 16u;
+
+            float max_scale = 0.0f, max_min = 0.0f;
+            for (int j = 0; j < 16; j++) {
+                for (int l = 0; l < 16; l++) w[l] = fabsf(x[16 * j + l]);
+                scales[j] = qk_make_qkx2_quants(16, 3, x + 16 * j, w, L + 16 * j,
+                                                &mins[j], Laux, -0.5f, 0.1f, 6, 1);
+                if (scales[j] > max_scale) max_scale = scales[j];
+                if (mins[j]   > max_min)   max_min   = mins[j];
+            }
+            uint16_t d_h = 0, dm_h = 0;
+            if (max_scale > 0.0f) {
+                float isc = 15.0f / max_scale;
+                for (int j = 0; j < 16; j++) {
+                    int ls = qk_nearest_int(isc * scales[j]);
+                    if (ls < 0) ls = 0; else if (ls > 15) ls = 15;
+                    y_sc[j] = (uint8_t) ls;
+                }
+                d_h = q4k_f32_to_f16(max_scale / 15.0f);
+            } else {
+                memset(y_sc, 0, 16u);
+            }
+            if (max_min > 0.0f) {
+                float im = 15.0f / max_min;
+                for (int j = 0; j < 16; j++) {
+                    int lm = qk_nearest_int(im * mins[j]);
+                    if (lm < 0) lm = 0; else if (lm > 15) lm = 15;
+                    y_sc[j] |= (uint8_t)(lm << 4);
+                }
+                dm_h = q4k_f32_to_f16(max_min / 15.0f);
+            }
+            memcpy(yb + 80u, &d_h,  2u);
+            memcpy(yb + 82u, &dm_h, 2u);
+
+            const float d_f  = f16_to_f32_fast(d_h);
+            const float dm_f = f16_to_f32_fast(dm_h);
+            for (int j = 0; j < 16; j++) {
+                float d  = d_f  * (float)(y_sc[j] & 0xFu);
+                if (d == 0.0f) { memset(L + 16 * j, 0, 16u); continue; }
+                float dm = dm_f * (float)(y_sc[j] >> 4);
+                for (int ii = 0; ii < 16; ii++) {
+                    int l = qk_nearest_int((x[16 * j + ii] + dm) / d);
+                    if (l < 0) l = 0; else if (l > 3) l = 3;
+                    L[16 * j + ii] = (uint8_t) l;
+                }
+            }
+            for (int j = 0; j < 256; j += 128) {
+                for (int l = 0; l < 32; l++) {
+                    y_qs[(j >> 2) + l] = (uint8_t)(L[j + l] |
+                                                  (L[j + l + 32] << 2) |
+                                                  (L[j + l + 64] << 4) |
+                                                  (L[j + l + 96] << 6));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int q8_0_requant_q4k(const uint8_t *src_q8, uint8_t *dst_q4k, size_t n_rows, size_t K) {
+    if (!src_q8 || !dst_q4k || n_rows == 0 || K == 0 || (K % 256u) != 0) return -1;
+    const size_t nsb       = K / 256u;
+    const size_t q8_stride = (K / 32u) * 34u;
+    const size_t q4_stride = nsb * 144u;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 32u)
+#endif
+    for (size_t r = 0; r < n_rows; r++) {
+        const uint8_t *srow = src_q8  + r * q8_stride;
+        uint8_t       *drow = dst_q4k + r * q4_stride;
+        float x[256], w[32], mins[8], scales[8];
+        uint8_t L[256], Laux[32];
+
+        for (size_t b = 0; b < nsb; b++) {
+            q8_dequant(srow + b * 8u * 34u, x, 256u);
+            uint8_t *yb   = drow + b * 144u;
+            uint8_t *y_sc = yb + 4u;
+            uint8_t *y_qs = yb + 16u;
+
+            float max_scale = 0.0f, max_min = 0.0f;
+            for (int j = 0; j < 8; j++) {
+                float sum_x2 = 0.0f;
+                for (int l = 0; l < 32; l++) sum_x2 += x[32 * j + l] * x[32 * j + l];
+                float av_x = sqrtf(sum_x2 * (1.0f / 32.0f));
+                for (int l = 0; l < 32; l++) w[l] = av_x + fabsf(x[32 * j + l]);
+                scales[j] = qk_make_qkx2_quants(32, 15, x + 32 * j, w, L + 32 * j,
+                                                &mins[j], Laux, -1.0f, 0.2f, 6, 0);
+                if (scales[j] > max_scale) max_scale = scales[j];
+                if (mins[j]   > max_min)   max_min   = mins[j];
+            }
+            memset(y_sc, 0, 12u);
+            float inv_sc  = max_scale > 0.0f ? (63.0f / max_scale) : 0.0f;
+            float inv_min = max_min   > 0.0f ? (63.0f / max_min)   : 0.0f;
+            for (int j = 0; j < 8; j++) {
+                int ls = qk_nearest_int(inv_sc  * scales[j]);
+                int lm = qk_nearest_int(inv_min * mins[j]);
+                if (ls < 0) ls = 0; else if (ls > 63) ls = 63;
+                if (lm < 0) lm = 0; else if (lm > 63) lm = 63;
+                if (j < 4) {
+                    y_sc[j]     = (uint8_t) ls;
+                    y_sc[j + 4] = (uint8_t) lm;
+                } else {
+                    y_sc[j + 4] = (uint8_t)((ls & 0xF) | ((lm & 0xF) << 4));
+                    y_sc[j - 4] |= (uint8_t)((ls >> 4) << 6);
+                    y_sc[j]     |= (uint8_t)((lm >> 4) << 6);
+                }
+            }
+            uint16_t d_h  = q4k_f32_to_f16(max_scale / 63.0f);
+            uint16_t dm_h = q4k_f32_to_f16(max_min   / 63.0f);
+            memcpy(yb + 0u, &d_h,  2u);
+            memcpy(yb + 2u, &dm_h, 2u);
+
+            const float d_f  = f16_to_f32_fast(d_h);
+            const float dm_f = f16_to_f32_fast(dm_h);
+            for (int j = 0; j < 8; j++) {
+                uint8_t sc_u, m_u;
+                if (j < 4) {
+                    sc_u = y_sc[j] & 63u;
+                    m_u  = y_sc[j + 4] & 63u;
+                } else {
+                    sc_u = (uint8_t)((y_sc[j + 4] & 0xFu) | ((y_sc[j - 4] >> 6) << 4));
+                    m_u  = (uint8_t)((y_sc[j + 4] >> 4)   | ((y_sc[j]     >> 6) << 4));
+                }
+                float d  = d_f  * (float) sc_u;
+                if (d == 0.0f) { memset(L + 32 * j, 0, 32u); continue; }
+                float dm = dm_f * (float) m_u;
+                for (int ii = 0; ii < 32; ii++) {
+                    int l = qk_nearest_int((x[32 * j + ii] + dm) / d);
+                    if (l < 0) l = 0; else if (l > 15) l = 15;
+                    L[32 * j + ii] = (uint8_t) l;
+                }
+            }
+            for (int j = 0; j < 256; j += 64) {
+                for (int l = 0; l < 32; l++) {
+                    y_qs[(j >> 1) + l] = (uint8_t)(L[j + l] | (L[j + l + 32] << 4));
+                }
+            }
+        }
+    }
+    return 0;
+}
