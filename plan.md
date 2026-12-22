@@ -106,27 +106,24 @@
 
 ## Prior-Feature Reuse Checklist
 
-- [x] **Raw driver ioctls and v3 TCB construction**
-  - Source: staged `tinygrad/runtime/support/zhouyi/{launch,dev}.py`, DKMS `6.2.0-1` headers
-  - Status: adapted in `src/zhouyi.{h,c}` and `tools/m2_replay.c` (`A1`/`A2` runtime verification pending)
-- [x] **`q4m` Q4_K weight packing**
-  - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/{matrix.py,expert.c}`
-  - Status: adapted in `src/quant.{h,c}` (`q4k_pack_expert`, applies to Q4_K `down` only)
-- [ ] **Two-bank 2 MiB remappable weight window**
-  - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/residency.py` (historic 4.1–22 us median remap)
-  - Status: deferred until `A1`–`A3` and `C3` bounded RAM residency baseline are verified
-- [x] **CPU A720 SVE2 decode, MTP, and suffix lookup**
+- [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction**
+  - Source: staged `tinygrad/runtime/support/zhouyi/{launch,dev}.py`, `tiny/extra/zhouyi/{enc,ops,dma}.py`, DKMS `6.2.0-1` headers
+  - Status: complete in `src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, and `tools/m2_replay.c` (`check-offline`, `hw-m1`, `hw-m2-replay`, `hw-prefill` all pass)
+- [x] **`q2k`, `q4m`, and `q8f` weight packing & zero-copy ASID0 arenas**
+  - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/{matrix.py,expert.c}` + pure-C `q2k`/`q8f` packers
+  - Status: complete in `src/quant.{h,c}` and `src/npu_prefill.{h,c}` (`720` zero-copy expert bundles + `168` resident dense `Q8_0` slots)
+- [x] **CPU A720 SVE2 decode, CoW recurrent slabs, KV-head-centric GQA, `MTP2` (`q2h`), and ranked suffix lookup**
   - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-{cpu-kernels-20261207,suffix-mtp-20261211}.md`, `common/speculative.cpp`, `common/ngram-map.cpp`, `common/ngram-adaptive.h`
-  - Status: complete (`9.55 tok/s` target-only, `13.30–14.03 tok/s` with MTP + ranked adaptive n-gram + Engram/KV prefix cache + OpenAI/WebUI server)
+  - Status: complete (`11.08 tok/s` `T=1`, `15.64–17.80 tok/s` with `MTP2` + ranked adaptive n-gram + CoW/Engram/KV prefix cache + OpenAI/WebUI server)
+- [ ] **`Qwen4-35B-A3B-Dflash2` 5-layer parallel block drafter**
+  - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-dflash2-20261208.md`, `/home/me/models/Qwen4-35B-A3B-Dflash2/`
+  - Status: rejected after roofline & hardware audit (`412 MiB` dense 5-layer drafter vs `68 MiB` sparse `blk.40`; `+25.8 ms`/row MoE unsharing makes `T=8` `~292 ms`, yielding `6.9–13.0 tok/s` on measured taps and `9.7–15.0 tok/s` even at GB300 `AL`, while forfeiting `blk.40`'s `16 MiB` KV-only prefill catchup)
 - [ ] **Server socket worker, cache hook, and `run-cix.sh` freeze/thaw**
   - Source: `/home/me/llama-cpp/benchmarks/cix-p1/qwen4-zhouyi/{worker.py,run-cix.sh}`, `tools/server/server-zhouyi.cpp`
-  - Status: not applicable (standalone CLI with `llama-qwen4-cix-p1.service` stopped; hardware safety rules retained)
+  - Status: not applicable (standalone C server/CLI with `llama-qwen4-cix-p1.service` stopped; hardware safety rules retained)
 - [ ] **Zhouyi vector-unit width-1 decode and IQ4_XS gate/up**
   - Source: `/home/me/llama-cpp/docs/local/cix-p1/qwen4-zhouyi-serving.md`
   - Status: rejected (width-1 vector decode measured 2.4–4.5x slower than CPU; selected checkpoint uses Q2_K gate/up)
-- [ ] **Vendor `btaipucc` kernel fusion (M6)**
-  - Source: staged `compiler/libaiputoolchain.so`
-  - Status: deferred strictly until after `D3` passes
 
 ---
 
@@ -147,15 +144,16 @@ Pinned `q4m` 24x512x2048x4 kernel assets in `assets/q4m_24x512x2048/SHA256SUMS`:
 97cb9275a80779730e314dc706efdc7c492d3e36ac6136769e1e8739594046a2  tcbs_reference.bin
 ```
 
-Engine source & vendored Llama Web UI SHA-256s (21 Dec 2026):
+Engine source & vendored Llama Web UI SHA-256s (22 Dec 2026):
 ```text
-ec385588a66da7709a27f1330ee7858c5c3f085e8ac5935eb16dbce2f2adc922  src/engine.c
-073472766c2becfe16455af50bdd217cc221ef11da3bf99124342f34c2d54a58  src/layers.c
-a9c9c62e1a57ff86b5111ff7e33bac86eb32a8ef8bd5b046e6c66b67c388f9a1  src/npu_prefill.c
-1598b5fd4c5e2811b0dbd0c8a0bce5134d40b3b383d9c72293760d429d7fae19  src/quant.c
-22aba36c06a7f221c9535844cd588f4129109570fa00d085192250a3a65fb839  src/quant_sve.c
-9f7ffe046408050930b8ba8fa298259db975aa1fbbd5201830c4f5e151f9dc0a  src/speculative.c
-5f4e949c79b778f88c49b9d2b49d8590e74ee483be6d56e06f558cfcca26d2db  tools/engine_server.c
+179eef9824d78f8f293b1b08de45627dea4408d8ea1a29d3386255ae02af9687  src/zhouyi_tec.c
+70433aa940e0af10a6d33e3972d4d170948952c22e27c6b1f253cd98b84c95ba  src/engine.c
+8aef53eb3905adc7406dabcb526b01b60577e4acc9cc40962758362284770435  src/layers.c
+7b99f6f0ed8d35c368e8087bc47d2bf12811b1fba1eced31cee6d5bad8d32c1d  src/npu_prefill.c
+f5643f94dabbbe8bde5db10f3ce4d4bd48c117206877f12ec16eb3f73bbd429e  src/quant.c
+10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/quant_sve.c
+9e50b9c8f3e919a8da7ede63d5fef7e66c0bb91642e9c0c0e326180b9f8d5f63  src/speculative.c
+e6f3a6d649dd4c531353d1dda7b2a61f60845d26c30da56974a87ba82235267b  tools/engine_server.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
 d241c307c10b742605ed4f7e9e0cb3b1a133b74e41a951c8fde4586e138a94f4  webui/build.json
 ```

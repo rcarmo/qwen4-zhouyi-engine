@@ -59,6 +59,10 @@ In `ggml-org`'s `Qwen4-35B-A3B-Q2_K` 3-shard checkpoint, **routed MoE experts** 
 1. **Prefill:** Dense `Q8_0` trunk and MTP `blk.40` projections stay resident in Zhouyi ASID0 memory (`ZHOUYI_KERN_Q8F`, up to `336` rows/launch) overlapped asynchronously with 8-core Cortex-A720 SVE2 execution, while `qwen4_mtp_catchup` runs a dead-code-eliminated KV-only path (`attention_populate_kv`, skipping all `256` `Q8_0` MTP experts on committed tokens).
 2. **Decode:** `qwen4_mtp_init()` pre-packs a compact **2-bit coarse head (`output_q2h`, `151.5 MiB` — 3.57x smaller than `540 MiB` `Q8_0`)** and rescores the top-256 candidates against exact `Q8_0`, while confidence-gated 2-step MTP (`MTP2`) + `4x2`/`3x2`/`2x2` SVE2 kernels amortize the trunk's `2.26 GiB` `Q8_0` read across multiple verified tokens per pass.
 
+### Why Confidence-Gated `MTP2` + Ranked N-Gram Over `DFlash2`
+
+`RadixArk/Qwen4-35B-A3B-Dflash2` (`395M` dense parameters, `412 MiB` in `Q8_0` + `244 MiB` rank-256 selector across 5 GQA + dynamic-conv layers tapping trunk blocks `[19, 23, 27, 31, 35]`) proposes 7 parallel tokens (`T = 8` verify batch). On `43 GB/s` LPDDR5 with a 256-expert Top-8 MoE, each extra verification row activates ~5–6 distinct experts/layer (`+25.7–26.0 ms`/row, measured `T = 7` = `264.9 ms`, `T = 8` $\approx$ `292 ms`), while DFlash2's 5-layer stack reads **`6.0x` more body weights** than sparse `blk.40` (`412 MiB` vs `68 MiB`), cannot use `blk.40`'s terminal-layer `16 MiB` KV-only catchup shortcut during prefill (`+5–7 s` prefill tax), and cannot skip step-1+ work dynamically on high-entropy tokens. Even assuming RadixArk's unpublished `sglang-day0-qwen4` tap and GB300 acceptance lengths (`AL = 3.01` MT-Bench, `4.66` pooled), `T = 8` yields `9.7–15.0 tok/s` vs **`15.64–17.80 tok/s`** for Ranked Adaptive N-Gram + Confidence-Gated `MTP2`.
+
 ---
 
 ## Repository Layout
