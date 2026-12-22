@@ -72,8 +72,8 @@ $(BUILD) $(OBJDIR):
 	mkdir -p $@
 
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
-check-offline: $(BUILD)/check_cpu
-	$(RUN_ENV); "$(BUILD)/check_cpu"
+check-offline: $(BUILD)/check_cpu $(BUILD)/engine_server
+	$(RUN_ENV); "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test
 
 # Offline 3-shard checkpoint validation (read-only mmap, NEVER opens /dev/aipu)
 check-shards: $(BUILD)/check_cpu $(BUILD)/gguf_inspect

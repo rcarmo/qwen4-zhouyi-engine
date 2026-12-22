@@ -1069,6 +1069,9 @@ typedef struct {
 
     int                      in_think;
     int                      in_tool;
+    const jval              *request_tools; /* borrowed for this request only */
+    int                      text_tool_mode; /* 0: prefix probe, 1: wrapper, -1: plain text */
+    jbuf                     text_tool_buf;
     int                      sent_role;
     int                      hit_stop_seq;
     int                      send_failed;
@@ -1083,6 +1086,7 @@ typedef struct {
     jbuf                     tool_cur_xml;
     parsed_tool_call         tools[MAX_TOOL_CALLS];
     int                      n_tools;
+    int                      tools_from_text; /* canonicalize replay instead of raw XML ids */
 
     char                     utf8_pend[8];
     size_t                   utf8_pend_len;
@@ -1281,6 +1285,191 @@ static int flush_safe_content(stream_gen_state *st, int force_all) {
     return 0;
 }
 
+/* The alternate XML dialect is accepted only as a complete leading wrapper,
+ * never from reasoning, fenced examples, or requests without tools. */
+static void xml_skip_space(const char **p) {
+    while (**p && isspace((unsigned char) **p)) (*p)++;
+}
+
+static int xml_take(const char **p, const char *literal) {
+    size_t n = strlen(literal);
+    if (strncmp(*p, literal, n) != 0) return 0;
+    *p += n;
+    return 1;
+}
+
+static const jval *find_request_function(const jval *tools, const char *name) {
+    if (!tools || tools->type != J_ARR) return NULL;
+    for (size_t i = 0; i < tools->count; i++) {
+        const jval *t = tools->items[i];
+        const jval *fn = jobj_get(t, "function");
+        const jval *src = (fn && fn->type == J_OBJ) ? fn : t;
+        const char *n = jobj_str(src, "name");
+        if (n && strcmp(n, name) == 0) return src;
+    }
+    return NULL;
+}
+
+static int schema_only_non_string(const jval *prop) {
+    const char *type = jobj_str(prop, "type");
+    if (type) return strcmp(type, "string") != 0;
+    const jval *any_of = jobj_get(prop, "anyOf");
+    if (!any_of || any_of->type != J_ARR || any_of->count == 0) return 0;
+    for (size_t i = 0; i < any_of->count; i++) {
+        const char *t = jobj_str(any_of->items[i], "type");
+        if (!t || strcmp(t, "string") == 0) return 0;
+    }
+    return 1;
+}
+
+static int parse_invoke_wrapper(const char *text, const jval *tools,
+                                 parsed_tool_call *calls, int *count) {
+    const char *p = text;
+    *count = 0;
+    xml_skip_space(&p);
+    if (!xml_take(&p, "<tool_calls>")) return -1;
+    for (;;) {
+        xml_skip_space(&p);
+        if (xml_take(&p, "</tool_calls>")) {
+            xml_skip_space(&p);
+            if (!*p && *count > 0) return 0;
+            break;
+        }
+        if (*count == MAX_TOOL_CALLS || !xml_take(&p, "<block>")) break;
+        xml_skip_space(&p);
+        if (!xml_take(&p, "<invoke name=\"")) break;
+        const char *end = strchr(p, '"');
+        if (!end || end == p) break;
+        char *name = strndup(p, (size_t) (end - p));
+        if (!name) break;
+        const jval *fn = find_request_function(tools, name);
+        if (!fn) { free(name); break; }
+        p = end + 1;
+        if (!xml_take(&p, ">")) { free(name); break; }
+        jbuf args;
+        jbuf_init(&args);
+        jbuf_append_str(&args, "{");
+        int ok = 1, n_args = 0;
+        while (ok) {
+            xml_skip_space(&p);
+            if (xml_take(&p, "</invoke>")) break;
+            if (!xml_take(&p, "<parameter name=\"")) { ok = 0; break; }
+            end = strchr(p, '"');
+            if (!end || end == p) { ok = 0; break; }
+            char *key = strndup(p, (size_t) (end - p));
+            if (!key) { ok = 0; break; }
+            p = end + 1;
+            const jval *prop = jobj_get(jobj_get(jobj_get(fn, "parameters"), "properties"), key);
+            if (!xml_take(&p, ">") || !prop) { free(key); ok = 0; break; }
+            end = strstr(p, "</parameter>");
+            if (!end) { free(key); ok = 0; break; }
+            if (n_args++) jbuf_append_str(&args, ",");
+            jbuf_append_json_str(&args, key);
+            jbuf_append_str(&args, ":");
+            free(key);
+            size_t len = (size_t) (end - p);
+            /* XML is the model's raw delimiter format, not entity-escaped XML.
+             * Preserve command bytes; use the declared schema for JSON types. */
+            if (schema_only_non_string(prop)) {
+                jval *v = len > 0 ? json_parse(p, len) : NULL;
+                if (!v || v->type == J_STR) ok = 0;
+                else jbuf_append_mem(&args, p, len);
+                jval_free(v);
+            } else {
+                jbuf_append_json_str_n(&args, p, len);
+            }
+            p = end + strlen("</parameter>");
+        }
+        xml_skip_space(&p);
+        if (!xml_take(&p, "</block>")) ok = 0;
+        jbuf_append_str(&args, "}");
+        if (!ok || args.oom) { free(name); jbuf_free(&args); break; }
+        calls[*count].name = name;
+        calls[*count].arguments_json = args.data;
+        (*count)++;
+    }
+    for (int i = 0; i < *count; i++) {
+        free(calls[i].name);
+        free(calls[i].arguments_json);
+    }
+    *count = 0;
+    return -1;
+}
+
+static int publish_tool_call(stream_gen_state *st, parsed_tool_call tc) {
+    int idx = st->n_tools++;
+    st->tools[idx] = tc;
+    if (!st->stream) return 0;
+    jbuf chunk;
+    jbuf_init(&chunk);
+    jbuf_printf(&chunk,
+        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
+        "\"created\":%ld,\"model\":", st->req_id, st->created_ts);
+    jbuf_append_json_str(&chunk, st->model_name);
+    jbuf_printf(&chunk,
+        ",\"choices\":[{\"index\":0,\"delta\":{%s\"tool_calls\":[{\"index\":%d,"
+        "\"id\":\"call_%s_%d\",\"type\":\"function\",\"function\":{\"name\":",
+        st->sent_role ? "" : "\"role\":\"assistant\",", idx, st->req_id, idx);
+    st->sent_role = 1;
+    jbuf_append_json_str(&chunk, tc.name);
+    jbuf_append_str(&chunk, ",\"arguments\":");
+    jbuf_append_json_str(&chunk, tc.arguments_json);
+    jbuf_append_str(&chunk, "}}]},\"finish_reason\":null}]}\n\n");
+    int rc = chunk.data ? send_all(st->client_fd, chunk.data, chunk.len) : -1;
+    jbuf_free(&chunk);
+    if (rc != 0) st->send_failed = 1;
+    return rc;
+}
+
+static void release_text_tool_probe(stream_gen_state *st) {
+    jbuf_append_mem(&st->content_buf, st->text_tool_buf.data, st->text_tool_buf.len);
+    jbuf_free(&st->text_tool_buf);
+    st->text_tool_mode = -1;
+}
+
+static int on_server_content(stream_gen_state *st, const char *piece, size_t piece_n) {
+    if (st->is_chat && st->request_tools && st->text_tool_mode >= 0) {
+        jbuf_append_mem(&st->text_tool_buf, piece, piece_n);
+        if (st->text_tool_buf.oom) { st->send_failed = 1; return 1; }
+        const char *p = st->text_tool_buf.data;
+        xml_skip_space(&p);
+        const char *start = "<tool_calls>";
+        size_t n = strlen(p), slen = strlen(start);
+        if (st->text_tool_mode == 0 && strncmp(p, start, n < slen ? n : slen) != 0) {
+            release_text_tool_probe(st);
+        } else {
+            if (n >= slen) st->text_tool_mode = 1;
+            /* Wait until the whole batch is closed: no partial execution. */
+            if (st->text_tool_mode == 1 && strstr(p + slen, "</tool_calls>")) {
+                parsed_tool_call calls[MAX_TOOL_CALLS];
+                int count;
+                if (st->n_tools == 0 && parse_invoke_wrapper(p, st->request_tools, calls, &count) == 0) {
+                    for (int i = 0; i < count; i++) {
+                        if (publish_tool_call(st, calls[i]) != 0) {
+                            for (int k = i + 1; k < count; k++) {
+                                free(calls[k].name); free(calls[k].arguments_json);
+                            }
+                            return 1;
+                        }
+                    }
+                    jbuf_free(&st->text_tool_buf);
+                    st->text_tool_mode = -1;
+                    st->tools_from_text = 1;
+                    return 1; /* Yield to the client for tool execution, not more model prose. */
+                }
+                release_text_tool_probe(st);
+            } else return 0;
+        }
+    } else {
+        jbuf_append_mem(&st->content_buf, piece, piece_n);
+    }
+    if (check_and_trim_stops(st)) {
+        (void) flush_safe_content(st, 1);
+        return 1;
+    }
+    return flush_safe_content(st, 0) != 0;
+}
+
 static int on_server_token(int token_id, int index, void *user_data) {
     stream_gen_state *st = (stream_gen_state *) user_data;
     if (st->send_failed) return 1;
@@ -1317,6 +1506,8 @@ static int on_server_token(int token_id, int index, void *user_data) {
             return 0;
         }
         if (token_id == st->sp->id_tool_start) {
+            if (st->text_tool_buf.len > 0) release_text_tool_probe(st);
+            st->text_tool_mode = -1;
             if (flush_safe_content(st, 1) != 0) return 1;
             st->in_tool = 1;
             st->tool_cur_xml.len = 0;
@@ -1326,34 +1517,9 @@ static int on_server_token(int token_id, int index, void *user_data) {
         if (token_id == st->sp->id_tool_end) {
             if (st->in_tool && st->n_tools < MAX_TOOL_CALLS && st->tool_cur_xml.data) {
                 parsed_tool_call tc;
-                if (parse_qwen4_tool_xml(st->tool_cur_xml.data, st->tool_cur_xml.len, &tc) == 0) {
-                    int idx = st->n_tools++;
-                    st->tools[idx] = tc;
-                    if (st->stream) {
-                        jbuf chunk;
-                        jbuf_init(&chunk);
-                        jbuf_printf(&chunk,
-                            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\","
-                            "\"created\":%ld,\"model\":",
-                            st->req_id, st->created_ts);
-                        jbuf_append_json_str(&chunk, st->model_name);
-                        jbuf_printf(&chunk,
-                            ",\"choices\":[{\"index\":0,\"delta\":{%s\"tool_calls\":[{\"index\":%d,"
-                            "\"id\":\"call_%s_%d\",\"type\":\"function\",\"function\":{\"name\":",
-                            st->sent_role ? "" : "\"role\":\"assistant\",",
-                            idx, st->req_id, idx);
-                        st->sent_role = 1;
-                        jbuf_append_json_str(&chunk, tc.name);
-                        jbuf_append_str(&chunk, ",\"arguments\":");
-                        jbuf_append_json_str(&chunk, tc.arguments_json);
-                        jbuf_append_str(&chunk, "}}]},\"finish_reason\":null}]}\n\n");
-                        if (!chunk.data || send_all(st->client_fd, chunk.data, chunk.len) != 0) {
-                            jbuf_free(&chunk);
-                            st->send_failed = 1;
-                            return 1;
-                        }
-                        jbuf_free(&chunk);
-                    }
+                if (parse_qwen4_tool_xml(st->tool_cur_xml.data, st->tool_cur_xml.len, &tc) == 0 &&
+                    publish_tool_call(st, tc) != 0) {
+                    return 1;
                 }
             }
             st->in_tool = 0;
@@ -1396,19 +1562,14 @@ static int on_server_token(int token_id, int index, void *user_data) {
         return 0;
     }
 
-    jbuf_append_mem(&st->content_buf, piece, piece_n);
-    if (check_and_trim_stops(st)) {
-        (void) flush_safe_content(st, 1);
-        return 1;
-    }
-    if (flush_safe_content(st, 0) != 0) return 1;
-    return 0;
+    return on_server_content(st, piece, piece_n);
 }
 
 static void stream_gen_state_cleanup(stream_gen_state *st) {
     jbuf_free(&st->reasoning_buf);
     jbuf_free(&st->content_buf);
     jbuf_free(&st->tool_cur_xml);
+    jbuf_free(&st->text_tool_buf);
     for (int i = 0; i < st->n_tools; i++) {
         free(st->tools[i].name);
         free(st->tools[i].arguments_json);
@@ -1758,6 +1919,10 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     st.sp                   = &srv->sp;
     st.sess                 = &srv->session;
     st.is_chat              = is_chat;
+    const jval *request_tools = jobj_get(req, "tools");
+    const char *tool_choice = jobj_str(req, "tool_choice");
+    if (is_chat && request_tools && request_tools->type == J_ARR && request_tools->count > 0 &&
+        (!tool_choice || strcmp(tool_choice, "none") != 0)) st.request_tools = request_tools;
     st.stream               = stream;
     st.timings_per_token    = timings_per_token;
     st.raw_reasoning_inline = raw_reasoning_inline;
@@ -1803,7 +1968,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     int gen_rc = gen_ids ? server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
                                                        &gp, gen_ids, gp.max_tokens,
                                                        on_server_token, &st, &gres) : -1;
-    if (gen_rc == 0 && is_chat && !st.hit_stop_seq && !raw_reasoning_inline) {
+    /* Truncated/malformed alternate XML is visible text, never an executed call. */
+    if (st.text_tool_buf.len > 0) release_text_tool_probe(&st);
+    if (gen_rc == 0 && is_chat && !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
         char first_tid[80] = "";
         if (st.n_tools > 0) {
             snprintf(first_tid, sizeof(first_tid), "call_%s_0", req_id);
@@ -2606,7 +2773,82 @@ static int resolve_webui_dir(const char *arg_dir, const char *argv0, char out[PA
     return 0;
 }
 
+static int run_tool_xml_self_tests(void) {
+    const char *tools_json =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},"
+        "\"timeout\":{\"anyOf\":[{\"type\":\"number\"}],\"nullable\":true}}}}}]";
+    jval *tools = json_parse(tools_json, strlen(tools_json));
+    if (!tools) return 1;
+    const char *sample =
+        " <tool_calls>\n <block>\n <invoke name=\"bash\">\n"
+        " <parameter name=\"command\">ls -la /home/me/ 2>/dev/null && echo \"---\"</parameter>\n"
+        " </invoke>\n </block>\n <block>\n <invoke name=\"bash\">\n"
+        " <parameter name=\"command\">which blender 2>/dev/null</parameter>\n"
+        " <parameter name=\"timeout\">10</parameter>\n"
+        " </invoke>\n </block>\n </tool_calls>\n";
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { jval_free(tools); return 1; }
+    stream_gen_state st = { .is_chat = 1, .stream = 1, .client_fd = sv[0], .req_id = "test",
+                            .model_name = "m", .request_tools = tools };
+    /* Feed 3-byte slices to cross tag, quote, and `&&`/`2>` boundaries. */
+    int stopped = 0;
+    for (size_t i = 0, n = strlen(sample); i < n && !stopped; i += 3) {
+        size_t step = n - i < 3 ? n - i : 3;
+        stopped = on_server_content(&st, sample + i, step);
+    }
+    close(sv[0]);
+    char wire[2048];
+    ssize_t wn = recv(sv[1], wire, sizeof(wire) - 1, 0);
+    close(sv[1]);
+    wire[wn > 0 ? wn : 0] = '\0';
+    int ok = stopped == 1 && st.n_tools == 2 && st.content_buf.len == 0 &&
+             strcmp(st.tools[0].name, "bash") == 0 &&
+             strstr(st.tools[0].arguments_json, "2>/dev/null && echo") != NULL &&
+             strstr(st.tools[1].arguments_json, "\"timeout\":10") != NULL &&
+             strstr(wire, "\"id\":\"call_test_0\"") != NULL &&
+             strstr(wire, "\"id\":\"call_test_1\"") != NULL;
+    stream_gen_state_cleanup(&st);
+
+    /* Reject undeclared tools, mid-response examples, and truncated wrappers. */
+    parsed_tool_call bad[MAX_TOOL_CALLS];
+    int count = 0;
+    const char *undeclared =
+        "<tool_calls><block><invoke name=\"rm\"><parameter name=\"command\">x</parameter>"
+        "</invoke></block></tool_calls>";
+    ok = ok && parse_invoke_wrapper(undeclared, tools, bad, &count) != 0 && count == 0;
+
+    memset(&st, 0, sizeof(st));
+    st.is_chat = 1;
+    st.request_tools = tools;
+    const char *example = "Example:\n<tool_calls><block><invoke name=\"bash\">"
+                          "<parameter name=\"command\">id</parameter></invoke></block></tool_calls>";
+    (void) on_server_content(&st, example, strlen(example));
+    ok = ok && st.n_tools == 0 && st.content_buf.len == strlen(example);
+    stream_gen_state_cleanup(&st);
+
+    memset(&st, 0, sizeof(st));
+    st.is_chat = 1;
+    st.request_tools = tools;
+    const char *truncated = "<tool_calls><block><invoke name=\"bash\">";
+    (void) on_server_content(&st, truncated, strlen(truncated));
+    release_text_tool_probe(&st);
+    ok = ok && st.n_tools == 0 && st.content_buf.len == strlen(truncated);
+    stream_gen_state_cleanup(&st);
+
+    const char *wrong_type =
+        "<tool_calls><block><invoke name=\"bash\"><parameter name=\"timeout\">\"10\"</parameter>"
+        "</invoke></block></tool_calls>";
+    ok = ok && parse_invoke_wrapper(wrong_type, tools, bad, &count) != 0 && count == 0;
+
+    jval_free(tools);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
+        return run_tool_xml_self_tests();
+    }
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));

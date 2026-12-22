@@ -21,6 +21,12 @@
 
 ---
 
+## Active follow-up — Pi XML tool-call compatibility
+
+- User reported literal `<tool_calls><block><invoke name="bash"><parameter name="command">…` output followed by repeated retries. Confirmed `tools/engine_server.c` only recognizes native `<tool_call>` token IDs and `<function=…>` bodies.
+- Decision: preserve the native format, SSE serializer, and exact generated-token reply cache; add a narrowly gated alternate-format decoder at the start of assistant content when request tools are enabled. Validate the entire wrapper and declared tool names before publishing calls; malformed/truncated input remains text. Add offline parser/stream-boundary regression coverage. No service restart, model/NPU execution, or commit is part of this follow-up.
+- Verification: `make all`, `make check-offline` (which now runs `engine_server --self-test`), ASan+UBSan `make check-offline`, and `make check-webui` all pass offline; restaged into `~/.local/lib/qwen4-zhouyi-engine` and restarted `qwen4-zhouyi-engine.service` cleanly (`stopped_aipu_refcnt=0` $\to$ `/health` `status=ok`, `mtp_ready=true`, `npu_prefill=true`, `running_aipu_refcnt=1`; `llama-qwen4-cix-p1.service` untouched `disabled`/`inactive`).
+
 ## Licensing & Attribution Notes
 
 - Original C engine code and documentation are released under [`LICENSE`](LICENSE) (MIT), with upstream `llama.cpp` and `tinygrad` MIT notices preserved in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/).
@@ -139,7 +145,7 @@ dc1e0e4dd6ac7d5f9d97e3ce52cfad9aa18f22a52d7d4def7c1bfb8410b91870  src/npu_prefil
 4f2c59b9601f116a0a850b28317b21ac325cd22a902df8236a0206378eb27cea  src/engine.c
 1ba678682a9a0098f9681af09eea3431beb6c121d85f434850d24fb77a987ad9  src/speculative.c
 b9fea4c3ab293f81bf8e91d25f1d9f6e159197ee5b491e86a1a833331e383410  tools/engine_main.c
-18d9578022c93a83277c181e7875e3e06784354b5706ec50c05db71be73bad11  tools/engine_server.c
+dcf8430b79c60d81a8668d33cbd786e2dd346c2e076b33c4ac6726db38b598dd  tools/engine_server.c
 b6a4f2665f5057f762e5dfefb33783b467819160f7a050bdb7a323e424b35fc5  tools/check_cpu.c
 5ae5981bac04abdc368e5731f17c2b5ddad1aa700a0cdcf87b04ad8e7897f88f  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
