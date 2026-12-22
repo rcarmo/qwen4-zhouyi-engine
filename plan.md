@@ -17,7 +17,7 @@
   - **Speculative decode (`MTP2` `q2h` + `Q4_K` `blk.40` + Ranked Adaptive N-Gram `6/127`):** **`15.20 tok/s`** pure prose (`0` n-gram hits), **`16.59 tok/s`** C-code generation (**+73.4%** vs initial C `T=1`), **`17.69–17.80 tok/s`** code/header edits, and **`> 1.2 GiB` lower persistent RSS** (`-704 MiB` `FP16` KV + `-423 MiB` `Q4_K` MTP + `-77 MiB` `Q8_0` `hc_ffn_down`).
   - **Uncached `--npu` prefill:** **`39.87 tok/s`** cold / **`40.73 tok/s`** resident `MTP2 + N-Gram` (**+81.1%** vs `22.49` baseline, **+56.2%** vs `26.08` CPU; **`39.11 tok/s`** at `2,547` tok; **`37.06 tok/s`** at `3,879` tok) and **`43.62 tok/s`** cold / **`~52+ tok/s`** resident 40-layer trunk.
   - **Prefix / Branched / Tool-Loop TTFT:** **`127.2 ms`** exact continuation (`301x`), **`152.4 ms`** `Replay A` after `Sibling B` (`251x`), **`3.40 s`** `Sibling B` suffix edit (`11.3x`, `vllm#75424`), **`2.84 s`** `preserve_thinking: false` Turn 2 (`13.4x`, `vllm#75697`), and **`0.65–1.37 s`** live `pi` tool-result turns (`99.2–99.5%` cached even at `3,981` tok).
-- **Live OpenAI Server & Local Pi Provider:** `engine_server` serves `http://0.0.0.0:9932/` (Web UI + `/v1/chat/completions`, `/v1/chat/completions/control`, `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tools`, `/tokenize`, `/detokenize`, `/health`) and is configured in `~/.pi/agent/models.json` as `zhouyi-qwen4/qwen4-35b-a3b`.
+- **Live OpenAI Server, `systemd` Unit & Local Pi Provider:** `qwen4-zhouyi-engine.service` (`systemd/user/qwen4-zhouyi-engine.service`, staged via `make install-service` into `~/.local/lib/qwen4-zhouyi-engine/`) serves `http://0.0.0.0:9932/` (Web UI + `/v1/chat/completions`, `/v1/chat/completions/control`, `/v1/completions`, `/v1/models`, `/props`, `/slots`, `/tools`, `/tokenize`, `/detokenize`, `/health`) with clean `SIGTERM` `/dev/aipu` teardown (`329 ms`, `ExecMainStatus=0`, `aipu_refcnt=0`) and is configured in `~/.pi/agent/models.json` as `zhouyi-qwen4/qwen4-35b-a3b`.
 
 ---
 
@@ -139,7 +139,7 @@ dc1e0e4dd6ac7d5f9d97e3ce52cfad9aa18f22a52d7d4def7c1bfb8410b91870  src/npu_prefil
 8604e14b4a0c8d95cc816a4d7a9329bf6f25c847c973b6115db31e68b2e918a6  src/engine.c
 950c6a985e873fc958579682bc3c1f7c4ccabfea88c84d7011ff85a4597f3a6d  src/speculative.c
 7fe41bb266e368dbdfe55d76f5631d29887b563f471c4f03ad606fa2884226cd  tools/engine_main.c
-c3bb7cb7798e6895bd69c4d5d59974751a0a4166d1472328066b3249227dc3ac  tools/engine_server.c
+264bbead4c8076893e7e8d246dda44e9d1156e1038584271e681b7a3401f7e91  tools/engine_server.c
 b6a4f2665f5057f762e5dfefb33783b467819160f7a050bdb7a323e424b35fc5  tools/check_cpu.c
 5ae5981bac04abdc368e5731f17c2b5ddad1aa700a0cdcf87b04ad8e7897f88f  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html

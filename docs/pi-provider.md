@@ -4,7 +4,16 @@
 
 ---
 
-## 1. Start `engine_server`
+## 1. Start `engine_server` (`systemd` User Service or Foreground)
+
+Install and enable the persistent user unit (`~/.config/systemd/user/qwen4-zhouyi-engine.service`, staged under `~/.local/lib/qwen4-zhouyi-engine/` so `/tmp` cleanups across reboots do not affect it):
+
+```bash
+make install-service
+systemctl --user status qwen4-zhouyi-engine.service
+```
+
+Or run directly in the foreground:
 
 ```bash
 BUILD=$(make -s -f Makefile <<< $'print:\n\t@echo $(BUILD)' print 2>/dev/null || echo /tmp/llama-cpp/build/zhouyi-engine)

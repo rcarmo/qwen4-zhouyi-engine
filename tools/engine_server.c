@@ -83,6 +83,7 @@ static void handle_sig(int sig) {
     if (g_listen_fd >= 0) {
         int fd = g_listen_fd;
         g_listen_fd = -1;
+        (void) shutdown(fd, SHUT_RDWR);
         close(fd);
     }
 }

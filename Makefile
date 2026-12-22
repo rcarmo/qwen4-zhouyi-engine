@@ -96,6 +96,30 @@ hw-prefill: $(BUILD)/npu_prefill_test
 check-webui:
 	bun tools/webui_notices.ts --check
 
+STAGE_DIR ?= $(HOME)/.local/lib/qwen4-zhouyi-engine
+SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
+
+# Stage self-contained runtime (binaries + pinned q4m assets + Web UI) outside /tmp
+stage-runtime: $(BUILD)/engine_server $(BUILD)/engine_main
+	mkdir -p "$(STAGE_DIR)/bin"
+	install -m 0755 "$(BUILD)/engine_server" "$(STAGE_DIR)/bin/engine_server.new"
+	install -m 0755 "$(BUILD)/engine_main"   "$(STAGE_DIR)/bin/engine_main.new"
+	mv -f "$(STAGE_DIR)/bin/engine_server.new" "$(STAGE_DIR)/bin/engine_server"
+	mv -f "$(STAGE_DIR)/bin/engine_main.new"   "$(STAGE_DIR)/bin/engine_main"
+	rm -rf "$(STAGE_DIR)/assets.new" "$(STAGE_DIR)/webui.new"
+	cp -a assets "$(STAGE_DIR)/assets.new"
+	cp -a webui  "$(STAGE_DIR)/webui.new"
+	rm -rf "$(STAGE_DIR)/assets" "$(STAGE_DIR)/webui"
+	mv -f "$(STAGE_DIR)/assets.new" "$(STAGE_DIR)/assets"
+	mv -f "$(STAGE_DIR)/webui.new"  "$(STAGE_DIR)/webui"
+
+# Install & enable persistent systemd user unit (port 9932)
+install-service: stage-runtime
+	mkdir -p "$(SYSTEMD_USER_DIR)"
+	install -m 0644 systemd/user/qwen4-zhouyi-engine.service "$(SYSTEMD_USER_DIR)/qwen4-zhouyi-engine.service"
+	XDG_RUNTIME_DIR="/run/user/$$(id -u)" systemctl --user daemon-reload
+	XDG_RUNTIME_DIR="/run/user/$$(id -u)" systemctl --user enable --now qwen4-zhouyi-engine.service
+
 clean:
 	@case "$(BUILD)" in \
 		"$(PROJECT_TMP_ROOT)"/build/*) rm -rf "$(BUILD)" ;; \
@@ -104,4 +128,4 @@ clean:
 
 -include $(OBJDIR)/*.d
 
-.PHONY: all check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill clean
+.PHONY: all check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill stage-runtime install-service clean

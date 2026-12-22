@@ -1,0 +1,32 @@
+[Unit]
+Description=Qwen4-35B-A3B Zhouyi NPU + SVE2 Pure-C Engine (OpenAI API & Web UI on port 9932)
+Documentation=https://github.com/rcarmo/qwen4-zhouyi-engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/lib/qwen4-zhouyi-engine
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=%h/.local/lib/qwen4-zhouyi-engine/bin/engine_server \
+    --host 0.0.0.0 \
+    --port 9932 \
+    --npu \
+    --webui-dir %h/.local/lib/qwen4-zhouyi-engine/webui \
+    --mtp-model %h/models/Qwen4-35B-A3B/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    --spec-type ngram-simple,draft-mtp \
+    %h/models/Qwen4-35B-A3B-Q2_K-ggml-org/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf \
+    %h/models/Qwen4-35B-A3B-Q2_K-ggml-org/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf \
+    %h/models/Qwen4-35B-A3B-Q2_K-ggml-org/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+MemoryMax=90%
+MemorySwapMax=0
+TasksMax=256
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

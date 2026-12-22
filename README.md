@@ -44,9 +44,14 @@ make check-shards MODEL_DIR=/path/to/Qwen4-35B-A3B-Q2_K      # 882-tensor, greed
 make hw-m1 && make hw-prefill                                # Opt-in /dev/aipu hardware checks
 ```
 
-### 2. Run the OpenAI API + Llama Chat Web UI Server
+### 2. Run the OpenAI API + Llama Chat Web UI Server (Foreground or `systemd`)
 
 ```bash
+# Stage self-contained runtime (~/.local/lib/qwen4-zhouyi-engine) & enable user service:
+make install-service
+systemctl --user status qwen4-zhouyi-engine.service
+
+# Or run directly in the foreground:
 "$BUILD/engine_server" \
   --host 0.0.0.0 --port 9932 --npu \
   --mtp-model /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
