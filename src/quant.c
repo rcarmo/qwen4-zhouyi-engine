@@ -204,7 +204,7 @@ size_t q4k_pack_expert(const uint8_t *w, size_t N, size_t K, size_t ns, uint8_t 
         }
     }
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && ngroups >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && ngroups >= 8)
 #endif
     for (size_t g = 0; g < ngroups; g++)
         pack_group(u, a, b, N, K, g, ns, out + g * group_bytes);
@@ -301,7 +301,7 @@ size_t q2k_pack_expert(const uint8_t *w, size_t N, size_t K, size_t ns, uint8_t 
     static const uint8_t zero16[16] = {0};
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && ngroups >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && ngroups >= 8)
 #endif
     for (size_t g = 0; g < ngroups; g++) {
         const size_t r0 = g * 16u * ns;
@@ -385,7 +385,7 @@ size_t q8_0_pack_q8f_matrix(const uint8_t *w_q8, size_t N, size_t K, size_t ns, 
     const size_t slice_bytes = bh + sclb;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && ngroups >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && ngroups >= 8)
 #endif
     for (size_t g = 0; g < ngroups; g++) {
         const size_t r0 = g * 16u * ns;
@@ -483,7 +483,7 @@ int matmul_f32(const float *A, const float *B, float *C,
     if (C == A || C == B || M > SIZE_MAX / N || M * N > SIZE_MAX / sizeof(float)) return -1;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
     for (size_t n = 0; n < N; n++) {
         const float *brow = B + n * K;
@@ -569,7 +569,7 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
         for (size_t m0 = 0; m0 < M; m0 += bm_step) {
             const size_t m_end = (m0 + bm_step < M) ? (m0 + bm_step) : M;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
             for (size_t p = 0; p < pairs; p++) {
                 size_t nn = 2 * p;
@@ -644,7 +644,7 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
     if (!aq) return -1;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && M >= 16)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && M >= 16)
 #endif
     for (size_t m = 0; m < M; m++) {
         q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
@@ -669,17 +669,24 @@ int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
         if (!aq) return -1;
         for (size_t m = 0; m < M; m++) q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
 
-        float thr_vals[8 * 128];
-        int   thr_ids[8 * 128];
-        float *tvals = M <= 128 ? thr_vals : malloc(8 * M * sizeof(float));
-        int   *tids  = M <= 128 ? thr_ids  : malloc(8 * M * sizeof(int));
+#ifdef _OPENMP
+        int max_th = omp_get_max_threads();
+        if (max_th < 1) max_th = 1;
+#else
+        const int max_th = 1;
+#endif
+        float thr_vals[16 * 32];
+        int   thr_ids[16 * 32];
+        const size_t n_slots = (size_t) max_th * M;
+        float *tvals = n_slots <= 512u ? thr_vals : malloc(n_slots * sizeof(float));
+        int   *tids  = n_slots <= 512u ? thr_ids  : malloc(n_slots * sizeof(int));
         if (!tvals || !tids) {
             if (tvals != thr_vals) free(tvals);
             if (tids  != thr_ids)  free(tids);
             if (aq    != stack_buf) free(aq);
             return -1;
         }
-        for (size_t i = 0; i < 8 * M; i++) {
+        for (size_t i = 0; i < n_slots; i++) {
             tvals[i] = -INFINITY;
             tids[i] = -1;
         }
@@ -687,7 +694,7 @@ int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
         const size_t pairs = N / 2;
         int any_nonfinite = 0;
 #ifdef _OPENMP
-#pragma omp parallel num_threads(8) reduction(|:any_nonfinite) if (!omp_in_parallel() && pairs >= 256)
+#pragma omp parallel reduction(|:any_nonfinite) if (!omp_in_parallel() && pairs >= 256)
 #endif
         {
 #ifdef _OPENMP
@@ -755,7 +762,7 @@ int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
             for (size_t m = 0; m < M; m++) {
                 float best_v = -INFINITY;
                 int best_i = 0;
-                for (int t = 0; t < 8; t++) {
+                for (int t = 0; t < max_th; t++) {
                     int id = tids[(size_t) t * M + m];
                     float v = tvals[(size_t) t * M + m];
                     if (id >= 0 && v > best_v) {
@@ -924,7 +931,7 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
     if (M == 1u && (N & 1u) == 0u && svcntb() == 16) {
         const size_t np = N / 2u;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
         for (size_t p = 0; p < np; p++) {
             const size_t n = 2u * p;
@@ -936,7 +943,7 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
     }
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
     for (size_t n = 0; n < N; n++) {
         if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
@@ -978,7 +985,7 @@ int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
         const uint8_t *arow = A_q8k_pool + row_indices[0] * row_stride;
         const size_t np = N / 2u;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
         for (size_t p = 0; p < np; p++) {
             const size_t n = 2u * p;
@@ -990,7 +997,7 @@ int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
     }
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
     for (size_t n = 0; n < N; n++) {
         if (n + 2 < N) __builtin_prefetch(B_q2k + (n + 2) * nb * 84, 0, 0);
@@ -1050,7 +1057,7 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
     if (M == 1u && (N & 1u) == 0u && svcntb() == 16) {
         const size_t np = N / 2u;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
         for (size_t p = 0; p < np; p++) {
             const size_t n = 2u * p;
@@ -1062,7 +1069,7 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
     }
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
     for (size_t n = 0; n < N; n++) {
         if (n + 2 < N) __builtin_prefetch(B_q4k + (n + 2) * nb * 144, 0, 0);
@@ -1117,7 +1124,7 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
                   ? stack_buf : malloc(total_elems * sizeof(uint16_t));
     if (!abf) return -1;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && total_elems >= 65536u)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && total_elems >= 65536u)
 #endif
     for (size_t i = 0; i < total_elems; i++) abf[i] = f32_to_bf16(A[i]);
 
@@ -1129,7 +1136,7 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
     for (size_t m0 = 0; m0 < M; m0 += bm_step) {
         const size_t m_end = (m0 + bm_step < M) ? (m0 + bm_step) : M;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
 #endif
         for (size_t p = 0; p < n_pairs; p++) {
             const size_t n = 2u * p;
@@ -1369,7 +1376,7 @@ int q2h_pack_from_q8_0(const uint8_t *B_q8, uint8_t *B_q2h, size_t N, size_t K) 
     const size_t q2h_stride = npairs * 20u;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && N >= 256u)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && N >= 256u)
 #endif
     for (size_t n = 0; n < N; n++) {
         const uint8_t *src_row = B_q8  + n * q8_stride;
@@ -1492,13 +1499,32 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
         abias[b] = -3.0f * ad * (float) asum;
     }
 
-    float h_vals[8][Q2H_LOCAL_TOPK];
-    int   h_ids[8][Q2H_LOCAL_TOPK];
-    int   h_used[8] = {0};
+#ifdef _OPENMP
+    int max_th = omp_get_max_threads();
+    if (max_th < 1) max_th = 1;
+#else
+    const int max_th = 1;
+#endif
+    float h_vals_stk[16 * Q2H_LOCAL_TOPK];
+    int   h_ids_stk[16 * Q2H_LOCAL_TOPK];
+    int   h_used_stk[16];
+    float *h_vals = max_th <= 16 ? h_vals_stk : malloc((size_t) max_th * Q2H_LOCAL_TOPK * sizeof(float));
+    int   *h_ids  = max_th <= 16 ? h_ids_stk  : malloc((size_t) max_th * Q2H_LOCAL_TOPK * sizeof(int));
+    int   *h_used = max_th <= 16 ? h_used_stk : malloc((size_t) max_th * sizeof(int));
+    if (!h_vals || !h_ids || !h_used) {
+        if (h_vals != h_vals_stk) free(h_vals);
+        if (h_ids  != h_ids_stk)  free(h_ids);
+        if (h_used != h_used_stk) free(h_used);
+        if (aq    != aq_stack)    free(aq);
+        if (a2    != a2_stack)    free(a2);
+        if (abias != abias_stack) free(abias);
+        return -1;
+    }
+    memset(h_used, 0, (size_t) max_th * sizeof(int));
     const size_t row_pairs = N / 2u;
 
 #ifdef _OPENMP
-#pragma omp parallel num_threads(8) if (!omp_in_parallel() && N >= 512u)
+#pragma omp parallel if (!omp_in_parallel() && N >= 512u)
 #endif
     {
 #ifdef _OPENMP
@@ -1509,8 +1535,8 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
 #endif
         size_t p_beg = (row_pairs * (size_t) tid) / (size_t) nth;
         size_t p_end = (row_pairs * (size_t)(tid + 1)) / (size_t) nth;
-        float *my_v = h_vals[tid];
-        int   *my_i = h_ids[tid];
+        float *my_v = h_vals + (size_t) tid * Q2H_LOCAL_TOPK;
+        int   *my_i = h_ids  + (size_t) tid * Q2H_LOCAL_TOPK;
         int    used = 0;
 
         for (size_t rp = p_beg; rp < p_end; rp++) {
@@ -1540,14 +1566,29 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
         h_used[tid] = used;
     }
 
-    /* Rescore all <= 256 shortlist candidates using EXACT `Q8_0` `B_q8` rows! */
-    int   cand_ids[8 * Q2H_LOCAL_TOPK];
-    float cand_exact[8 * Q2H_LOCAL_TOPK];
+    /* Rescore shortlist candidates across all threads using EXACT `Q8_0` `B_q8` rows! */
+    int   cand_ids_stk[16 * Q2H_LOCAL_TOPK];
+    float cand_ex_stk[16 * Q2H_LOCAL_TOPK];
+    int   *cand_ids   = max_th <= 16 ? cand_ids_stk : malloc((size_t) max_th * Q2H_LOCAL_TOPK * sizeof(int));
+    float *cand_exact = max_th <= 16 ? cand_ex_stk  : malloc((size_t) max_th * Q2H_LOCAL_TOPK * sizeof(float));
     int n_cands = 0;
-    for (int t = 0; t < 8; t++) {
-        for (int k = 0; k < h_used[t]; k++) {
-            cand_ids[n_cands++] = h_ids[t][k];
+    if (cand_ids && cand_exact) {
+        for (int t = 0; t < max_th; t++) {
+            for (int k = 0; k < h_used[t]; k++) {
+                cand_ids[n_cands++] = h_ids[(size_t) t * Q2H_LOCAL_TOPK + (size_t) k];
+            }
         }
+    }
+    if (h_vals != h_vals_stk) free(h_vals);
+    if (h_ids  != h_ids_stk)  free(h_ids);
+    if (h_used != h_used_stk) free(h_used);
+    if (!cand_ids || !cand_exact) {
+        if (cand_ids   != cand_ids_stk) free(cand_ids);
+        if (cand_exact != cand_ex_stk)  free(cand_exact);
+        if (aq    != aq_stack)    free(aq);
+        if (a2    != a2_stack)    free(a2);
+        if (abias != abias_stack) free(abias);
+        return -1;
     }
 
     int nonfinite = 0;
@@ -1580,7 +1621,11 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
     if (aq != aq_stack) free(aq);
     if (a2 != a2_stack) free(a2);
     if (abias != abias_stack) free(abias);
-    if (nonfinite || n_cands == 0) return -1;
+    if (nonfinite || n_cands == 0) {
+        if (cand_ids   != cand_ids_stk) free(cand_ids);
+        if (cand_exact != cand_ex_stk)  free(cand_exact);
+        return -1;
+    }
 
     /* Extract exact top-10 (sorted descending, break ties toward smaller ID) */
     int   top_ids[10];
@@ -1614,6 +1659,8 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
             top_ids[pos]  = id;
         }
     }
+    if (cand_ids   != cand_ids_stk) free(cand_ids);
+    if (cand_exact != cand_ex_stk)  free(cand_exact);
 
     *out_best_id = top_ids[0];
     if (out_top1_prob) {

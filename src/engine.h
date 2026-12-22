@@ -21,11 +21,10 @@
 #define QWEN4_VOCAB_SIZE          248320
 #define QWEN4_N_SSM_BLOCKS        30
 #define QWEN4_DEFAULT_RMS_EPS     1e-6f
-/* Decode cache: packed Q2_K/Q4_K panels for 40 blocks x 8 active experts x 3 projections
- * (960 panels, ~1.22 GiB). Retain a bounded 8 GiB window for multi-token continuation hot sets
- * while leaving >26 GiB host headroom for mmap/model and NPU backing on this 62 GiB host. */
+/* Fallback constants when sysconf(_SC_PHYS_PAGES) is unavailable; runtime default scales
+ * dynamically via `qwen4_default_cache_bytes()` (~12.5% of host physical RAM). */
 #define QWEN4_DEFAULT_CACHE_SLOTS 7000u
-#define QWEN4_DEFAULT_CACHE_BYTES (8192ULL * 1024ULL * 1024ULL)
+#define QWEN4_DEFAULT_CACHE_BYTES (2048ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     int               is_qsa;  /* 1 on blocks 3,7,...,39; 0 on recurrent blocks */
@@ -93,11 +92,21 @@ typedef struct {
     npu_moe_tile *moe_npu_tiles;
 } forward_pass_ctx;
 
-/* Zero-copy CoW hybrid state checkpoint (~3.3 MiB: O(1) refcounted GDN slabs + PLE + MTP h).
- * QSA KV/indexer caches truncate in O(1) via forward_pass_truncate_kv(). */
+/* Zero-copy CoW hybrid state checkpoint (~3.3 MiB base: O(1) refcounted GDN slabs + PLE + MTP h,
+ * plus lazy divergent-branch QSA/MTP KV tail `[kv_tail_from .. pos)` materialized ONLY when a
+ * sibling branch overwrites live KV above `kv_tail_from` — 0 B while on the active trunk!). */
 typedef struct {
     int                valid;
     int                pos;
+    int                priority;      /* 0: deprioritized, 1: normal LRU, 2: pinned tool-loop base */
+    int                role;          /* 0: block/fallback, 1: prompt state, 2: output state */
+    int                in_live_kv;    /* 1 while live QSA/MTP KV [0..pos) holds this checkpoint */
+    int                kv_tail_from;  /* start pos of saved divergent KV tail when in_live_kv == 0 */
+    int                kv_has_mtp;
+    size_t             kv_tail_floats;
+    float             *kv_tail_blob;
+    int               *tokens;        /* exact prefix token IDs [0 .. pos-1] */
+    size_t             tokens_cap;
     qwen4_ssm_snapshot ssm[QWEN4_N_SSM_BLOCKS];
     qwen4_ple_snapshot ple;
     float              mtp_pending_h[QWEN4_HC_DIM];
@@ -136,11 +145,21 @@ int forward_pass_run_ex(forward_pass_ctx *ctx, const int *input_tokens,
                         float *out_h_nextn, int snap_idx,
                         qwen4_state_checkpoint *out_ckpt);
 
+int forward_pass_run_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                              int seq_len, int logits_all, float *output_logits,
+                              float *out_h_nextn, int n_snaps, const int *snap_indices,
+                              qwen4_state_checkpoint *const *out_ckpts);
+
 /* Fused greedy variant: computes exact argmax ID(s) directly inside the 8-thread Q8_0 LM head
  * without materializing or scanning 248,320-float logit rows! */
 int forward_pass_run_greedy_ex(forward_pass_ctx *ctx, const int *input_tokens,
                                int seq_len, int argmax_all, int *out_argmax_ids,
                                float *out_h_nextn, int snap_idx,
                                qwen4_state_checkpoint *out_ckpt);
+
+int forward_pass_run_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                                     int seq_len, int argmax_all, int *out_argmax_ids,
+                                     float *out_h_nextn, int n_snaps, const int *snap_indices,
+                                     qwen4_state_checkpoint *const *out_ckpts);
 
 #endif /* ZHOUYI_ENGINE_H */

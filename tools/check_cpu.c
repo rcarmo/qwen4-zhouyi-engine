@@ -13,6 +13,9 @@
  *                token 42 embedding stride, block 0 cold/warm MoE parity
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -24,6 +27,7 @@
 
 #include "engine.h"
 #include "gguf.h"
+#include "hw_caps.h"
 #include "layers.h"
 #include "npu_prefill.h"
 #include "quant.h"
@@ -686,6 +690,96 @@ static int test_shards(const char *const *paths) {
                     "session uncached reference turn2");
         ASSERT_TRUE(memcmp(gen_warm2, gen_turn2_cold, sizeof(gen_warm2)) == 0,
                     "branched prefix-cached continuation matches uncached reference bit-for-bit");
+
+        /* [vllm#75424] Dual/multi-offset in-pass export + non-destructive sibling branching:
+         *   - Prompt A (80 tokens) exports BOTH 64-token match-unit fallback (`pos=64`) AND
+         *     fine-grained `pos=79` checkpoint in ONE single unsplit forward pass.
+         *   - Sibling B (68 shared tokens + 12 divergent suffix tokens) hits `cached == 64`,
+         *     lazily preserves A's `[64..79)` QSA KV tail without invalidating A, and matches cold B!
+         *   - Replay A hits `cached == 79` (A's fine state survived B!) and matches cold A!
+         *   - Replay B hits `cached == 79` and matches cold B! */
+        qwen4_session_reset(&sess);
+        int sib_a[80], sib_b[80];
+        for (int i = 0; i < 68; i++) {
+            sib_a[i] = 100 + (i % 37);
+            sib_b[i] = sib_a[i];
+        }
+        for (int i = 68; i < 80; i++) {
+            sib_a[i] = 500 + i;
+            sib_b[i] = 900 + i;
+        }
+        int out_a_cold[4] = {0}, out_b_cold[4] = {0};
+        int out_a1[4] = {0}, out_b1[4] = {0}, out_a2[4] = {0}, out_b2[4] = {0};
+        qwen4_generate_result ra_c, rb_c, ra1, rb1, ra2, rb2;
+
+        gparams.max_tokens = 4;
+        gparams.use_prefix_cache = 0;
+        ASSERT_TRUE(qwen4_session_generate(&sess, sib_a, 80, &gparams, out_a_cold, 4, NULL, NULL, &ra_c) == 0,
+                    "vllm#75424 cold A reference");
+        ASSERT_TRUE(qwen4_session_generate(&sess, sib_b, 80, &gparams, out_b_cold, 4, NULL, NULL, &rb_c) == 0,
+                    "vllm#75424 cold B reference");
+
+        qwen4_session_reset(&sess);
+        gparams.use_prefix_cache = 1;
+        ASSERT_TRUE(qwen4_session_generate(&sess, sib_a, 80, &gparams, out_a1, 4, NULL, NULL, &ra1) == 0,
+                    "vllm#75424 initial A prefill");
+        ASSERT_TRUE(ra1.cached_tokens == 0 && memcmp(out_a1, out_a_cold, sizeof(out_a1)) == 0,
+                    "vllm#75424 initial A bit-exact");
+
+        ASSERT_TRUE(qwen4_session_generate(&sess, sib_b, 80, &gparams, out_b1, 4, NULL, NULL, &rb1) == 0,
+                    "vllm#75424 sibling B prefill");
+        ASSERT_TRUE(rb1.cached_tokens == 64 && memcmp(out_b1, out_b_cold, sizeof(out_b1)) == 0,
+                    "vllm#75424 sibling B hit 64-token in-pass fallback & matched cold B bit-for-bit");
+
+        ASSERT_TRUE(qwen4_session_generate(&sess, sib_a, 80, &gparams, out_a2, 4, NULL, NULL, &ra2) == 0,
+                    "vllm#75424 replay A after sibling B");
+        ASSERT_TRUE(ra2.cached_tokens == 79 && memcmp(out_a2, out_a_cold, sizeof(out_a2)) == 0,
+                    "vllm#75424 replay A preserved 79-token fine hit across sibling B & matched cold A");
+
+        ASSERT_TRUE(qwen4_session_generate(&sess, sib_b, 80, &gparams, out_b2, 4, NULL, NULL, &rb2) == 0,
+                    "vllm#75424 replay B after replay A");
+        ASSERT_TRUE(rb2.cached_tokens == 79 && memcmp(out_b2, out_b_cold, sizeof(out_b2)) == 0,
+                    "vllm#75424 replay B preserved 79-token fine hit & matched cold B");
+
+        /* [vllm#75697] Reasoning-aware eviction & tool-loop lineage check:
+         *   - Step 1 (`WITHIN_TOOL_LOOP`, forced tool call `n_tool_call_end_ids = -1`) pins
+         *     `lineage_base_slot` (`priority == 2`) and keeps tool-call output (`priority == 1`).
+         *   - Step 2 (continues Step 1's `prompt + output`, ends in final answer with no tool end ID)
+         *     keeps `lineage_base_slot` pinned (`priority == 2`), deprioritizes intermediate prompt,
+         *     previous tool-call output, and final-answer output (`priority == 0`)! */
+        qwen4_session_reset(&sess);
+        gparams.reasoning_reuse     = QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP;
+        gparams.n_tool_call_end_ids = -1; /* forced tool call */
+        gparams.max_tokens          = 2;
+        int tl_out1[2] = {0}, tl_out2[2] = {0};
+        qwen4_generate_result rtl1, rtl2;
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn1, 4, &gparams, tl_out1, 2, NULL, NULL, &rtl1) == 0,
+                    "vllm#75697 tool-loop step 1 (tool call)");
+        int base_sl = sess.lineage_base_slot;
+        int out1_sl = sess.lineage_prev_out_slot;
+        ASSERT_TRUE(base_sl >= 0 && sess.ckpts[base_sl]->priority == 2,
+                    "vllm#75697 tool-loop base pinned at priority 2");
+        ASSERT_TRUE(out1_sl >= 0 && sess.ckpts[out1_sl]->priority == 1,
+                    "vllm#75697 tool-call output kept in normal LRU");
+
+        int tl_step2_prompt[8];
+        memcpy(tl_step2_prompt, p_turn1, 4 * sizeof(int));
+        tl_step2_prompt[4] = tl_out1[0];
+        tl_step2_prompt[5] = tl_out1[1];
+        tl_step2_prompt[6] = 220;
+        tl_step2_prompt[7] = 17;
+        gparams.n_tool_call_end_ids = 1;
+        gparams.tool_call_end_ids[0] = 248319; /* impossible end marker -> final answer! */
+        ASSERT_TRUE(qwen4_session_generate(&sess, tl_step2_prompt, 8, &gparams, tl_out2, 2, NULL, NULL, &rtl2) == 0,
+                    "vllm#75697 tool-loop step 2 (final answer)");
+        int out2_sl = sess.lineage_prev_out_slot;
+        ASSERT_TRUE(rtl2.cached_tokens == 5,
+                    "vllm#75697 tool-loop step 2 resumed directly from step 1 tool-call output state");
+        ASSERT_TRUE(sess.lineage_base_slot == base_sl && sess.ckpts[base_sl]->priority == 2,
+                    "vllm#75697 tool-loop base remained pinned across final answer");
+        ASSERT_TRUE(sess.ckpts[out1_sl]->priority == 0 && out2_sl >= 0 && sess.ckpts[out2_sl]->priority == 0,
+                    "vllm#75697 final answer deprioritized both tool-loop output states");
+
         qwen4_session_cleanup(&sess);
     }
 
@@ -745,10 +839,23 @@ static int test_e2_e3_ngram_and_adaptive(void) {
     int dummy_out[128];
     ASSERT_TRUE(qwen4_ngram_propose(&cfg, &st, hist, 64, 6, 32, dummy_out) == 0 && st.fallback == 0,
                 "fallback yields one round to MTP then clears");
+
+    /* Dynamic host topology & RAM budget sanity checks (`src/hw_caps.h`) */
+    int perf_cpus[QWEN4_MAX_DETECTED_CPUS];
+    int total_allowed = 0;
+    int n_perf = qwen4_detect_perf_cpus(perf_cpus, QWEN4_MAX_DETECTED_CPUS, &total_allowed);
+    ASSERT_TRUE(n_perf >= 1 && n_perf <= total_allowed,
+                "dynamic CPU topology detector discovers >=1 valid performance CPUs");
+    size_t dyn_cache = qwen4_default_cache_bytes();
+    ASSERT_TRUE(dyn_cache >= (256ULL * 1024ULL * 1024ULL) &&
+                qwen4_default_cache_slots(dyn_cache) >= 1024u,
+                "dynamic RAM expert-cache budget scales within safe bounds");
     return 0;
 }
 
 int main(int argc, char **argv) {
+    qwen4_setup_omp_topology(argv, "300000");
+    (void) qwen4_pin_perf_cpus();
     printf("[check_cpu] Running offline unit checks (no /dev/aipu access)...\n");
     if (test_a1_ownership() != 0) return 1;
     printf("  PASS [A1] mocked driver ownership, unwind, quarantine & timeout pinning\n");

@@ -501,6 +501,7 @@ int main(int argc, char **argv) {
         for (size_t k = 0; k < n_floats; k++) c_words[k] = poison;
 
         for (uint32_t bi = 0; bi < m.nbufs; bi++) {
+            (void) zhouyi_cache_flush(&dev, &m.bufs[bi].buf);
             if (zhouyi_pin_job_buf(&dev, &m.bufs[bi].buf) != 0) goto out;
         }
 
@@ -513,6 +514,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "iter %d job failed/timed out: %s\n", it, strerror(errno));
             goto out;
         }
+        (void) zhouyi_cache_invalidate(&dev, &c->buf);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         walls[it] = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
         cpus[it]  = (double) clock() / CLOCKS_PER_SEC - c0;

@@ -245,7 +245,7 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
 
     /* 1. Grouped RMSNorm per 2048-wide stream, scaled by [2048, 4] gamma */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_tokens >= 1)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 1)
 #endif
     for (size_t ts = 0; ts < n_tokens * QWEN4_HC_STREAMS; ts++) {
         size_t t = ts / QWEN4_HC_STREAMS;
@@ -291,7 +291,7 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
         int nonfinite = 0;
         const size_t n_chunks = n_tokens * 8u; /* 8 * 256 = 2048 -> 8 chunks even at T=1! */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:nonfinite) if (!omp_in_parallel())
+#pragma omp parallel for schedule(static) reduction(|:nonfinite) if (!omp_in_parallel())
 #endif
         for (size_t tc = 0; tc < n_chunks; tc++) {
             const size_t t = tc / 8u;
@@ -333,7 +333,7 @@ int hc_combine(const float *block_out, const float *inject, size_t n_tokens, flo
     if (!block_out || !inject || !streams || n_tokens == 0) return -1;
     int bad = 0;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:bad) if (!omp_in_parallel() && n_tokens >= 4)
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && n_tokens >= 4)
 #endif
     for (size_t t = 0; t < n_tokens; t++) {
         const float *b = block_out + t * QWEN4_N_EMBD;
@@ -597,10 +597,13 @@ void ple_engram_cache_clear(ple_ctx *ctx) {
     ctx->engram_misses = 0;
 }
 
-int ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
-               float *streams, int snap_idx, qwen4_ple_snapshot *out_snap) {
+int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
+                     float *streams, int n_snaps, const int *snap_indices,
+                     qwen4_ple_snapshot *const *out_snaps) {
     if (!ctx || !tokens || !streams || !conv_state || n_tokens == 0) return -1;
     if (!ctx->enabled) return 0;
+    if (n_snaps < 0 || n_snaps > QWEN4_MAX_INLINE_SNAPS) return -1;
+    if (n_snaps > 0 && (!snap_indices || !out_snaps)) return -1;
 
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) conv_state;
     float query[QWEN4_HC_DIM], gated_value[QWEN4_HC_DIM];
@@ -707,12 +710,14 @@ int ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_stat
                     (size_t) (ctx->ngram_size - 2) * sizeof(int));
             state->ple_prev_tokens[ctx->ngram_size - 2] = token;
         }
-        if (out_snap && snap_idx == 0) {
-            memcpy(out_snap->ple_conv_history, state->ple_conv_history,
-                   sizeof(state->ple_conv_history));
-            memcpy(out_snap->ple_prev_tokens, state->ple_prev_tokens,
-                   sizeof(state->ple_prev_tokens));
-            out_snap->ple_prev_count = state->ple_prev_count;
+        for (int s = 0; s < n_snaps; s++) {
+            if (out_snaps[s] && snap_indices[s] == 0) {
+                memcpy(out_snaps[s]->ple_conv_history, state->ple_conv_history,
+                       sizeof(state->ple_conv_history));
+                memcpy(out_snaps[s]->ple_prev_tokens, state->ple_prev_tokens,
+                       sizeof(state->ple_prev_tokens));
+                out_snaps[s]->ple_prev_count = state->ple_prev_count;
+            }
         }
         return 0;
     }
@@ -851,7 +856,7 @@ int ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_stat
 
         for (int d = 0; d < QWEN4_HC_DIM; d++) tok_streams[d] += gated_value[d] + conv_out[d];
 
-        if (out_snap && snap_idx == 0 && n_tokens > 2u) {
+        if (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 && n_tokens > 2u && n_tokens <= 128u) {
             if (n_tokens > ctx->verify_cap) {
                 float *nh = realloc(ctx->verify_norm_hist, n_tokens * QWEN4_HC_DIM * sizeof(float));
                 if (!nh) goto batch_out;
@@ -876,12 +881,14 @@ int ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_stat
             state->ple_prev_tokens[ctx->ngram_size - 2] = token;
         }
 
-        if (out_snap && snap_idx >= 0 && t == (size_t) snap_idx) {
-            memcpy(out_snap->ple_conv_history, state->ple_conv_history,
-                   sizeof(state->ple_conv_history));
-            memcpy(out_snap->ple_prev_tokens, state->ple_prev_tokens,
-                   sizeof(state->ple_prev_tokens));
-            out_snap->ple_prev_count = state->ple_prev_count;
+        for (int s = 0; s < n_snaps; s++) {
+            if (out_snaps[s] && snap_indices[s] >= 0 && t == (size_t) snap_indices[s]) {
+                memcpy(out_snaps[s]->ple_conv_history, state->ple_conv_history,
+                       sizeof(state->ple_conv_history));
+                memcpy(out_snaps[s]->ple_prev_tokens, state->ple_prev_tokens,
+                       sizeof(state->ple_prev_tokens));
+                out_snaps[s]->ple_prev_count = state->ple_prev_count;
+            }
         }
     }
     rc = 0;
@@ -893,6 +900,14 @@ batch_out:
     free(miss_idx);
     free(miss_emb);
     return rc;
+}
+
+int ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
+               float *streams, int snap_idx, qwen4_ple_snapshot *out_snap) {
+    if (out_snap && snap_idx >= 0) {
+        return ple_run_multi_ex(ctx, tokens, n_tokens, conv_state, streams, 1, &snap_idx, &out_snap);
+    }
+    return ple_run_multi_ex(ctx, tokens, n_tokens, conv_state, streams, 0, NULL, NULL);
 }
 
 int ple_fast_forward(const ple_ctx *ctx, void *conv_state,
@@ -970,8 +985,47 @@ int ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_e
             ctx->beta_alpha_weight && ctx->dt_bias && ctx->norm_weight && ctx->out_weight) ? 0 : -1;
 }
 
-int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
-               int seq_len, int snap_idx, qwen4_ssm_snapshot *out_snap) {
+static size_t npu_env_pct(const char *name, size_t def_pct) {
+    const char *s = getenv(name);
+    if (!s || !*s) return def_pct;
+    long v = strtol(s, NULL, 10);
+    if (v < 0) return 0u;
+    if (v > 100) return 100u;
+    return (size_t) v;
+}
+
+static int run_coop_out_q8_0(struct prefill_ctx *npu, int use_npu, int slot_id,
+                             const float *in_mat, const uint8_t *w_q8, float *out_mat,
+                             size_t M, size_t N, size_t K) {
+    if (!use_npu || !npu || !npu->ready || M < NPU_DENSE_MIN_ROWS) {
+        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
+    }
+    const size_t pct = npu_env_pct("QWEN4_NPU_OUT_PCT", 75u);
+    if (pct == 0u) return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
+    if (pct >= 100u) {
+        if (npu_run_dense_q8_0(npu, slot_id, in_mat, w_q8, out_mat, M, N, K) == 0) return 0;
+        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
+    }
+    size_t want = ((M * pct / 100u + 11u) / 12u) * 12u;
+    if (want < NPU_DENSE_MIN_ROWS || want >= M) {
+        if (npu_run_dense_q8_0(npu, slot_id, in_mat, w_q8, out_mat, M, N, K) == 0) return 0;
+        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
+    }
+    if (npu_submit_dense_q8_0_async(npu, slot_id, in_mat, w_q8, out_mat, want, N, K) != 0) {
+        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
+    }
+    int cpu_rc = matmul_q8_0_f32(in_mat + want * K, w_q8, out_mat + want * N, M - want, N, K);
+    if (npu_wait_async(npu) != 0) {
+        if (matmul_q8_0_f32(in_mat, w_q8, out_mat, want, N, K) != 0) return -1;
+    }
+    return cpu_rc;
+}
+
+int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                     int seq_len, int n_snaps, const int *snap_indices,
+                     qwen4_ssm_snapshot *const *out_snaps) {
+    if (n_snaps < 0 || n_snaps > QWEN4_MAX_INLINE_SNAPS) return -1;
+    if (n_snaps > 0 && (!snap_indices || !out_snaps)) return -1;
     if (!ctx || !input || !output || !state_cache || seq_len <= 0) return -1;
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) state_cache;
     float qkvz_stack[2 * 12288];
@@ -1003,11 +1057,13 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
     size_t npu_rows = 0;
     int npu_qkv_pending = 0;
     if (use_npu_ssm) {
-        /* Dynamic multi-row-block NPU q8f (`up to 336 rows/launch`) handles ~75% of rows
-         * in 1-2 hardware launches while the 8 A720 cores handle beta_alpha + 25% tail! */
-        size_t want = (((size_t) seq_len * 3u / 4u + 23u) / 24u) * 24u;
-        if (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len) want = (size_t) seq_len;
-        if (npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
+        /* Dynamic multi-row-block NPU q8f (`up to 336 rows/launch`) handles ~pct% of rows
+         * in 1-2 hardware launches while the 8 A720 cores handle beta_alpha + tail! */
+        const size_t pct = npu_env_pct("QWEN4_NPU_DENSE_PCT", 80u);
+        size_t want = pct == 0u ? 0u : ((((size_t) seq_len * pct / 100u + 23u) / 24u) * 24u);
+        if (pct > 0u && (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len)) want = (size_t) seq_len;
+        if (want >= NPU_DENSE_MIN_ROWS &&
+            npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
                                         input, (const uint8_t *) ctx->qkv_gate_weight,
                                         qkvz, want, 12288u, 2048u) == 0) {
             npu_rows = want;
@@ -1042,7 +1098,7 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
     memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 1)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 1)
 #endif
     for (int tc = 0; tc < seq_len * QWEN4_SSM_CONV_CHANNELS; tc++) {
         int t = tc / QWEN4_SSM_CONV_CHANNELS;
@@ -1060,7 +1116,7 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
     }
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 8)
 #endif
     for (int t = 0; t < seq_len; t++) {
         const float *ba_t = ba + (size_t) t * 64u;
@@ -1086,14 +1142,17 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
         }
     }
 
-    if (out_snap && snap_idx >= 0 && snap_idx < seq_len) {
-        for (int k = 0; k < 3; k++) {
-            int src_t = snap_idx - 2 + k;
-            const float *row = (src_t < 0)
-                ? (prev_hist + (size_t)(src_t + 3) * QWEN4_SSM_CONV_CHANNELS)
-                : (qkvz + (size_t) src_t * 12288u);
-            memcpy(out_snap->conv_history + (size_t) k * QWEN4_SSM_CONV_CHANNELS,
-                   row, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+    for (int s = 0; s < n_snaps; s++) {
+        int sidx = snap_indices[s];
+        if (out_snaps[s] && sidx >= 0 && sidx < seq_len) {
+            for (int k = 0; k < 3; k++) {
+                int src_t = sidx - 2 + k;
+                const float *row = (src_t < 0)
+                    ? (prev_hist + (size_t)(src_t + 3) * QWEN4_SSM_CONV_CHANNELS)
+                    : (qkvz + (size_t) src_t * 12288u);
+                memcpy(out_snaps[s]->conv_history + (size_t) k * QWEN4_SSM_CONV_CHANNELS,
+                       row, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
+            }
         }
     }
     for (int k = 0; k < 3; k++) {
@@ -1105,49 +1164,62 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
                row, QWEN4_SSM_CONV_CHANNELS * sizeof(float));
     }
 
-    /* Phase 2: CoW-slab + L1-row-pinned recurrent update (ZERO delta_state memcpy!):
-     *   - Pre-snapshot steps `0 .. snap_idx` write into `pre_slab` (in-place when unshared!).
-     *   - If `0 <= snap_idx < seq_len - 1`, `pre_slab` is retained in `out_snap` by O(1) refcount
-     *     and step `snap_idx + 1` reads `pre_slab` (hot in L1!) directly into a fresh `post_slab`! */
-    const int want_snap = (out_snap != NULL && snap_idx >= 0 && snap_idx < seq_len);
+    /* Phase 2: CoW-slab + L1-row-pinned recurrent update with multi-offset in-pass export
+     * (`vllm#75424` dual/multi-checkpoint export directly from the live FP32 accumulator):
+     *   - Updates `work_slab` (reused in-place when `refcnt == 1`!) across `0 .. seq_len - 1`.
+     *   - Exports any intra-chunk snapshot `snap_indices[s] < seq_len - 1` straight from L1
+     *     `work_row` (`512 B`) into its own CoW slab, and retains `work_slab` by O(1) refcount
+     *     when `snap_indices[s] == seq_len - 1`! */
     const int old_slab = state->active_slab;
-    int pre_slab = old_slab;
-    int post_slab = -1;
+    int work_slab = old_slab;
+    int snap_slabs[QWEN4_MAX_INLINE_SNAPS];
+    float *snap_bases[QWEN4_MAX_INLINE_SNAPS];
+    for (int s = 0; s < QWEN4_MAX_INLINE_SNAPS; s++) {
+        snap_slabs[s] = -1;
+        snap_bases[s] = NULL;
+    }
 
     if (state->refcnt[old_slab] > 1) {
-        pre_slab = ssm_cow_claim_slab(state);
-        if (pre_slab < 0) goto out;
+        work_slab = ssm_cow_claim_slab(state);
+        if (work_slab < 0) goto out;
     }
-    if (want_snap && snap_idx < seq_len - 1) {
-        post_slab = ssm_cow_claim_slab(state);
-        if (post_slab < 0) {
-            if (pre_slab != old_slab) ssm_cow_release_slab(state, pre_slab);
-            goto out;
+    for (int s = 0; s < n_snaps; s++) {
+        int sidx = snap_indices[s];
+        if (out_snaps[s] && sidx >= 0 && sidx < seq_len - 1) {
+            int sl = ssm_cow_claim_slab(state);
+            if (sl < 0) {
+                for (int prev = 0; prev < s; prev++) {
+                    if (snap_slabs[prev] >= 0) ssm_cow_release_slab(state, snap_slabs[prev]);
+                }
+                if (work_slab != old_slab) ssm_cow_release_slab(state, work_slab);
+                goto out;
+            }
+            snap_slabs[s] = sl;
+            snap_bases[s] = state->slabs[sl];
         }
     }
 
     const float *init_base = state->slabs[old_slab];
-    float *pre_base        = state->slabs[pre_slab];
-    float *post_base       = post_slab >= 0 ? state->slabs[post_slab] : pre_base;
-    const int split_t      = (want_snap && snap_idx < seq_len - 1) ? (snap_idx + 1) : -1;
+    float *work_base       = state->slabs[work_slab];
 
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
     const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for schedule(static)
 #endif
     for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
         int kh = h % QWEN4_SSM_K_HEADS;
         const float *h_init = init_base + (size_t) h * head_elems;
-        float *h_pre        = pre_base  + (size_t) h * head_elems;
-        float *h_post       = post_base + (size_t) h * head_elems;
+        float *h_work       = work_base + (size_t) h * head_elems;
 
         for (int j = 0; j < QWEN4_SSM_STATE_DIM; j++) {
             const size_t r_off = (size_t) j * QWEN4_SSM_STATE_DIM;
+            float *dst_row = h_work + r_off;
+            int next_s = 0;
+            while (next_s < n_snaps && snap_indices[next_s] < 0) next_s++;
+
             for (int t = 0; t < seq_len; t++) {
-                float *dst_row = (split_t >= 0 && t >= split_t) ? (h_post + r_off) : (h_pre + r_off);
-                const float *src_row = (t == 0) ? (h_init + r_off)
-                                     : ((t == split_t) ? (h_pre + r_off) : dst_row);
+                const float *src_row = (t == 0) ? (h_init + r_off) : dst_row;
                 const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
                 const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
                 const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
@@ -1171,6 +1243,14 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
                 for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) attn += dst_row[i] * q[i];
 #endif
                 core[(size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM + j] = attn * inv_sqrt_dim;
+
+                while (next_s < n_snaps && snap_indices[next_s] == t) {
+                    if (snap_bases[next_s]) {
+                        memcpy(snap_bases[next_s] + (size_t) h * head_elems + r_off,
+                               dst_row, QWEN4_SSM_STATE_DIM * sizeof(float));
+                    }
+                    next_s++;
+                }
             }
         }
         for (int t = 0; t < seq_len; t++) {
@@ -1182,25 +1262,23 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
         }
     }
 
-    if (pre_slab != old_slab) {
+    if (work_slab != old_slab) {
         ssm_cow_release_slab(state, old_slab);
     }
-    if (want_snap) {
-        if (post_slab >= 0) {
-            /* `pre_slab` holds refcnt==1 -> transfer ownership to `out_snap`, set active to `post_slab`! */
-            ssm_cow_snap_release(out_snap);
-            out_snap->owner = state;
-            out_snap->slab_idx = pre_slab;
-            state->active_slab = post_slab;
+    state->active_slab = work_slab;
+    for (int s = 0; s < n_snaps; s++) {
+        int sidx = snap_indices[s];
+        if (!out_snaps[s] || sidx < 0 || sidx >= seq_len) continue;
+        ssm_cow_snap_release(out_snaps[s]);
+        if (snap_slabs[s] >= 0) {
+            out_snaps[s]->owner    = state;
+            out_snaps[s]->slab_idx = snap_slabs[s];
         } else {
-            state->active_slab = pre_slab;
-            ssm_cow_snap_retain(state, out_snap);
+            ssm_cow_snap_retain(state, out_snaps[s]);
         }
-    } else {
-        state->active_slab = pre_slab;
     }
 
-    if (out_snap && snap_idx == 0 && seq_len > 2) {
+    if (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 && seq_len > 2 && seq_len <= 128) {
         size_t need = (size_t) seq_len;
         if (need > ctx->verify_cap) {
             float *vq = realloc(ctx->verify_qkv,   need * QWEN4_SSM_CONV_CHANNELS * sizeof(float));
@@ -1225,13 +1303,9 @@ int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cach
         ctx->verify_len = need;
     }
 
-    if (!use_npu_ssm ||
-        npu_run_dense_q8_0(ctx->npu, ctx->block_idx * 2 + 1,
-                           core, (const uint8_t *) ctx->out_weight,
-                           output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) {
-        if (matmul_q8_0_f32(core, (const uint8_t *) ctx->out_weight, output,
-                            (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
-    }
+    if (run_coop_out_q8_0(ctx->npu, use_npu_ssm, ctx->block_idx * 2 + 1,
+                          core, (const uint8_t *) ctx->out_weight,
+                          output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
     rc = 0;
 out:
     if (qkvz  != qkvz_stack)  free(qkvz);
@@ -1272,7 +1346,7 @@ int ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count) {
 
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for schedule(static)
 #endif
     for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
         int kh = h % QWEN4_SSM_K_HEADS;
@@ -1320,6 +1394,14 @@ int ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count) {
         state->active_slab = dst_slab;
     }
     return 0;
+}
+
+int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+               int seq_len, int snap_idx, qwen4_ssm_snapshot *out_snap) {
+    if (out_snap && snap_idx >= 0) {
+        return ssm_run_multi_ex(ctx, input, output, state_cache, seq_len, 1, &snap_idx, &out_snap);
+    }
+    return ssm_run_multi_ex(ctx, input, output, state_cache, seq_len, 0, NULL, NULL);
 }
 
 int ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len) {
@@ -1636,7 +1718,7 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
     if (!in_q8) return -1;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 8)
 #endif
     for (int t = 0; t < seq_len; t++) {
         q8_0_quant_row(input + (size_t) t * 2048u, in_q8 + (size_t) t * in_q8_row, 2048u);
@@ -1655,7 +1737,7 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
     if (rc != 0) return -1;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 2)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 2)
 #endif
     for (int t = 0; t < seq_len; t++) {
         size_t pos = (size_t) pos_offset + (size_t) t;
@@ -1720,9 +1802,11 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
     size_t npu_q_rows = 0;
     int npu_q_pending = 0;
     if (use_npu_qsa) {
-        size_t want = (((size_t) seq_len * 3u / 4u + 23u) / 24u) * 24u;
-        if (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len) want = (size_t) seq_len;
-        if (npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
+        const size_t pct = npu_env_pct("QWEN4_NPU_DENSE_PCT", 80u);
+        size_t want = pct == 0u ? 0u : ((((size_t) seq_len * pct / 100u + 23u) / 24u) * 24u);
+        if (pct > 0u && (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len)) want = (size_t) seq_len;
+        if (want >= NPU_DENSE_MIN_ROWS &&
+            npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
                                         input, (const uint8_t *) ctx->q_weight,
                                         qfull, want, qn, 2048u) == 0) {
             npu_q_rows = want;
@@ -1738,7 +1822,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
         goto out;
     }
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 16)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 16)
 #endif
     for (int t = 0; t < seq_len; t++) {
         q8_0_quant_row(input + (size_t) t * 2048u, in_q8 + (size_t) t * in_q8_row, 2048u);
@@ -1775,7 +1859,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
 
     /* Populate Q/K/Indexer norms + precomputed RoPE (1 cos/sin table per token!) and KV cache */
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && seq_len >= 2)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 2)
 #endif
     for (int t = 0; t < seq_len; t++) {
         size_t pos = (size_t) pos_offset + (size_t) t;
@@ -1833,7 +1917,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
     if (seq_len >= 8) {
         /* Prefill / wide verify: KV-head-outer GQA reads each K and V cell ONCE across all 8 GQA query heads! */
 #ifdef _OPENMP
-#pragma omp parallel num_threads(8) reduction(|:attn_fail) if (!omp_in_parallel())
+#pragma omp parallel reduction(|:attn_fail) if (!omp_in_parallel())
 #endif
         {
             uint8_t *t_keep = malloc(st->capacity);
@@ -1946,7 +2030,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
                     double part_acc[8][8][QWEN4_ATTN_HEAD_DIM];
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel())
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
                     for (int w = 0; w < 8; w++) {
                         int kh = w / 4;
@@ -2036,7 +2120,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
                 }
             } else {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel())
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
                 for (int th = 0; th < seq_len * QWEN4_ATTN_Q_HEADS; th++) {
                     int t = th / QWEN4_ATTN_Q_HEADS;
@@ -2087,13 +2171,9 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
     }
     if (attn_fail) goto out;
 
-    if (!use_npu_qsa ||
-        npu_run_dense_q8_0(ctx->npu, ctx->block_idx * 2 + 1,
-                           attnflat, (const uint8_t *) ctx->output_weight,
-                           output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) {
-        if (matmul_q8_0_f32(attnflat, (const uint8_t *) ctx->output_weight, output,
-                            (size_t) seq_len, QWEN4_N_EMBD, 4096) != 0) goto out;
-    }
+    if (run_coop_out_q8_0(ctx->npu, use_npu_qsa, ctx->block_idx * 2 + 1,
+                          attnflat, (const uint8_t *) ctx->output_weight,
+                          output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
     rc = 0;
 out:
     return rc;
@@ -2284,7 +2364,7 @@ int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
         const size_t q8_w_row = (QWEN4_N_EMBD / 32u) * 34u;
         int sh_fail = 0;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:sh_fail)
+#pragma omp parallel for schedule(static) reduction(|:sh_fail)
 #endif
         for (size_t s = 0; s < 8u; s++) {
             const size_t r0 = s * slice_n;
@@ -2310,7 +2390,7 @@ int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
         if (matmul_q8_0_prequant(in_q8, ctx->up_weight, up_out, n_rows, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
             goto cleanup;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_rows >= 8u)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 8u)
 #endif
         for (size_t i = 0; i < n_rows * QWEN4_FFN_EXP; i++) {
             act[i] = silu_f32(gate_out[i]) * up_out[i];

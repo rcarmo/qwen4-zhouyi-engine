@@ -1425,7 +1425,7 @@ static int run_dense_q8_0_prepared(prefill_ctx *ctx, int slot_id,
 
         if (allow_omp && chunk_m >= 48u) {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel())
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
             for (size_t r = 0; r < chunk_m; r++) {
                 recon_rows_q8_0(A + (r0 + r) * K, a_recon + r * K, 1u, K);
@@ -1449,7 +1449,7 @@ static int run_dense_q8_0_prepared(prefill_ctx *ctx, int slot_id,
         if (allow_omp && ng_total >= 8u) {
             int bad = 0;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) reduction(|:bad) if (!omp_in_parallel())
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel())
 #endif
             for (size_t g = 0; g < ng_total; g++) {
                 float grp_buf[NPU_DENSE_MAX_NRB * 3u * 192u];

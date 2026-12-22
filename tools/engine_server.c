@@ -50,6 +50,7 @@
 
 #include "engine.h"
 #include "gguf.h"
+#include "hw_caps.h"
 #include "speculative.h"
 #include "tokenizer.h"
 
@@ -84,27 +85,8 @@ static void handle_sig(int sig) {
     }
 }
 
-static int pin_a720(void) {
-    const char *custom = getenv("QWEN4_CPUSET");
-    if (custom && custom[0]) {
-        cpu_set_t custom_set;
-        CPU_ZERO(&custom_set);
-        const char *p = custom;
-        while (*p) {
-            char *end = NULL;
-            long cpu = strtol(p, &end, 10);
-            if (!end || end == p || cpu < 0 || cpu >= CPU_SETSIZE || (*end && *end != ','))
-                return -1;
-            CPU_SET((int) cpu, &custom_set);
-            p = (*end == ',') ? end + 1 : end;
-        }
-        return sched_setaffinity(0, sizeof(custom_set), &custom_set);
-    }
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    const int cpus[] = {0, 1, 6, 7, 8, 9, 10, 11};
-    for (size_t i = 0; i < sizeof(cpus) / sizeof(cpus[0]); i++) CPU_SET(cpus[i], &set);
-    return sched_setaffinity(0, sizeof(set), &set);
+static int pin_perf_cores(void) {
+    return qwen4_pin_perf_cpus();
 }
 
 /* ============================================================================
@@ -737,17 +719,35 @@ static const assistant_reply_entry *lookup_reply_cache(
 static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids *sp,
                               const assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS],
                               const jval *req, const char *default_effort,
-                              tok_vec *tv, int *out_starts_in_think) {
+                              tok_vec *tv, int *out_starts_in_think,
+                              qwen4_reasoning_reuse *out_inferred_reuse) {
     const jval *messages = jobj_get(req, "messages");
     if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
 
-    /* Resolve reasoning_effort / enable_thinking per Qwen4 template */
+    /* Resolve reasoning_effort / enable_thinking / preserve_thinking per Qwen4 template */
     const char *effort = jobj_str(req, "reasoning_effort");
     const jval *ethink = jobj_get(req, "enable_thinking");
     const jval *kwargs = jobj_get(req, "chat_template_kwargs");
-    if (!ethink && kwargs && kwargs->type == J_OBJ) {
-        ethink = jobj_get(kwargs, "enable_thinking");
+    int preserve_thinking = 1;
+    int explicit_preserve = 0;
+    const jval *pt_top = jobj_get(req, "preserve_thinking");
+    if (pt_top && pt_top->type == J_BOOL) {
+        preserve_thinking = pt_top->bval;
+        explicit_preserve = 1;
+    }
+    if (kwargs && kwargs->type == J_OBJ) {
+        if (!ethink) ethink = jobj_get(kwargs, "enable_thinking");
         if (!effort) effort = jobj_str(kwargs, "reasoning_effort");
+        const jval *pt_kw = jobj_get(kwargs, "preserve_thinking");
+        if (pt_kw && pt_kw->type == J_BOOL) {
+            preserve_thinking = pt_kw->bval;
+            explicit_preserve = 1;
+        }
+    }
+    if (out_inferred_reuse) {
+        *out_inferred_reuse = (!preserve_thinking && explicit_preserve)
+                            ? QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP
+                            : QWEN4_REASONING_REUSE_ALWAYS;
     }
     if (ethink && ethink->type == J_BOOL) {
         if (!ethink->bval) effort = "off";
@@ -775,6 +775,15 @@ static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids
     tv_push_id(tv, sp->id_im_end);
     tv_push_text(tv, tok, "\n");
 
+    /* Locate the final `user` message so `preserve_thinking: false` drops `<think>` before it
+     * while preserving `<think>` inside the active tool loop (`i > last_user_idx`, `vllm#75697`)! */
+    ssize_t last_user_idx = -1;
+    for (size_t i = 0; i < messages->count; i++) {
+        const jval *mi = messages->items[i];
+        const char *ri = (mi && mi->type == J_OBJ) ? jobj_str(mi, "role") : NULL;
+        if (ri && strcmp(ri, "user") == 0) last_user_idx = (ssize_t) i;
+    }
+
     /* 2. Conversation turns */
     for (size_t i = 0; i < messages->count; i++) {
         const jval *m = messages->items[i];
@@ -798,11 +807,14 @@ static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids
             tv_push_id(tv, sp->id_im_end);
             tv_push_text(tv, tok, "\n");
         } else if (strcmp(role, "assistant") == 0) {
+            const int keep_turn_think = preserve_thinking || ((ssize_t) i > last_user_idx);
             jbuf rbuf;
             jbuf_init(&rbuf);
-            const jval *rv = jobj_get(m, "reasoning_content");
-            if (!rv) rv = jobj_get(m, "reasoning");
-            extract_content_text(rv, &rbuf);
+            if (keep_turn_think) {
+                const jval *rv = jobj_get(m, "reasoning_content");
+                if (!rv) rv = jobj_get(m, "reasoning");
+                extract_content_text(rv, &rbuf);
+            }
 
             const jval *tcalls = jobj_get(m, "tool_calls");
             const int has_tcalls = (tcalls && tcalls->type == J_ARR && tcalls->count > 0);
@@ -1511,6 +1523,41 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->mtp_draft_max    = srv->mtp_draft_max;
     gp->use_prefix_cache = jobj_bool(req, "cache_prompt", 1);
     gp->ngram            = srv->ngram_cfg;
+
+    /* `vllm#75697` reasoning_reuse + tool_call_end_token_ids protocol support */
+    const char *rreuse = jobj_str(req, "reasoning_reuse");
+    if (rreuse) {
+        if (strcmp(rreuse, "always") == 0)
+            gp->reasoning_reuse = QWEN4_REASONING_REUSE_ALWAYS;
+        else if (strcmp(rreuse, "within_tool_loop") == 0)
+            gp->reasoning_reuse = QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP;
+        else if (strcmp(rreuse, "never") == 0)
+            gp->reasoning_reuse = QWEN4_REASONING_REUSE_NEVER;
+    }
+    const jval *tc_end = jobj_get(req, "tool_call_end_token_ids");
+    if (tc_end) {
+        if (tc_end->type == J_NULL) {
+            gp->n_tool_call_end_ids = -1;
+        } else if (tc_end->type == J_ARR) {
+            int n = 0;
+            for (size_t i = 0; i < tc_end->count && n < 4; i++) {
+                if (tc_end->items[i] && tc_end->items[i]->type == J_NUM) {
+                    gp->tool_call_end_ids[n++] = (int) tc_end->items[i]->nval;
+                }
+            }
+            gp->n_tool_call_end_ids = n;
+        }
+    } else {
+        const jval *tools_arr = jobj_get(req, "tools");
+        const jval *tchoice   = jobj_get(req, "tool_choice");
+        if (tchoice && tchoice->type == J_OBJ) {
+            gp->n_tool_call_end_ids = -1; /* forced tool call */
+        } else if (tools_arr && tools_arr->type == J_ARR && tools_arr->count > 0 &&
+                   srv->sp.id_tool_end >= 0) {
+            gp->tool_call_end_ids[0] = srv->sp.id_tool_end;
+            gp->n_tool_call_end_ids  = 1;
+        }
+    }
 }
 
 static void handle_inference_request(server_ctx *srv, int client_fd,
@@ -1536,13 +1583,14 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
 
     tok_vec prompt_tv = {0};
     int starts_in_think = 0;
+    qwen4_reasoning_reuse inferred_reuse = QWEN4_REASONING_REUSE_AUTO;
 
     pthread_mutex_lock(&srv->infer_lock);
 
     if (is_chat) {
         if (encode_chat_prompt(&srv->tokenizer, &srv->sp, srv->reply_cache,
                                req, srv->default_effort,
-                               &prompt_tv, &starts_in_think) != 0 || prompt_tv.len == 0) {
+                               &prompt_tv, &starts_in_think, &inferred_reuse) != 0 || prompt_tv.len == 0) {
             pthread_mutex_unlock(&srv->infer_lock);
             free(prompt_tv.ids);
             jval_free(req);
@@ -1569,6 +1617,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     qwen4_generate_params gp;
     srv->req_seq++;
     fill_sampling_params(srv, req, prompt_tv.len, &gp);
+    if (gp.reasoning_reuse == QWEN4_REASONING_REUSE_AUTO && is_chat) {
+        gp.reasoning_reuse = inferred_reuse;
+    }
 
     if (prompt_tv.len + (size_t) gp.max_tokens > srv->session.capacity) {
         srv->is_processing = 0;
@@ -2442,11 +2493,10 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", "8", 0);
-    if (!getenv("OMP_DYNAMIC")) setenv("OMP_DYNAMIC", "false", 0);
-    if (!getenv("GOMP_SPINCOUNT")) setenv("GOMP_SPINCOUNT", "30000", 0);
-    if (pin_a720() != 0) {
-        fprintf(stderr, "engine_server: warning: could not pin to A720 CPUs: %s\n", strerror(errno));
+    qwen4_setup_omp_topology(argv, "100000");
+
+    if (pin_perf_cores() != 0) {
+        fprintf(stderr, "engine_server: warning: could not pin performance CPUs: %s\n", strerror(errno));
     }
 
     const char *host = "0.0.0.0";

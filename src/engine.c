@@ -1,4 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "engine.h"
+#include "hw_caps.h"
 #include "quant.h"
 
 #include <math.h>
@@ -49,8 +53,8 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
 
     if (hc_bind_head(&ctx->output_hc, set, ctx->rms_eps) != 0) goto fail;
 
-    if (cache_slots == 0) cache_slots = QWEN4_DEFAULT_CACHE_SLOTS;
-    if (cache_bytes == 0) cache_bytes = QWEN4_DEFAULT_CACHE_BYTES;
+    if (cache_bytes == 0) cache_bytes = qwen4_default_cache_bytes();
+    if (cache_slots == 0) cache_slots = qwen4_default_cache_slots(cache_bytes);
     if (expert_cache_init(&ctx->expert_cache, cache_slots, cache_bytes) != 0) goto fail;
 
     const uint64_t router_dims[2] = {QWEN4_N_EMBD, QWEN4_N_EXPERTS};
@@ -134,7 +138,15 @@ void qwen4_checkpoint_release(qwen4_state_checkpoint *ckpt) {
     for (int s = 0; s < QWEN4_N_SSM_BLOCKS; s++) {
         ssm_cow_snap_release(&ckpt->ssm[s]);
     }
-    ckpt->valid = 0;
+    free(ckpt->kv_tail_blob);
+    ckpt->kv_tail_blob   = NULL;
+    ckpt->kv_tail_floats = 0;
+    ckpt->in_live_kv     = 0;
+    ckpt->kv_tail_from   = 0;
+    ckpt->kv_has_mtp     = 0;
+    ckpt->priority       = 0;
+    ckpt->role           = 0;
+    ckpt->valid          = 0;
 }
 
 int qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_h,
@@ -169,8 +181,10 @@ int qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_
     } else {
         memset(ckpt->mtp_pending_h, 0, sizeof(ckpt->mtp_pending_h));
     }
-    ckpt->pos = ctx->pos;
-    ckpt->valid = 1;
+    ckpt->pos        = ctx->pos;
+    ckpt->in_live_kv = 1;
+    ckpt->priority   = 1;
+    ckpt->valid      = 1;
     return 0;
 }
 
@@ -340,7 +354,7 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     const size_t total_assign = cap * QWEN4_TOP_K;
     const size_t q8k_in_row   = (QWEN4_N_EMBD / 256u) * 292u;
     const size_t q8k_act_row  = (QWEN4_FFN_EXP / 256u) * 292u;
-    const size_t max_tiles    = (total_assign / NPU_MOE_MIN_TILE_ROWS) + 256u;
+    const size_t max_tiles    = (total_assign / 4u) + 256u;
 
     float        *sc  = realloc(ctx->moe_scores,      cap * QWEN4_N_EXPERTS * sizeof(float));
     int          *sid = realloc(ctx->moe_sel_ids,     total_assign * sizeof(int));
@@ -465,7 +479,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         q8k_quant_row(ffn_in, x_q8k, QWEN4_N_EMBD);
         int expert_fail[QWEN4_TOP_K] = {0};
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for schedule(static)
 #endif
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             expert_fail[k] = run_packed_expert(x_q8k, gw[k], uw[k], dw[k], exp_out[k]);
@@ -555,7 +569,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         int fail_s = !acq_ok;
         if (acq_ok) {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(dynamic, 1) reduction(|:fail_s)
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:fail_s)
 #endif
             for (size_t u = 0; u < n_act; u++) {
                 size_t off = offs_s[u];
@@ -635,12 +649,25 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         !ctx->npu_prefill->dev->quarantined && ctx->npu_prefill->dev->unknown_jobs == 0) {
         /* Order candidate experts by descending row count so the fullest 24-row experts
          * claim the layer's zero-copy ASID0 resident slots and NPU launches first! */
+        size_t moe_min_rows = NPU_MOE_MIN_TILE_ROWS;
+        const char *emr = getenv("QWEN4_NPU_MOE_MIN_ROWS");
+        if (emr && *emr) {
+            long v = strtol(emr, NULL, 10);
+            if (v >= 4 && v <= 24) moe_min_rows = (size_t) v;
+        }
+        size_t max_npu_tiles = 192u;
+        const char *emt = getenv("QWEN4_NPU_MAX_TILES");
+        if (emt && *emt) {
+            long v = strtol(emt, NULL, 10);
+            if (v >= 0 && v <= 1024) max_npu_tiles = (size_t) v;
+        }
+
         size_t u_order[QWEN4_N_EXPERTS];
         size_t n_cand = 0;
         for (size_t u = 0; u < n_active; u++) {
             cpu_start[u] = exp_offs[u];
             cpu_cnt[u]   = exp_offs[u + 1] - exp_offs[u];
-            if (cpu_cnt[u] >= NPU_MOE_MIN_TILE_ROWS) u_order[n_cand++] = u;
+            if (cpu_cnt[u] >= moe_min_rows) u_order[n_cand++] = u;
         }
         for (size_t i = 1; i < n_cand; i++) {
             size_t key = u_order[i];
@@ -654,7 +681,6 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
 
         npu_moe_tile *tiles = ctx->moe_npu_tiles;
-        const size_t max_npu_tiles = 128u; /* <=32 4-tile launches (~48 ms), hidden behind CPU! */
         for (size_t ci = 0; ci < n_cand && n_npu_tiles < max_npu_tiles; ci++) {
             size_t u = u_order[ci];
             size_t cnt_tot = cpu_cnt[u];
@@ -663,7 +689,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                                                      blk->gate_exps, blk->up_exps, blk->down_exps,
                                                      n_rows >= NPU_MOE_COLD_MIN_ROWS);
             if (aslot >= 0) {
-                while (cnt_tot - cur >= NPU_MOE_MIN_TILE_ROWS && n_npu_tiles < max_npu_tiles) {
+                while (cnt_tot - cur >= moe_min_rows && n_npu_tiles < max_npu_tiles) {
                     size_t take = (cnt_tot - cur >= 24u) ? 24u : (cnt_tot - cur);
                     npu_moe_tile *tl = &tiles[n_npu_tiles++];
                     tl->expert_id = active_eids[u];
@@ -729,7 +755,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             q8k_quant_row(x, x_q8k, QWEN4_N_EMBD);
             int expert_fail[QWEN4_TOP_K] = {0};
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for schedule(static)
 #endif
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 expert_fail[k] = run_packed_expert(x_q8k, gw[k], uw[k], dw[k], exp_out[k]);
@@ -773,7 +799,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         if (n_cpu_u > 0) {
             if (!q8_prepared) {
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_rows >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 8)
 #endif
                 for (size_t t = 0; t < n_rows; t++) {
                     q8k_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8k + t * q8k_in_row, QWEN4_N_EMBD);
@@ -802,7 +828,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 const size_t n_sub = 8u; /* 8 sub-tiles/expert -> 96+ tiles at T=2, zero Wave-2 idle cores! */
                 const size_t n_tiles = n_cpu_u * n_sub;
 #ifdef _OPENMP
-#pragma omp parallel num_threads(8) reduction(|:any_fail)
+#pragma omp parallel reduction(|:any_fail)
 #endif
                 {
 #ifdef _OPENMP
@@ -959,12 +985,27 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                  int seq_len, int head_all, float *output_logits,
                                  int *out_argmax_ids, float *out_h_nextn,
-                                 int snap_idx, qwen4_state_checkpoint *out_ckpt) {
+                                 int n_snaps, const int *snap_indices,
+                                 qwen4_state_checkpoint *const *out_ckpts) {
     if (!ctx || !input_tokens || seq_len <= 0) return -1;
+    if (n_snaps < 0 || n_snaps > QWEN4_MAX_INLINE_SNAPS) return -1;
+    if (n_snaps > 0 && (!snap_indices || !out_ckpts)) return -1;
+
     const size_t T = (size_t) seq_len;
     const int want_head = (output_logits != NULL || out_argmax_ids != NULL);
     const size_t logit_rows = want_head ? (head_all ? T : 1u) : 0u;
-    const int do_snap = (out_ckpt != NULL && snap_idx >= 0 && snap_idx < seq_len);
+
+    int valid_snaps = 0;
+    int eff_indices[QWEN4_MAX_INLINE_SNAPS];
+    qwen4_state_checkpoint *eff_ckpts[QWEN4_MAX_INLINE_SNAPS];
+    for (int s = 0; s < n_snaps; s++) {
+        if (out_ckpts[s] && snap_indices[s] >= 0 && snap_indices[s] < seq_len) {
+            if (valid_snaps > 0 && snap_indices[s] <= eff_indices[valid_snaps - 1]) return -1;
+            eff_indices[valid_snaps] = snap_indices[s];
+            eff_ckpts[valid_snaps]   = out_ckpts[s];
+            valid_snaps++;
+        }
+    }
 
     if (engine_ensure_pass_ws(ctx, T, logit_rows) != 0) return -1;
     float *streams   = ctx->ws_streams;
@@ -976,10 +1017,10 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     int do_profile = getenv("QWEN4_PROFILE") != NULL;
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
 
-    if (out_ckpt) {
-        qwen4_checkpoint_release(out_ckpt);
-        memset(&out_ckpt->ple, 0, sizeof(out_ckpt->ple));
-        memset(out_ckpt->mtp_pending_h, 0, sizeof(out_ckpt->mtp_pending_h));
+    for (int s = 0; s < valid_snaps; s++) {
+        qwen4_checkpoint_release(eff_ckpts[s]);
+        memset(&eff_ckpts[s]->ple, 0, sizeof(eff_ckpts[s]->ple));
+        memset(eff_ckpts[s]->mtp_pending_h, 0, sizeof(eff_ckpts[s]->mtp_pending_h));
     }
 
     /* 1. Embed each token and replicate across the 4 hyper-connection streams [T, 4, 2048] */
@@ -1000,9 +1041,10 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         blk->qsa.npu = ctx->npu_prefill;
 
         if (blk->ple.enabled) {
-            qwen4_ple_snapshot *psnap = do_snap ? &out_ckpt->ple : NULL;
-            if (ple_run_ex(&blk->ple, input_tokens, T, ctx->ssm_state[b], streams,
-                           do_snap ? snap_idx : -1, psnap) != 0)
+            qwen4_ple_snapshot *psnaps[QWEN4_MAX_INLINE_SNAPS];
+            for (int s = 0; s < valid_snaps; s++) psnaps[s] = &eff_ckpts[s]->ple;
+            if (ple_run_multi_ex(&blk->ple, input_tokens, T, ctx->ssm_state[b], streams,
+                                 valid_snaps, eff_indices, psnaps) != 0)
                 goto cleanup;
         }
 
@@ -1015,9 +1057,11 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
             if (attention_run(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len) != 0)
                 goto cleanup;
         } else {
-            qwen4_ssm_snapshot *ssnap = do_snap ? &out_ckpt->ssm[qwen4_ssm_slot(b)] : NULL;
-            if (ssm_run_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
-                           do_snap ? snap_idx : -1, ssnap) != 0)
+            qwen4_ssm_snapshot *ssnaps[QWEN4_MAX_INLINE_SNAPS];
+            int sslot = qwen4_ssm_slot(b);
+            for (int s = 0; s < valid_snaps; s++) ssnaps[s] = &eff_ckpts[s]->ssm[sslot];
+            if (ssm_run_multi_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
+                                 valid_snaps, eff_indices, ssnaps) != 0)
                 goto cleanup;
         }
         if (do_profile) {
@@ -1042,11 +1086,13 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     if (out_h_nextn) {
         memcpy(out_h_nextn, streams, T * QWEN4_HC_DIM * sizeof(float));
     }
-    if (do_snap) {
-        memcpy(out_ckpt->mtp_pending_h, streams + (size_t) snap_idx * QWEN4_HC_DIM,
+    for (int s = 0; s < valid_snaps; s++) {
+        int sidx = eff_indices[s];
+        memcpy(eff_ckpts[s]->mtp_pending_h, streams + (size_t) sidx * QWEN4_HC_DIM,
                QWEN4_HC_DIM * sizeof(float));
-        out_ckpt->pos = ctx->pos + snap_idx + 1;
-        out_ckpt->valid = 1;
+        eff_ckpts[s]->pos = ctx->pos + sidx + 1;
+        eff_ckpts[s]->in_live_kv = 1;
+        eff_ckpts[s]->valid = 1;
     }
 
     /* 3. Final output HC -> Q8_0 LM head [2048 -> 248320] */
@@ -1093,20 +1139,48 @@ cleanup:
     return rc;
 }
 
+int forward_pass_run_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                              int seq_len, int logits_all, float *output_logits,
+                              float *out_h_nextn, int n_snaps, const int *snap_indices,
+                              qwen4_state_checkpoint *const *out_ckpts) {
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, logits_all,
+                                 output_logits, NULL, out_h_nextn,
+                                 n_snaps, snap_indices, out_ckpts);
+}
+
+int forward_pass_run_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                                     int seq_len, int argmax_all, int *out_argmax_ids,
+                                     float *out_h_nextn, int n_snaps, const int *snap_indices,
+                                     qwen4_state_checkpoint *const *out_ckpts) {
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, argmax_all,
+                                 NULL, out_argmax_ids, out_h_nextn,
+                                 n_snaps, snap_indices, out_ckpts);
+}
+
 int forward_pass_run_ex(forward_pass_ctx *ctx, const int *input_tokens,
                         int seq_len, int logits_all, float *output_logits,
                         float *out_h_nextn, int snap_idx,
                         qwen4_state_checkpoint *out_ckpt) {
+    if (out_ckpt && snap_idx >= 0) {
+        qwen4_state_checkpoint *arr[1] = {out_ckpt};
+        return forward_pass_run_impl(ctx, input_tokens, seq_len, logits_all,
+                                     output_logits, NULL, out_h_nextn, 1, &snap_idx, arr);
+    }
     return forward_pass_run_impl(ctx, input_tokens, seq_len, logits_all,
-                                 output_logits, NULL, out_h_nextn, snap_idx, out_ckpt);
+                                 output_logits, NULL, out_h_nextn, 0, NULL, NULL);
 }
 
 int forward_pass_run_greedy_ex(forward_pass_ctx *ctx, const int *input_tokens,
                                int seq_len, int argmax_all, int *out_argmax_ids,
                                float *out_h_nextn, int snap_idx,
                                qwen4_state_checkpoint *out_ckpt) {
+    if (out_ckpt && snap_idx >= 0) {
+        qwen4_state_checkpoint *arr[1] = {out_ckpt};
+        return forward_pass_run_impl(ctx, input_tokens, seq_len, argmax_all,
+                                     NULL, out_argmax_ids, out_h_nextn, 1, &snap_idx, arr);
+    }
     return forward_pass_run_impl(ctx, input_tokens, seq_len, argmax_all,
-                                 NULL, out_argmax_ids, out_h_nextn, snap_idx, out_ckpt);
+                                 NULL, out_argmax_ids, out_h_nextn, 0, NULL, NULL);
 }
 
 int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,

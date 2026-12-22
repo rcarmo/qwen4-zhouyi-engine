@@ -1,0 +1,232 @@
+#ifndef ZHOUYI_HW_CAPS_H
+#define ZHOUYI_HW_CAPS_H
+
+/*
+ * Dynamic host CPU topology, heterogeneity (big.LITTLE / P+E), and physical RAM
+ * discovery (pure C, zero hardcoded core IDs or fixed host memory sizes).
+ */
+
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+#define QWEN4_MAX_DETECTED_CPUS 256
+
+static inline long qwen4_read_sysfs_long(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char buf[64];
+    long val = -1;
+    if (fgets(buf, sizeof(buf), f)) {
+        char *end = NULL;
+        long v = strtol(buf, &end, 10);
+        if (end != buf && v > 0) val = v;
+    }
+    fclose(f);
+    return val;
+}
+
+/* Discover performance (big / P) CPU IDs allowed for this process:
+ *   1. If `QWEN4_CPUSET` is set (e.g. "0,1,6-11" or "0,1,2,3"), parse it directly.
+ *   2. On Linux, inspect `sched_getaffinity` allowed CPUs and sysfs `cpu_capacity` /
+ *      `cpufreq/cpuinfo_max_freq`: if heterogeneous cores exist, keep cores with
+ *      `cpu_capacity >= 65%` of peak capacity (or `max_freq >= 75%` of peak freq);
+ *      on homogeneous systems or VMs without sysfs cpufreq, keep all allowed CPUs.
+ *   3. On non-Linux POSIX hosts, return `0 .. min(_SC_NPROCESSORS_ONLN, max_cpus) - 1`. */
+static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_total_allowed) {
+    if (!out_cpus || max_cpus <= 0) return 0;
+
+    const char *custom = getenv("QWEN4_CPUSET");
+    if (custom && custom[0]) {
+        int n = 0;
+        const char *p = custom;
+        while (*p && n < max_cpus) {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            char *end = NULL;
+            long a = strtol(p, &end, 10);
+            if (end == p || a < 0) break;
+            long b = a;
+            if (*end == '-') {
+                char *end2 = NULL;
+                long v2 = strtol(end + 1, &end2, 10);
+                if (end2 != end + 1 && v2 >= a) {
+                    b = v2;
+                    end = end2;
+                }
+            }
+            for (long c = a; c <= b && n < max_cpus; c++) {
+                out_cpus[n++] = (int) c;
+            }
+            p = end;
+        }
+        if (out_total_allowed) *out_total_allowed = n;
+        if (n > 0) return n;
+    }
+
+#ifdef __linux__
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        int cand[QWEN4_MAX_DETECTED_CPUS];
+        long cap[QWEN4_MAX_DETECTED_CPUS];
+        long freq[QWEN4_MAX_DETECTED_CPUS];
+        int n_all = 0;
+        long max_cap = -1, min_cap = -1;
+        long max_freq = -1, min_freq = -1;
+
+        for (int c = 0; c < CPU_SETSIZE && n_all < QWEN4_MAX_DETECTED_CPUS; c++) {
+            if (!CPU_ISSET(c, &allowed)) continue;
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+            long cp = qwen4_read_sysfs_long(path);
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            long fq = qwen4_read_sysfs_long(path);
+
+            cand[n_all] = c;
+            cap[n_all]  = cp;
+            freq[n_all] = fq;
+            if (cp > 0) {
+                if (max_cap < 0 || cp > max_cap) max_cap = cp;
+                if (min_cap < 0 || cp < min_cap) min_cap = cp;
+            }
+            if (fq > 0) {
+                if (max_freq < 0 || fq > max_freq) max_freq = fq;
+                if (min_freq < 0 || fq < min_freq) min_freq = fq;
+            }
+            n_all++;
+        }
+
+        if (out_total_allowed) *out_total_allowed = n_all;
+        if (n_all > 0) {
+            int n_perf = 0;
+            /* Prefer architectural cpu_capacity when heterogeneous; otherwise max_freq */
+            if (max_cap > 0 && min_cap > 0 && min_cap * 100L < max_cap * 65L) {
+                long thr = (max_cap * 65L) / 100L;
+                for (int i = 0; i < n_all && n_perf < max_cpus; i++) {
+                    if (cap[i] < 0 || cap[i] >= thr) out_cpus[n_perf++] = cand[i];
+                }
+            } else if (max_freq > 0 && min_freq > 0 && min_freq * 100L < max_freq * 75L) {
+                long thr = (max_freq * 75L) / 100L;
+                for (int i = 0; i < n_all && n_perf < max_cpus; i++) {
+                    if (freq[i] < 0 || freq[i] >= thr) out_cpus[n_perf++] = cand[i];
+                }
+            }
+            if (n_perf > 0) return n_perf;
+
+            int n_copy = n_all < max_cpus ? n_all : max_cpus;
+            for (int i = 0; i < n_copy; i++) out_cpus[i] = cand[i];
+            return n_copy;
+        }
+    }
+#endif
+
+    long onln = sysconf(_SC_NPROCESSORS_ONLN);
+    if (onln < 1) onln = 1;
+    if (onln > max_cpus) onln = max_cpus;
+    for (int i = 0; i < (int) onln; i++) out_cpus[i] = i;
+    if (out_total_allowed) *out_total_allowed = (int) onln;
+    return (int) onln;
+}
+
+static inline int qwen4_pin_perf_cpus(void) {
+#ifdef __linux__
+    int cpus[QWEN4_MAX_DETECTED_CPUS];
+    int n = qwen4_detect_perf_cpus(cpus, QWEN4_MAX_DETECTED_CPUS, NULL);
+    if (n <= 0) return 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < n; i++) {
+        if (cpus[i] >= 0 && cpus[i] < CPU_SETSIZE) CPU_SET(cpus[i], &set);
+    }
+    return sched_setaffinity(0, sizeof(set), &set);
+#else
+    return 0;
+#endif
+}
+
+/* Configure OpenMP thread count, 1-to-1 performance-core affinity, and spin policy
+ * dynamically from the detected host topology before `libgomp` initializes its team. */
+static inline void qwen4_setup_omp_topology(char **argv, const char *default_spincount) {
+    int cpus[QWEN4_MAX_DETECTED_CPUS];
+    int total_allowed = 0;
+    int n_perf = qwen4_detect_perf_cpus(cpus, QWEN4_MAX_DETECTED_CPUS, &total_allowed);
+    if (n_perf < 1) n_perf = 1;
+
+    char nth_buf[32];
+    snprintf(nth_buf, sizeof(nth_buf), "%d", n_perf);
+
+    char aff_buf[1024];
+    size_t off = 0;
+    aff_buf[0] = '\0';
+    for (int i = 0; i < n_perf && off + 16u < sizeof(aff_buf); i++) {
+        int w = snprintf(aff_buf + off, sizeof(aff_buf) - off, "%s%d", i ? " " : "", cpus[i]);
+        if (w > 0) off += (size_t) w;
+    }
+
+#ifdef __linux__
+    if (!getenv("_QWEN4_GOMP_INIT") &&
+        (!getenv("OMP_NUM_THREADS") || (!getenv("GOMP_CPU_AFFINITY") && off > 0) ||
+         !getenv("GOMP_SPINCOUNT"))) {
+        char exe_path[4096];
+        ssize_t elen = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1u);
+        if (elen > 0) {
+            exe_path[elen] = '\0';
+            setenv("_QWEN4_GOMP_INIT", "1", 1);
+            if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", nth_buf, 0);
+            if (!getenv("OMP_DYNAMIC"))     setenv("OMP_DYNAMIC", "false", 0);
+            if (!getenv("GOMP_CPU_AFFINITY") && off > 0) setenv("GOMP_CPU_AFFINITY", aff_buf, 0);
+            if (!getenv("GOMP_SPINCOUNT") && default_spincount)
+                setenv("GOMP_SPINCOUNT", default_spincount, 0);
+            execv(exe_path, argv);
+        }
+    }
+#else
+    (void) argv;
+#endif
+    if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", nth_buf, 0);
+    if (!getenv("OMP_DYNAMIC"))     setenv("OMP_DYNAMIC", "false", 0);
+    if (!getenv("GOMP_SPINCOUNT") && default_spincount)
+        setenv("GOMP_SPINCOUNT", default_spincount, 0);
+    (void) total_allowed;
+}
+
+/* Derive bounded CPU expert-cache budget from host physical RAM (~12.5% of total RAM,
+ * clamped to [256 MiB, 16 GiB], overrideable via `QWEN4_CACHE_MB`). */
+static inline size_t qwen4_default_cache_bytes(void) {
+    const char *env_mb = getenv("QWEN4_CACHE_MB");
+    if (env_mb && env_mb[0]) {
+        long mb = strtol(env_mb, NULL, 10);
+        if (mb >= 64) return (size_t) mb * 1024ULL * 1024ULL;
+    }
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        uint64_t total = (uint64_t) pages * (uint64_t) psize;
+        uint64_t budget = total / 8ULL; /* 12.5% of physical RAM */
+        const uint64_t min_b = 256ULL * 1024ULL * 1024ULL;
+        const uint64_t max_b = 16384ULL * 1024ULL * 1024ULL;
+        if (budget < min_b) budget = min_b;
+        if (budget > max_b) budget = max_b;
+        if (budget > (uint64_t)(SIZE_MAX / 2u)) budget = (uint64_t)(SIZE_MAX / 2u);
+        return (size_t) budget;
+    }
+    return (size_t)(2048ULL * 1024ULL * 1024ULL);
+}
+
+static inline size_t qwen4_default_cache_slots(size_t cache_bytes) {
+    /* Average raw GGUF expert projection is ~426 KiB; provide >= 2x metadata slots */
+    size_t est = (cache_bytes / (256ULL * 1024ULL)) + 512u;
+    if (est < 1024u) est = 1024u;
+    if (est > 32768u) est = 32768u;
+    return est;
+}
+
+#endif /* ZHOUYI_HW_CAPS_H */

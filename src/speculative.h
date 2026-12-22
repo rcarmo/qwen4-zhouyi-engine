@@ -21,8 +21,21 @@
 #define QWEN4_MTP_BLOCK_IDX        40
 #define QWEN4_NGRAM_MAX_DRAFT      127
 #define QWEN4_SPEC_MAX_DRAFT       127
-#define QWEN4_MAX_CHECKPOINTS      12
+#define QWEN4_MAX_CHECKPOINTS      24
 #define QWEN4_CHECKPOINT_STRIDE    256
+#define QWEN4_PREFIX_MATCH_UNIT    64
+
+/* Reasoning-aware prefix-cache eviction modes (`vllm#75697` / RFC #75847):
+ *   - AUTO / ALWAYS: refresh prompt state, keep output state in normal LRU.
+ *   - WITHIN_TOOL_LOOP: pin/refresh first prompt state of tool loop; keep tool-call output
+ *     states in normal LRU, deprioritize intermediate prompt & final-answer output states.
+ *   - NEVER: refresh prompt state, deprioritize output state immediately. */
+typedef enum {
+    QWEN4_REASONING_REUSE_AUTO             = 0,
+    QWEN4_REASONING_REUSE_ALWAYS           = 1,
+    QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP = 2,
+    QWEN4_REASONING_REUSE_NEVER            = 3
+} qwen4_reasoning_reuse;
 
 /* ============================================================================
  * 1. MTP (`blk.40` NextN) Draft Context
@@ -145,9 +158,12 @@ typedef struct {
 
     int      enable_ngram;     /* 1: try ranked/adaptive n-gram drafter first */
     int      enable_mtp;       /* 1: fall back to MTP drafter when ready */
-    int      mtp_draft_max;    /* default 1 (per CIX P1 qualification) */
+    int      mtp_draft_max;    /* default 2 (confidence-gated 2-step MTP2) */
     float    mtp_p_min;        /* default 0.0f */
     int      use_prefix_cache; /* 1: reuse QSA KV + GDN/PLE checkpoints across calls */
+    qwen4_reasoning_reuse reasoning_reuse;
+    int      tool_call_end_ids[4];
+    int      n_tool_call_end_ids; /* -1: forced tool call (always tool call), 0: no tools, >0: end markers */
     qwen4_ngram_config ngram;
 } qwen4_generate_params;
 
@@ -195,10 +211,14 @@ typedef struct {
     size_t                  capacity;
     size_t                  n_cached;
 
-    /* Lazily allocated ring of hybrid checkpoints (~66.2 MiB per allocated slot). */
+    /* Lazily allocated pool of multi-branch CoW hybrid checkpoints (`vllm#75424` + `vllm#75697`). */
     qwen4_state_checkpoint *ckpts[QWEN4_MAX_CHECKPOINTS];
     uint64_t                ckpt_stamp[QWEN4_MAX_CHECKPOINTS];
     uint64_t                ckpt_clock;
+    int                     lineage_base_slot;     /* pinned first prompt state of active tool loop */
+    int                     lineage_prev_out_slot; /* previous step's output state in active tool loop */
+    int                    *lineage_full_tokens;   /* [capacity] previous request's prompt + output */
+    size_t                  lineage_full_len;
     qwen4_state_checkpoint *step_ckpt;  /* reusable post-t=0 zero-replay buffer */
     float                  *logits_scratch;
     size_t                  logits_scratch_rows;

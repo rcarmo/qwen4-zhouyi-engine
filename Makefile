@@ -1,9 +1,15 @@
 SHELL := /bin/bash
 CC ?= cc
-AIPU_INCLUDE ?= /usr/src/aipu-6.2.0-1/armchina-npu/include
+AIPU_INCLUDE ?= $(firstword $(wildcard /usr/src/aipu-*/armchina-npu/include))
+HOST_IS_A720_SVE2 := $(shell grep -q '0xd81' /proc/cpuinfo 2>/dev/null && grep -qw 'sve2' /proc/cpuinfo 2>/dev/null && printf 1 || printf 0)
+ifeq ($(HOST_IS_A720_SVE2),1)
 ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720' || printf '%s' '-march=native')
-AIPU_INC_FLAG := $(shell [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
-CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc $(AIPU_INC_FLAG)
+else
+ARCH_CFLAGS ?= $(shell $(CC) -march=native -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=native' || ($(CC) -mcpu=native -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-mcpu=native' || printf ''))
+endif
+AIPU_INC_FLAG := $(shell [ -n "$(AIPU_INCLUDE)" ] && [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
+EXTRA_CFLAGS ?=
+CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
 LDLIBS := -lm -fopenmp -pthread
 
 ENV_SH := /home/me/llama-cpp/tools/local/env.sh

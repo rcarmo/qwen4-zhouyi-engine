@@ -349,7 +349,7 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
             goto cleanup;
         }
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_rows >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 8)
 #endif
         for (size_t t = 0; t < n_rows; t++) {
             q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, all_q8 + t * q8_in_row, QWEN4_N_EMBD);
@@ -367,7 +367,7 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
         }
         int fail_m = 0;
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(dynamic, 1) reduction(|:fail_m)
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:fail_m)
 #endif
         for (size_t u = 0; u < n_act; u++) {
             int eid = act_eids[u];
@@ -427,7 +427,7 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
 
         int expert_fail[QWEN4_TOP_K] = {0};
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static)
+#pragma omp parallel for schedule(static)
 #endif
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[t * QWEN4_TOP_K + k];
@@ -482,7 +482,7 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
     if (!concat_eh || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
 
 #ifdef _OPENMP
-#pragma omp parallel for num_threads(8) schedule(static) if (!omp_in_parallel() && n_tokens >= 4)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 4)
 #endif
     for (size_t t = 0; t < n_tokens; t++) {
         float emb[QWEN4_N_EMBD], e_norm[QWEN4_N_EMBD];
@@ -698,6 +698,12 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
     }
     if (mtp_flush_deferred(mtp) != 0) return -1;
 
+    const char *ep0 = getenv("QWEN4_MTP_PMIN");
+    if (ep0 && *ep0 && p_min <= 0.0f) p_min = strtof(ep0, NULL);
+    float chain_pmin = 0.75f;
+    const char *epc = getenv("QWEN4_MTP_CHAIN_PMIN");
+    if (epc && *epc) chain_pmin = strtof(epc, NULL);
+
     /* Fast path for production depth-1 MTP (`n_max == 1`):
      *   - Retains `id_last`'s KV entry at `saved_pos0` (`has_spec_kv0 = 1`) so subsequent
      *     catchup on `id_last` costs 0.000 ms! */
@@ -737,7 +743,7 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
         float top_p = 1.0f;
         /* Step 0 honors `p_min`; chained steps `i >= 1` require high confidence (`>= 0.65`)
          * so we never speculate a 2nd/3rd token on uncertain branches! */
-        float req_p = (i == 0) ? p_min : (p_min > 0.65f ? p_min : 0.65f);
+        float req_p = (i == 0) ? p_min : (p_min > chain_pmin ? p_min : chain_pmin);
         int need_prob = (req_p > 0.0f || (i + 1 < n_max));
         if (need_prob && !mtp->output_q2h) {
             if (!logits) {
@@ -762,7 +768,7 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
         if (req_p > 0.0f && top_p < req_p) break;
         out_draft[n_drafted++] = best_id;
         /* Only spend compute chaining step `i + 1` when current step is highly confident! */
-        if (i + 1 < n_max && top_p < 0.65f) break;
+        if (i + 1 < n_max && top_p < chain_pmin) break;
     }
 
     /* Retain step 0 (`id_last` at `saved_pos`) in `kv_cache` so catchup reuses it in 0.000 ms! */
@@ -1126,7 +1132,9 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     params->enable_mtp       = 1;
     params->mtp_draft_max    = 2;
     params->mtp_p_min        = 0.0f;
-    params->use_prefix_cache = 1;
+    params->use_prefix_cache    = 1;
+    params->reasoning_reuse     = QWEN4_REASONING_REUSE_AUTO;
+    params->n_tool_call_end_ids = 0;
     qwen4_ngram_config_default(&params->ngram);
 }
 
@@ -1137,12 +1145,15 @@ int qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_
     sess->mtp = mtp;
     sess->capacity = QWEN4_DEFAULT_CONTEXT;
     sess->tokens = malloc(sess->capacity * sizeof(int));
+    sess->lineage_full_tokens = malloc(sess->capacity * sizeof(int));
     sess->step_ckpt = calloc(1, sizeof(qwen4_state_checkpoint));
-    if (!sess->tokens || !sess->step_ckpt) {
+    if (!sess->tokens || !sess->lineage_full_tokens || !sess->step_ckpt) {
         qwen4_session_cleanup(sess);
         return -1;
     }
-    sess->end_think_id = -1;
+    sess->end_think_id          = -1;
+    sess->lineage_base_slot     = -1;
+    sess->lineage_prev_out_slot = -1;
     if (engine->pos != 0) forward_pass_reset(engine);
     if (mtp && mtp->ready && mtp->pos != 0) qwen4_mtp_reset(mtp);
     return 0;
@@ -1152,6 +1163,9 @@ void qwen4_session_reset(qwen4_session *sess) {
     if (!sess) return;
     sess->n_cached = 0;
     sess->ckpt_clock = 0;
+    sess->lineage_base_slot     = -1;
+    sess->lineage_prev_out_slot = -1;
+    sess->lineage_full_len      = 0;
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
         if (sess->ckpts[i]) qwen4_checkpoint_release(sess->ckpts[i]);
         sess->ckpt_stamp[i] = 0;
@@ -1165,10 +1179,14 @@ void qwen4_session_cleanup(qwen4_session *sess) {
     if (!sess) return;
     if (sess->step_ckpt) qwen4_checkpoint_release(sess->step_ckpt);
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-        if (sess->ckpts[i]) qwen4_checkpoint_release(sess->ckpts[i]);
+        if (sess->ckpts[i]) {
+            qwen4_checkpoint_release(sess->ckpts[i]);
+            free(sess->ckpts[i]->tokens);
+        }
         free(sess->ckpts[i]);
     }
     free(sess->tokens);
+    free(sess->lineage_full_tokens);
     free(sess->step_ckpt);
     free(sess->logits_scratch);
     free(sess->h_scratch);
@@ -1193,7 +1211,188 @@ static float *session_ensure_h(qwen4_session *sess, size_t rows) {
     return p;
 }
 
-static qwen4_state_checkpoint *session_alloc_ckpt_slot(qwen4_session *sess) {
+#define CKPT_ROLE_BLOCK   0
+#define CKPT_ROLE_PROMPT  1
+#define CKPT_ROLE_OUTPUT  2
+
+static int ckpt_record_tokens(qwen4_state_checkpoint *ckpt, const int *tokens,
+                              int pos, int role, int priority, int has_mtp) {
+    if (!ckpt || pos < 0) return -1;
+    if ((size_t) pos > ckpt->tokens_cap) {
+        size_t cap = ckpt->tokens_cap ? ckpt->tokens_cap * 2u : 256u;
+        while (cap < (size_t) pos) cap *= 2u;
+        int *nt = realloc(ckpt->tokens, cap * sizeof(int));
+        if (!nt) return -1;
+        ckpt->tokens = nt;
+        ckpt->tokens_cap = cap;
+    }
+    if (pos > 0 && tokens) {
+        memcpy(ckpt->tokens, tokens, (size_t) pos * sizeof(int));
+    }
+    free(ckpt->kv_tail_blob);
+    ckpt->kv_tail_blob   = NULL;
+    ckpt->kv_tail_floats = 0;
+    ckpt->in_live_kv     = 1;
+    ckpt->kv_tail_from   = pos;
+    ckpt->kv_has_mtp     = has_mtp;
+    ckpt->role           = role;
+    ckpt->priority       = priority;
+    return 0;
+}
+
+static size_t kv_range_layer_floats(int from_pos, int to_pos) {
+    size_t len  = (size_t)(to_pos - from_pos);
+    size_t plen = (size_t)(to_pos / 4 - from_pos / 4);
+    return len * (2u * QWEN4_ATTN_KV_WIDTH + QWEN4_INDEXER_DIM) + plen * QWEN4_INDEXER_DIM;
+}
+
+static void kv_pack_one_layer(const qwen4_attention_state *st, int from_pos, int to_pos, float *dst) {
+    const size_t len   = (size_t)(to_pos - from_pos);
+    const size_t p_beg = (size_t)(from_pos / 4);
+    const size_t plen  = (size_t)(to_pos / 4) - p_beg;
+    const size_t kv_f  = len * QWEN4_ATTN_KV_WIDTH;
+    const size_t ir_f  = len * QWEN4_INDEXER_DIM;
+    const size_t ip_f  = plen * QWEN4_INDEXER_DIM;
+    memcpy(dst, st->k + (size_t) from_pos * QWEN4_ATTN_KV_WIDTH, kv_f * sizeof(float));
+    dst += kv_f;
+    memcpy(dst, st->v + (size_t) from_pos * QWEN4_ATTN_KV_WIDTH, kv_f * sizeof(float));
+    dst += kv_f;
+    memcpy(dst, st->index_raw + (size_t) from_pos * QWEN4_INDEXER_DIM, ir_f * sizeof(float));
+    dst += ir_f;
+    if (ip_f > 0) {
+        memcpy(dst, st->index_pooled + p_beg * QWEN4_INDEXER_DIM, ip_f * sizeof(float));
+    }
+}
+
+static void kv_unpack_one_layer(qwen4_attention_state *st, int from_pos, int to_pos, const float *src) {
+    const size_t len   = (size_t)(to_pos - from_pos);
+    const size_t p_beg = (size_t)(from_pos / 4);
+    const size_t plen  = (size_t)(to_pos / 4) - p_beg;
+    const size_t kv_f  = len * QWEN4_ATTN_KV_WIDTH;
+    const size_t ir_f  = len * QWEN4_INDEXER_DIM;
+    const size_t ip_f  = plen * QWEN4_INDEXER_DIM;
+    memcpy(st->k + (size_t) from_pos * QWEN4_ATTN_KV_WIDTH, src, kv_f * sizeof(float));
+    src += kv_f;
+    memcpy(st->v + (size_t) from_pos * QWEN4_ATTN_KV_WIDTH, src, kv_f * sizeof(float));
+    src += kv_f;
+    memcpy(st->index_raw + (size_t) from_pos * QWEN4_INDEXER_DIM, src, ir_f * sizeof(float));
+    src += ir_f;
+    if (ip_f > 0) {
+        memcpy(st->index_pooled + p_beg * QWEN4_INDEXER_DIM, src, ip_f * sizeof(float));
+    }
+    st->n_tokens = (size_t) to_pos;
+}
+
+static int collect_qsa_states(qwen4_session *sess, int want_mtp,
+                              qwen4_attention_state *out_states[12]) {
+    int n = 0;
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (sess->engine->blocks[b].is_qsa) {
+            out_states[n++] = (qwen4_attention_state *) sess->engine->kv_cache[b];
+        }
+    }
+    if (want_mtp && sess->mtp && sess->mtp->ready && sess->mtp->kv_cache) {
+        out_states[n++] = (qwen4_attention_state *) sess->mtp->kv_cache;
+    }
+    return n;
+}
+
+/* Lazily materialize divergent QSA+MTP KV tails `[aligned_cut .. C->pos)` into any valid
+ * checkpoint `C` BEFORE live KV above `cut_pos` is truncated or overwritten by a sibling branch! */
+static void session_preserve_divergent_kv_above(qwen4_session *sess, int cut_pos) {
+    if (!sess || !sess->engine || cut_pos < 0) return;
+    const int aligned_cut = cut_pos & ~3; /* kpool=4 aligned so index_pooled concatenates cleanly! */
+
+    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+        qwen4_state_checkpoint *c = sess->ckpts[i];
+        if (!c || !c->valid || c->pos <= cut_pos) continue;
+
+        if (c->in_live_kv) {
+            if ((size_t) c->pos > sess->n_cached ||
+                (c->pos > 0 && memcmp(c->tokens, sess->tokens, (size_t) c->pos * sizeof(int)) != 0)) {
+                qwen4_checkpoint_release(c);
+                continue;
+            }
+            qwen4_attention_state *sts[12];
+            int n_st = collect_qsa_states(sess, c->kv_has_mtp, sts);
+            size_t lf = kv_range_layer_floats(aligned_cut, c->pos);
+            size_t tot_f = (size_t) n_st * lf;
+            float *blob = malloc(tot_f * sizeof(float));
+            if (!blob) {
+                qwen4_checkpoint_release(c);
+                continue;
+            }
+            for (int q = 0; q < n_st; q++) {
+                kv_pack_one_layer(sts[q], aligned_cut, c->pos, blob + (size_t) q * lf);
+            }
+            free(c->kv_tail_blob);
+            c->kv_tail_blob   = blob;
+            c->kv_tail_floats = tot_f;
+            c->kv_tail_from   = aligned_cut;
+            c->in_live_kv     = 0;
+        } else if (c->kv_tail_from > aligned_cut) {
+            if ((size_t) c->kv_tail_from > sess->n_cached ||
+                (c->kv_tail_from > 0 &&
+                 memcmp(c->tokens, sess->tokens, (size_t) c->kv_tail_from * sizeof(int)) != 0)) {
+                qwen4_checkpoint_release(c);
+                continue;
+            }
+            qwen4_attention_state *sts[12];
+            int n_st = collect_qsa_states(sess, c->kv_has_mtp, sts);
+            int mid = c->kv_tail_from;
+            size_t pre_lf = kv_range_layer_floats(aligned_cut, mid);
+            size_t old_lf = kv_range_layer_floats(mid, c->pos);
+            size_t new_lf = kv_range_layer_floats(aligned_cut, c->pos);
+            float *new_blob = malloc((size_t) n_st * new_lf * sizeof(float));
+            if (!new_blob) {
+                qwen4_checkpoint_release(c);
+                continue;
+            }
+            const size_t pre_len  = (size_t)(mid - aligned_cut);
+            const size_t old_len  = (size_t)(c->pos - mid);
+            const size_t pre_plen = (size_t)(mid / 4 - aligned_cut / 4);
+            const size_t old_plen = (size_t)(c->pos / 4 - mid / 4);
+            for (int q = 0; q < n_st; q++) {
+                float *d = new_blob + (size_t) q * new_lf;
+                const float *os = c->kv_tail_blob + (size_t) q * old_lf;
+                const size_t o_kv = old_len * QWEN4_ATTN_KV_WIDTH;
+                const size_t o_ir = old_len * QWEN4_INDEXER_DIM;
+                const size_t o_ip = old_plen * QWEN4_INDEXER_DIM;
+                const size_t p_kv = pre_len * QWEN4_ATTN_KV_WIDTH;
+                const size_t p_ir = pre_len * QWEN4_INDEXER_DIM;
+                const size_t p_ip = pre_plen * QWEN4_INDEXER_DIM;
+
+                memcpy(d, sts[q]->k + (size_t) aligned_cut * QWEN4_ATTN_KV_WIDTH, p_kv * sizeof(float));
+                memcpy(d + p_kv, os, o_kv * sizeof(float));
+                d += p_kv + o_kv; os += o_kv;
+
+                memcpy(d, sts[q]->v + (size_t) aligned_cut * QWEN4_ATTN_KV_WIDTH, p_kv * sizeof(float));
+                memcpy(d + p_kv, os, o_kv * sizeof(float));
+                d += p_kv + o_kv; os += o_kv;
+
+                memcpy(d, sts[q]->index_raw + (size_t) aligned_cut * QWEN4_INDEXER_DIM, p_ir * sizeof(float));
+                memcpy(d + p_ir, os, o_ir * sizeof(float));
+                d += p_ir + o_ir; os += o_ir;
+
+                if (p_ip > 0) {
+                    memcpy(d, sts[q]->index_pooled + (size_t)(aligned_cut / 4) * QWEN4_INDEXER_DIM,
+                           p_ip * sizeof(float));
+                }
+                if (o_ip > 0) memcpy(d + p_ip, os, o_ip * sizeof(float));
+                (void) pre_lf;
+            }
+            free(c->kv_tail_blob);
+            c->kv_tail_blob   = new_blob;
+            c->kv_tail_floats = (size_t) n_st * new_lf;
+            c->kv_tail_from   = aligned_cut;
+        }
+    }
+}
+
+/* Priority-aware LRU allocator (`vllm#75697`): evicts deprioritized (`priority == 0`) slots first,
+ * then oldest normal LRU (`priority == 1`), and only touches pinned tool-loop base (`priority == 2`)
+ * as a last resort! */
+static int session_alloc_ckpt_idx(qwen4_session *sess) {
     int slot = -1;
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
         if (!sess->ckpts[i] || !sess->ckpts[i]->valid) { slot = i; break; }
@@ -1201,43 +1400,104 @@ static qwen4_state_checkpoint *session_alloc_ckpt_slot(qwen4_session *sess) {
     if (slot < 0) {
         slot = 0;
         for (int i = 1; i < QWEN4_MAX_CHECKPOINTS; i++) {
-            if (sess->ckpt_stamp[i] < sess->ckpt_stamp[slot]) slot = i;
+            int p_cur  = sess->ckpts[slot]->priority;
+            int p_cand = sess->ckpts[i]->priority;
+            if (p_cand < p_cur ||
+                (p_cand == p_cur && sess->ckpt_stamp[i] < sess->ckpt_stamp[slot])) {
+                slot = i;
+            }
         }
+        if (slot == sess->lineage_base_slot) sess->lineage_base_slot = -1;
+        if (slot == sess->lineage_prev_out_slot) sess->lineage_prev_out_slot = -1;
     }
     if (!sess->ckpts[slot]) {
         sess->ckpts[slot] = calloc(1, sizeof(qwen4_state_checkpoint));
-        if (!sess->ckpts[slot]) return NULL;
+        if (!sess->ckpts[slot]) return -1;
+    } else {
+        qwen4_checkpoint_release(sess->ckpts[slot]);
     }
-    sess->ckpt_stamp[slot] = ++sess->ckpt_clock;
-    return sess->ckpts[slot];
+    sess->ckpts[slot]->valid = 1;
+    sess->ckpts[slot]->pos   = -1;
+    sess->ckpt_stamp[slot]   = ++sess->ckpt_clock;
+    return slot;
 }
 
-static void session_save_checkpoint(qwen4_session *sess) {
-    if (!sess || !sess->engine) return;
-    if (sess->mtp && sess->mtp->ready) {
-        (void) mtp_flush_deferred(sess->mtp);
+static int session_find_exact_ckpt(const qwen4_session *sess, const int *tokens, int pos) {
+    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+        const qwen4_state_checkpoint *c = sess->ckpts[i];
+        if (c && c->valid && c->pos == pos &&
+            (pos == 0 || memcmp(c->tokens, tokens, (size_t) pos * sizeof(int)) == 0)) {
+            return i;
+        }
     }
+    return -1;
+}
+
+static int session_save_checkpoint_ex(qwen4_session *sess, int role, int priority) {
+    if (!sess || !sess->engine) return -1;
+    const int use_mtp = (sess->mtp && sess->mtp->ready);
+    if (use_mtp) (void) mtp_flush_deferred(sess->mtp);
     const int cur_pos = sess->engine->pos;
-    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-        if (sess->ckpts[i] && sess->ckpts[i]->valid && sess->ckpts[i]->pos == cur_pos) {
-            sess->ckpt_stamp[i] = ++sess->ckpt_clock;
-            return;
-        }
+    int existing = session_find_exact_ckpt(sess, sess->tokens, cur_pos);
+    if (existing >= 0) {
+        sess->ckpt_stamp[existing] = ++sess->ckpt_clock;
+        if (priority > sess->ckpts[existing]->priority) sess->ckpts[existing]->priority = priority;
+        sess->ckpts[existing]->role = role;
+        return existing;
     }
-    qwen4_state_checkpoint *dst = session_alloc_ckpt_slot(sess);
-    if (!dst) return;
-    const float *mtp_h = (sess->mtp && sess->mtp->ready) ? sess->mtp->pending_h : NULL;
-    if (qwen4_checkpoint_save(sess->engine, mtp_h, dst) != 0) {
-        dst->valid = 0;
+    int slot = session_alloc_ckpt_idx(sess);
+    if (slot < 0) return -1;
+    qwen4_state_checkpoint *dst = sess->ckpts[slot];
+    const float *mtp_h = use_mtp ? sess->mtp->pending_h : NULL;
+    if (qwen4_checkpoint_save(sess->engine, mtp_h, dst) != 0 ||
+        ckpt_record_tokens(dst, sess->tokens, cur_pos, role, priority, use_mtp) != 0) {
+        qwen4_checkpoint_release(dst);
+        return -1;
     }
+    return slot;
 }
 
-static void session_invalidate_checkpoints_above(qwen4_session *sess, int max_pos) {
-    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-        if (sess->ckpts[i] && sess->ckpts[i]->valid && sess->ckpts[i]->pos > max_pos) {
-            qwen4_checkpoint_release(sess->ckpts[i]);
+static int session_restore_branched_checkpoint(qwen4_session *sess, int slot, int use_mtp) {
+    qwen4_state_checkpoint *c = sess->ckpts[slot];
+    if (!c || !c->valid || c->pos < 0 || (use_mtp && !c->kv_has_mtp)) return -1;
+
+    size_t common = 0;
+    size_t lim = sess->n_cached < (size_t) c->pos ? sess->n_cached : (size_t) c->pos;
+    while (common < lim && sess->tokens[common] == c->tokens[common]) common++;
+    if (!c->in_live_kv && (int) common < c->kv_tail_from) return -1;
+    if (c->in_live_kv && (int) common < c->pos) return -1;
+
+    /* Preserve any outgoing branch's KV tail above `common` BEFORE overwriting live KV! */
+    session_preserve_divergent_kv_above(sess, (int) common);
+
+    if (!c->in_live_kv) {
+        qwen4_attention_state *sts[12];
+        int n_st = collect_qsa_states(sess, c->kv_has_mtp, sts);
+        size_t lf = kv_range_layer_floats(c->kv_tail_from, c->pos);
+        if (!c->kv_tail_blob || c->kv_tail_floats != (size_t) n_st * lf) return -1;
+        for (int q = 0; q < n_st; q++) {
+            kv_unpack_one_layer(sts[q], c->kv_tail_from, c->pos, c->kv_tail_blob + (size_t) q * lf);
         }
+        sess->engine->pos = c->pos;
+        if (c->kv_has_mtp && sess->mtp && sess->mtp->ready) {
+            sess->mtp->pos = c->pos;
+            sess->mtp->has_spec_kv0 = 0;
+            sess->mtp->has_deferred_tok = 0;
+        }
+        free(c->kv_tail_blob);
+        c->kv_tail_blob   = NULL;
+        c->kv_tail_floats = 0;
+        c->in_live_kv     = 1;
+        c->kv_tail_from   = c->pos;
     }
+
+    float *mtp_h = use_mtp ? sess->mtp->pending_h : NULL;
+    if (qwen4_checkpoint_restore(sess->engine, mtp_h, c) != 0) return -1;
+    if (use_mtp && qwen4_mtp_truncate(sess->mtp, c->pos) != 0) return -1;
+    if (c->pos > 0) memcpy(sess->tokens, c->tokens, (size_t) c->pos * sizeof(int));
+    sess->n_cached = (size_t) c->pos;
+    sess->ckpt_stamp[slot] = ++sess->ckpt_clock;
+    return 0;
 }
 
 int qwen4_session_generate(qwen4_session *sess,
@@ -1274,46 +1534,55 @@ int qwen4_session_generate(qwen4_session *sess,
     const int use_spec = use_mtp || use_ngram;
     const int max_draft_cap = use_spec ? QWEN4_SPEC_MAX_DRAFT : 0;
 
-    /* 1. Resolve longest reusable prefix across live QSA KV + saved GDN/PLE/MTP checkpoints */
+    /* 1. Resolve longest reusable prefix across live QSA KV + multi-branch CoW checkpoints
+     *    (`vllm#75424` non-destructive sibling lookup + `vllm#75697` lineage tracking) */
+    const int is_continuation = (params->use_prefix_cache &&
+                                 sess->lineage_full_len > 0 &&
+                                 n_prompt >= sess->lineage_full_len &&
+                                 memcmp(prompt_tokens, sess->lineage_full_tokens,
+                                        sess->lineage_full_len * sizeof(int)) == 0);
     size_t reuse_pos = 0;
     if (!params->use_prefix_cache) {
         qwen4_session_reset(sess);
-    } else if (sess->n_cached > 0) {
+    } else {
         const size_t max_reuse = n_prompt - 1u;
-        size_t lcp = 0;
-        while (lcp < sess->n_cached && lcp < max_reuse &&
-               sess->tokens[lcp] == prompt_tokens[lcp]) {
-            lcp++;
+        size_t live_lcp = 0;
+        while (live_lcp < sess->n_cached && live_lcp < max_reuse &&
+               sess->tokens[live_lcp] == prompt_tokens[live_lcp]) {
+            live_lcp++;
         }
-        if (lcp == sess->n_cached && (size_t) sess->engine->pos == lcp &&
-            (!use_mtp || (size_t) sess->mtp->pos == lcp)) {
-            reuse_pos = lcp;
-        } else if (lcp > 0) {
-            int best_slot = -1;
-            int best_pos = -1;
-            for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-                if (sess->ckpts[i] && sess->ckpts[i]->valid &&
-                    sess->ckpts[i]->pos <= (int) lcp &&
-                    sess->ckpts[i]->pos > best_pos) {
-                    best_pos = sess->ckpts[i]->pos;
-                    best_slot = i;
-                }
+
+        /* Scan ALL saved checkpoints (including preserved sibling branches!) for longest exact match */
+        int best_slot = -1;
+        int best_pos  = -1;
+        for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+            const qwen4_state_checkpoint *c = sess->ckpts[i];
+            if (!c || !c->valid || c->pos <= 0 || (size_t) c->pos > max_reuse) continue;
+            if (use_mtp && !c->kv_has_mtp) continue;
+            if (c->pos > best_pos &&
+                memcmp(c->tokens, prompt_tokens, (size_t) c->pos * sizeof(int)) == 0) {
+                best_pos  = c->pos;
+                best_slot = i;
             }
-            if (best_slot >= 0 && best_pos > 0) {
-                float *mtp_h = use_mtp ? sess->mtp->pending_h : NULL;
-                if (qwen4_checkpoint_restore(sess->engine, mtp_h, sess->ckpts[best_slot]) == 0 &&
-                    (!use_mtp || qwen4_mtp_truncate(sess->mtp, best_pos) == 0)) {
-                    sess->n_cached = (size_t) best_pos;
-                    session_invalidate_checkpoints_above(sess, best_pos);
-                    reuse_pos = (size_t) best_pos;
-                } else {
-                    qwen4_session_reset(sess);
-                }
+        }
+
+        if (live_lcp == sess->n_cached && sess->n_cached > 0 &&
+            (int) live_lcp >= best_pos &&
+            (size_t) sess->engine->pos == live_lcp &&
+            (!use_mtp || (size_t) sess->mtp->pos == live_lcp)) {
+            reuse_pos = live_lcp;
+        } else if (best_slot >= 0 && best_pos > 0) {
+            if (session_restore_branched_checkpoint(sess, best_slot, use_mtp) == 0) {
+                reuse_pos = (size_t) best_pos;
             } else {
                 qwen4_session_reset(sess);
             }
         } else {
-            qwen4_session_reset(sess);
+            /* Diverged at pos 0 -> preserve all existing checkpoints' KV tails before resetting live state! */
+            session_preserve_divergent_kv_above(sess, 0);
+            sess->n_cached = 0;
+            forward_pass_reset(sess->engine);
+            if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
         }
     }
 
@@ -1327,39 +1596,115 @@ int qwen4_session_generate(qwen4_session *sess,
     int rc = -1;
     if ((!is_greedy && !logits_buf) || (use_mtp && !h_buf)) goto cleanup;
 
-    /* 2. Prefill `prompt_tokens[reuse_pos .. n_prompt - 1]` in wide chunks (512 on NPU,
-     *    256 on CPU) so resident dense Q8_0 (`q8f`) and >=8-row 2-bit Q2_K / 4-bit Q4_K
-     *    routed MoE tiles execute efficiently on Zhouyi NPU overlapped with CPU remainders. */
+    /* 2. Prefill `prompt_tokens[reuse_pos .. n_prompt - 1]` in wide unsplit 1,344-token chunks,
+     *    exporting BOTH coarse block/match-unit fallback checkpoints AND the fine prompt state
+     *    directly from the live FP32 recurrence in a single pass (`vllm#75424`!) */
     const double t_prefill_start = spec_now_ms();
     const double c_prefill_start = spec_cpu_ms();
     int prefill_argmax = 0;
+    int req_prompt_slot = -1;
     size_t cursor = reuse_pos;
     if (params->use_prefix_cache && cursor > 0 && cursor == n_prompt - 1u) {
-        session_save_checkpoint(sess);
+        req_prompt_slot = session_save_checkpoint_ex(sess, CKPT_ROLE_PROMPT, 1);
     }
     while (cursor < n_prompt) {
         size_t rem = n_prompt - cursor;
-        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 672u : 256u;
+        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
+        const char *epchk = getenv("QWEN4_PREFILL_CHUNK");
+        if (epchk && *epchk) {
+            long vc = strtol(epchk, NULL, 10);
+            if (vc >= 64 && vc <= 4096) max_chunk = (size_t) vc;
+        }
         size_t chunk = rem > max_chunk ? max_chunk : rem;
         const int is_last_chunk = (cursor + chunk == n_prompt);
         float *chunk_h = use_mtp ? session_ensure_h(sess, chunk) : NULL;
         if (use_mtp && !chunk_h) goto cleanup;
 
-        int snap_idx = -1;
-        qwen4_state_checkpoint *pre_end_ckpt = NULL;
-        if (is_last_chunk && chunk >= 2u && params->use_prefix_cache) {
-            pre_end_ckpt = session_alloc_ckpt_slot(sess);
-            if (pre_end_ckpt) snap_idx = (int) chunk - 2;
+        /* Select ascending in-pass checkpoint offsets inside `[cursor .. cursor + chunk)` (`vllm#75424`):
+         *   (a) 256-token full-block boundaries strictly `< n_prompt`,
+         *   (b) 64-token `QWEN4_PREFIX_MATCH_UNIT` fallback strictly before trailing suffix/template,
+         *   (c) fine-grained `n_prompt - 1` prompt state (`chunk - 2`) on the final chunk! */
+        int n_snaps = 0;
+        int snap_indices[QWEN4_MAX_INLINE_SNAPS];
+        int snap_slots[QWEN4_MAX_INLINE_SNAPS];
+        int snap_roles[QWEN4_MAX_INLINE_SNAPS];
+        qwen4_state_checkpoint *snap_ptrs[QWEN4_MAX_INLINE_SNAPS];
+
+        if (params->use_prefix_cache) {
+            size_t cand_pos[QWEN4_MAX_INLINE_SNAPS];
+            int    cand_role[QWEN4_MAX_INLINE_SNAPS];
+            int    n_cand = 0;
+
+            size_t first_blk = ((cursor / QWEN4_CHECKPOINT_STRIDE) + 1u) * QWEN4_CHECKPOINT_STRIDE;
+            for (size_t bp = first_blk;
+                 bp <= cursor + chunk && bp < n_prompt && n_cand < QWEN4_MAX_INLINE_SNAPS - 2;
+                 bp += QWEN4_CHECKPOINT_STRIDE) {
+                cand_pos[n_cand]  = bp;
+                cand_role[n_cand] = CKPT_ROLE_BLOCK;
+                n_cand++;
+            }
+            if (is_last_chunk && n_prompt >= QWEN4_PREFIX_MATCH_UNIT) {
+                size_t guard = n_prompt > 16u ? (n_prompt - 16u) : (n_prompt - 1u);
+                size_t fb_pos = guard & ~(size_t)(QWEN4_PREFIX_MATCH_UNIT - 1u);
+                if (fb_pos > cursor && fb_pos < n_prompt - 1u) {
+                    int dup = 0;
+                    for (int k = 0; k < n_cand; k++) if (cand_pos[k] == fb_pos) dup = 1;
+                    if (!dup && n_cand < QWEN4_MAX_INLINE_SNAPS - 1) {
+                        int ins = n_cand++;
+                        while (ins > 0 && cand_pos[ins - 1] > fb_pos) {
+                            cand_pos[ins]  = cand_pos[ins - 1];
+                            cand_role[ins] = cand_role[ins - 1];
+                            ins--;
+                        }
+                        cand_pos[ins]  = fb_pos;
+                        cand_role[ins] = CKPT_ROLE_BLOCK;
+                    }
+                }
+            }
+            if (is_last_chunk && chunk >= 2u) {
+                size_t fine_pos = n_prompt - 1u;
+                int dup_idx = -1;
+                for (int k = 0; k < n_cand; k++) if (cand_pos[k] == fine_pos) dup_idx = k;
+                if (dup_idx >= 0) {
+                    cand_role[dup_idx] = CKPT_ROLE_PROMPT;
+                } else if (n_cand < QWEN4_MAX_INLINE_SNAPS) {
+                    cand_pos[n_cand]  = fine_pos;
+                    cand_role[n_cand] = CKPT_ROLE_PROMPT;
+                    n_cand++;
+                }
+            }
+
+            for (int k = 0; k < n_cand; k++) {
+                size_t pos_k = cand_pos[k];
+                int ex = session_find_exact_ckpt(sess, prompt_tokens, (int) pos_k);
+                if (ex >= 0) {
+                    sess->ckpt_stamp[ex] = ++sess->ckpt_clock;
+                    if (cand_role[k] == CKPT_ROLE_PROMPT) {
+                        sess->ckpts[ex]->role = CKPT_ROLE_PROMPT;
+                        if (sess->ckpts[ex]->priority < 1) sess->ckpts[ex]->priority = 1;
+                        req_prompt_slot = ex;
+                    }
+                    continue;
+                }
+                int sl = session_alloc_ckpt_idx(sess);
+                if (sl < 0) break;
+                snap_indices[n_snaps] = (int)(pos_k - cursor) - 1;
+                snap_slots[n_snaps]   = sl;
+                snap_roles[n_snaps]   = cand_role[k];
+                snap_ptrs[n_snaps]    = sess->ckpts[sl];
+                n_snaps++;
+            }
         }
 
         int p_rc;
         if (is_last_chunk && is_greedy) {
-            p_rc = forward_pass_run_greedy_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
-                                              0, &prefill_argmax, chunk_h, snap_idx, pre_end_ckpt);
+            p_rc = forward_pass_run_greedy_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                                    0, &prefill_argmax, chunk_h,
+                                                    n_snaps, snap_indices, snap_ptrs);
         } else {
-            p_rc = forward_pass_run_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
-                                       0, is_last_chunk ? logits_buf : NULL,
-                                       chunk_h, snap_idx, pre_end_ckpt);
+            p_rc = forward_pass_run_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                             0, is_last_chunk ? logits_buf : NULL, chunk_h,
+                                             n_snaps, snap_indices, snap_ptrs);
         }
         if (p_rc != 0) goto cleanup;
 
@@ -1370,15 +1715,38 @@ int qwen4_session_generate(qwen4_session *sess,
         memcpy(sess->tokens + cursor, prompt_tokens + cursor, chunk * sizeof(int));
         cursor += chunk;
         sess->n_cached = cursor;
+
+        for (int s = 0; s < n_snaps; s++) {
+            qwen4_state_checkpoint *ck = snap_ptrs[s];
+            if (ck && ck->valid) {
+                if (ckpt_record_tokens(ck, sess->tokens, ck->pos,
+                                       snap_roles[s], 1, use_mtp) != 0) {
+                    qwen4_checkpoint_release(ck);
+                } else if (snap_roles[s] == CKPT_ROLE_PROMPT) {
+                    req_prompt_slot = snap_slots[s];
+                }
+            }
+        }
+
         if (sess->on_prefill_progress) {
             sess->on_prefill_progress(n_prompt, reuse_pos, cursor,
                                       spec_now_ms() - t_prefill_start,
                                       sess->prefill_cb_user);
         }
+    }
 
-        if (!is_last_chunk && params->use_prefix_cache &&
-            ((cursor % QWEN4_CHECKPOINT_STRIDE) == 0 || (cursor % max_chunk) == 0)) {
-            session_save_checkpoint(sess);
+    /* Update tool-loop lineage (`vllm#75697`): if this request did NOT continue the previous
+     * request's `prompt + output`, this request's prompt state starts a fresh tool loop! */
+    if (params->use_prefix_cache) {
+        if (!is_continuation) {
+            if (sess->lineage_base_slot >= 0 && sess->ckpts[sess->lineage_base_slot] &&
+                sess->ckpts[sess->lineage_base_slot]->priority > 1) {
+                sess->ckpts[sess->lineage_base_slot]->priority = 1;
+            }
+            sess->lineage_base_slot     = req_prompt_slot;
+            sess->lineage_prev_out_slot = -1;
+        } else if (sess->lineage_base_slot < 0) {
+            sess->lineage_base_slot = req_prompt_slot;
         }
     }
     res.prefill_ms = spec_now_ms() - t_prefill_start;
@@ -1553,9 +1921,8 @@ int qwen4_session_generate(qwen4_session *sess,
         }
         memcpy(sess->tokens + base_pos, verify_batch, n_commit * sizeof(int));
         sess->n_cached = base_pos + n_commit;
-        if (params->use_prefix_cache && (base_pos / 64u) != (sess->n_cached / 64u)) {
-            session_save_checkpoint(sess);
-        }
+
+        /* Track last 8 generated tokens for `vllm#75697` `_ends_in_tool_call` detection */
 
         /* Update live batch-synchronized generation stats BEFORE emitting batch tokens
          * so only the final token of each forward pass emits an exact, sawtooth-free `timings`! */
@@ -1619,7 +1986,90 @@ int qwen4_session_generate(qwen4_session *sess,
     res.decode_tokens = ngenerated > 1 ? (ngenerated - 1) : 0;
 
     if (params->use_prefix_cache && sess->n_cached > 0) {
-        session_save_checkpoint(sess);
+        /* Reasoning-aware checkpoint eviction & lineage update at finish (`vllm#75697` / RFC #75847):
+         *   - Always refresh `req_prompt_slot` (`stamp = ++ckpt_clock`) so decode duration never ages it out.
+         *   - Save `out_slot` (`CKPT_ROLE_OUTPUT`) and prioritize `lineage_base_slot`, `req_prompt_slot`,
+         *     `lineage_prev_out_slot`, and `out_slot` according to `params->reasoning_reuse` and
+         *     whether the last 8 generated tokens contain a `tool_call_end_ids` marker! */
+        int tail_gen[8];
+        int n_tail_gen = 0;
+        if (ngenerated == 1) {
+            tail_gen[n_tail_gen++] = id_last;
+        } else if (sess->n_cached > n_prompt) {
+            /* `sess->tokens[n_prompt .. sess->n_cached - 1]` + final `id_last` holds exact output! */
+            size_t committed_gen = sess->n_cached - n_prompt;
+            int tmp_all[10];
+            size_t start_off = committed_gen > 7u ? (committed_gen - 7u) : 0u;
+            for (size_t g = start_off; g < committed_gen && n_tail_gen < 7; g++) {
+                tmp_all[n_tail_gen++] = sess->tokens[n_prompt + g];
+            }
+            if (!res.stopped_callback && n_tail_gen < 8) {
+                tmp_all[n_tail_gen++] = id_last;
+            }
+            memcpy(tail_gen, tmp_all, (size_t) n_tail_gen * sizeof(int));
+        }
+
+        int ends_in_tool = 0;
+        if (params->n_tool_call_end_ids < 0) {
+            ends_in_tool = 1; /* forced tool call carries no end marker */
+        } else if (params->n_tool_call_end_ids > 0) {
+            for (int t = 0; t < n_tail_gen; t++) {
+                for (int m = 0; m < params->n_tool_call_end_ids; m++) {
+                    if (tail_gen[t] == params->tool_call_end_ids[m]) {
+                        ends_in_tool = 1;
+                        break;
+                    }
+                }
+                if (ends_in_tool) break;
+            }
+        }
+
+        if (req_prompt_slot >= 0 && sess->ckpts[req_prompt_slot] && sess->ckpts[req_prompt_slot]->valid) {
+            sess->ckpt_stamp[req_prompt_slot] = ++sess->ckpt_clock;
+        }
+
+        int out_prio = 1;
+        if (params->reasoning_reuse == QWEN4_REASONING_REUSE_NEVER) {
+            out_prio = 0; /* output never replayed -> deprioritize immediately */
+        } else if (params->reasoning_reuse == QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP) {
+            if (sess->lineage_base_slot >= 0 && sess->ckpts[sess->lineage_base_slot] &&
+                sess->ckpts[sess->lineage_base_slot]->valid) {
+                sess->ckpts[sess->lineage_base_slot]->priority = 2; /* pin tool-loop base! */
+                sess->ckpt_stamp[sess->lineage_base_slot] = ++sess->ckpt_clock;
+            }
+            if (ends_in_tool) {
+                out_prio = 1; /* keep tool-call output in normal LRU for upcoming tool result */
+                if (req_prompt_slot >= 0 && req_prompt_slot != sess->lineage_base_slot &&
+                    sess->ckpts[req_prompt_slot] && sess->ckpts[req_prompt_slot]->valid) {
+                    sess->ckpts[req_prompt_slot]->priority = 0;
+                }
+            } else {
+                /* Final answer -> next user turn drops all tool-loop reasoning and resumes at base! */
+                out_prio = 0;
+                if (req_prompt_slot >= 0 && req_prompt_slot != sess->lineage_base_slot &&
+                    sess->ckpts[req_prompt_slot] && sess->ckpts[req_prompt_slot]->valid) {
+                    sess->ckpts[req_prompt_slot]->priority = 0;
+                }
+                if (sess->lineage_prev_out_slot >= 0 &&
+                    sess->ckpts[sess->lineage_prev_out_slot] &&
+                    sess->ckpts[sess->lineage_prev_out_slot]->valid) {
+                    sess->ckpts[sess->lineage_prev_out_slot]->priority = 0;
+                }
+            }
+        }
+
+        int out_slot = session_save_checkpoint_ex(sess, CKPT_ROLE_OUTPUT, out_prio);
+        sess->lineage_prev_out_slot = out_slot;
+
+        /* Record `prompt + output` token sequence for next request's continuation check */
+        size_t full_len = sess->n_cached;
+        if (full_len + 1u <= sess->capacity) {
+            memcpy(sess->lineage_full_tokens, sess->tokens, full_len * sizeof(int));
+            if (!res.stopped_callback && ngenerated >= 1) {
+                sess->lineage_full_tokens[full_len++] = id_last;
+            }
+            sess->lineage_full_len = full_len;
+        }
     }
 
     uint64_t eng_h1 = 0, eng_m1 = 0;

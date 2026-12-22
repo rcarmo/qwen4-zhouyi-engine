@@ -1,0 +1,10 @@
+# GitHub Linguist metadata: classify C headers as C and exclude vendored UI/assets
+*.c linguist-language=C
+*.h linguist-language=C
+Makefile linguist-language=Makefile
+*.md linguist-documentation
+THIRD_PARTY_NOTICES.md linguist-documentation
+licenses/** linguist-documentation
+webui/** linguist-vendored
+assets/** linguist-vendored
+tools/webui_notices.ts linguist-vendored

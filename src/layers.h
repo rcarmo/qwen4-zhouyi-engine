@@ -76,7 +76,8 @@ int hc_combine(const float *block_out, const float *inject, size_t n_tokens, flo
 #define QWEN4_PLE_CONV_HISTORY    9
 #define QWEN4_PLE_ENGRAM_SETS     256u
 #define QWEN4_PLE_ENGRAM_WAYS     4u
-#define QWEN4_SSM_COW_SLABS       20
+#define QWEN4_SSM_COW_SLABS       40
+#define QWEN4_MAX_INLINE_SNAPS    8
 #define QWEN4_SSM_DELTA_FLOATS    (QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM * QWEN4_SSM_V_HEADS)
 
 typedef struct qwen4_recurrent_state qwen4_recurrent_state;
@@ -140,6 +141,9 @@ int  ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx);
 int  ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, float *streams);
 int  ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
                 float *streams, int snap_idx, qwen4_ple_snapshot *out_snap);
+int  ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
+                      float *streams, int n_snaps, const int *snap_indices,
+                      qwen4_ple_snapshot *const *out_snaps);
 int  ple_fast_forward(const ple_ctx *ctx, void *conv_state,
                       const int *tokens_after_t0, size_t count);
 void ple_engram_cache_clear(ple_ctx *ctx);
@@ -188,6 +192,9 @@ int  ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_
 int  ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len);
 int  ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                 int seq_len, int snap_idx, qwen4_ssm_snapshot *out_snap);
+int  ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                      int seq_len, int n_snaps, const int *snap_indices,
+                      qwen4_ssm_snapshot *const *out_snaps);
 int  ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count);
 void ssm_cleanup(ssm_ctx *ctx);
 
