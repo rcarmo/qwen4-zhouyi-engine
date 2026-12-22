@@ -21,11 +21,15 @@
 
 ---
 
-## Active follow-up — Pi XML tool-call compatibility
+## Active follow-up — Pi XML tool-call template & streaming compatibility (resolved)
 
-- User reported literal `<tool_calls><block><invoke name="bash"><parameter name="command">…` output followed by repeated retries. Confirmed `tools/engine_server.c` only recognizes native `<tool_call>` token IDs and `<function=…>` bodies.
-- Decision: preserve the native format, SSE serializer, and exact generated-token reply cache; add a narrowly gated alternate-format decoder at the start of assistant content when request tools are enabled. Validate the entire wrapper and declared tool names before publishing calls; malformed/truncated input remains text. Add offline parser/stream-boundary regression coverage. No service restart, model/NPU execution, or commit is part of this follow-up.
-- Verification: `make all`, `make check-offline` (which now runs `engine_server --self-test`), ASan+UBSan `make check-offline`, and `make check-webui` all pass offline; restaged into `~/.local/lib/qwen4-zhouyi-engine` and restarted `qwen4-zhouyi-engine.service` cleanly (`stopped_aipu_refcnt=0` $\to$ `/health` `status=ok`, `mtp_ready=true`, `npu_prefill=true`, `running_aipu_refcnt=1`; `llama-qwen4-cix-p1.service` untouched `disabled`/`inactive`).
+- **Root causes identified from live Pi session `01a29ec6` (`xhigh` in `/home/me`):**
+  1. **Chat-template control-token bug (`tools/engine_server.c`):** `format_tools_section` previously serialized `<tool_call>...</tool_call>` through `tv_push_text()` (`parse_special = false`), teaching Qwen4 ordinary 4-token BPE strings instead of special tokens `248058` (`sp->id_tool_start`) and `248059` (`sp->id_tool_end`). In addition, Pi sends a second `system` message 2,400+ tokens later containing its own `<tools>...</tools>` block, overwriting Qwen4's recurrent Gated Delta-Net `<tools>` association toward `<tool_calls><block><invoke>`.
+  2. **Prose-prefixed & EOS-terminated alternate XML (`ea0c6ac8`, `2adebe85`, `86b7c51a`):** Qwen4 emits introductory prose before `<tool_calls>`, omits intermediate `</block>` tags between `<invoke>` blocks, and can end at `<|im_end|>` without `</tool_calls>` (or open `<tool_call>` via BPE text and close via `248059`). Earlier failed turns also remained in `messages[].content` as raw `<tool_calls><block><invoke>`, few-shotting subsequent turns.
+- **Definitive fix (`tools/engine_server.c`):**
+  - `append_tools_section_tokens()` and a post-`<tools>` `system` re-anchor emit real `sp->id_tool_start` (`248058`) and `sp->id_tool_end` (`248059`) control tokens, and `encode_chat_prompt()` trims `reasoning`/`content` per Qwen4's Jinja template while canonicalizing any historical unparsed `<tool_calls><block><invoke>` in assistant history into `<tool_call><function=...>`.
+  - Fence-aware `tool_tag_guard_tail()` + `find_unquoted_tool_xml_start()` + `parse_text_tool_calls()` decode `<tool_calls>`, `<function_calls>`, `<antml:...>`, `<block>`, `<invoke>`, `<function=...>`, and asymmetric BPE-`<tool_call>`/`248059` tool batches after arbitrary prose (both on outer close tag and at clean `<|im_end|>` EOS, never on `length` truncation or inside backtick code fences).
+- **Verification:** `make all`, `make check-offline` (`check_cpu` + `engine_server --self-test`), ASan+UBSan `make check-offline`, and `make check-webui` all pass; restaged & restarted `qwen4-zhouyi-engine.service` (`stopped_aipu_refcnt=0` $\to$ `/health` `ok`, `running_aipu_refcnt=1`) and verified live end-to-end against `:9932` on (1) the exact `01a29ec6` `xhigh` Blender/Christmas prompt (`finish_reason="tool_calls"`, 2 parallel native `bash` calls at `13.46 tok/s`, zero XML in `content`), (2) follow-up `role="tool"` continuation (`cached=3033/3085` = `98.3%`, `eval=52` in `1.98 s`, `11.85 tok/s`), and (3) resuming the 3-turn poisoned `<tool_calls><block><invoke>` transcript (`finish_reason="tool_calls"`, zero XML in `content`).
 
 ## Licensing & Attribution Notes
 
@@ -145,7 +149,7 @@ dc1e0e4dd6ac7d5f9d97e3ce52cfad9aa18f22a52d7d4def7c1bfb8410b91870  src/npu_prefil
 4f2c59b9601f116a0a850b28317b21ac325cd22a902df8236a0206378eb27cea  src/engine.c
 1ba678682a9a0098f9681af09eea3431beb6c121d85f434850d24fb77a987ad9  src/speculative.c
 b9fea4c3ab293f81bf8e91d25f1d9f6e159197ee5b491e86a1a833331e383410  tools/engine_main.c
-dcf8430b79c60d81a8668d33cbd786e2dd346c2e076b33c4ac6726db38b598dd  tools/engine_server.c
+792ccadc07957238cad35f5a5950af2f848703b66490aa7433ec1e0d6e865c5f  tools/engine_server.c
 b6a4f2665f5057f762e5dfefb33783b467819160f7a050bdb7a323e424b35fc5  tools/check_cpu.c
 5ae5981bac04abdc368e5731f17c2b5ddad1aa700a0cdcf87b04ad8e7897f88f  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
