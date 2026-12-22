@@ -1,8 +1,12 @@
+<img src="docs/icon-256.png" alt="qwen4-zhouyi-engine icon" width="96" height="96" align="right" />
+
 # Qwen4-35B-A3B Zhouyi Engine
 
 A standalone, zero-dependency pure-C inference engine and OpenAI-compatible HTTP/SSE server for **Qwen4-35B-A3B (`qwen4exp`)** on the **CIX P1 / Sky1** SoC (Minisforum MS-R1), combining **Armv9.2 SVE2** performance cores with the **Arm China Zhouyi v3 NPU (`/dev/aipu`)**.
 
 No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, pure-C Zhouyi X2 VLIW machine-code generation, and direct `/dev/aipu` `ioctl`s.
+
+<br clear="right" />
 
 ---
 
