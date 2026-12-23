@@ -50,7 +50,7 @@ struct qwen4_xe_ctx {
     VkCommandPool command_pool;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline, moe_pipeline;
+    VkPipeline pipeline, moe_pipeline[3];
     VkDescriptorPool descriptor_pool;
     VkDescriptorSet set;
     VkCommandBuffer cmd;
@@ -271,7 +271,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     ctx->limits = p.properties.limits;
     if (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX ||
         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
-        ctx->limits.maxComputeSharedMemorySize < XE_MOE_TILE * 64 * sizeof(float) ||
+        ctx->limits.maxComputeSharedMemorySize < XE_MOE_TILE * 128 * sizeof(float) ||
         ctx->limits.maxPerStageDescriptorStorageBuffers < 8 || ctx->limits.maxDescriptorSetStorageBuffers < 8 || !ctx->limits.minStorageBufferOffsetAlignment) return -1;
     ctx->alignment = host.minImportedHostPointerAlignment > page ? host.minImportedHostPointerAlignment : page;
     ctx->max_buffer = m4.maxBufferSize;
@@ -288,7 +288,8 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
            !(mp->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) ? 0 : -1;
 }
 
-static VkResult xe_pipeline(qwen4_xe_ctx *ctx, const uint32_t *code, size_t bytes, VkPipeline *out) {
+static VkResult xe_pipeline(qwen4_xe_ctx *ctx, const uint32_t *code, size_t bytes, VkPipeline *out,
+                            const VkSpecializationInfo *spec) {
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                      .codeSize = bytes, .pCode = code };
     VkShaderModule shader;
@@ -297,7 +298,7 @@ static VkResult xe_pipeline(qwen4_xe_ctx *ctx, const uint32_t *code, size_t byte
     VkComputePipelineCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = ctx->pipeline_layout,
         .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main" } };
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = spec } };
     rc = vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &pci, NULL, out);
     vkDestroyShaderModule(ctx->device, shader, NULL);
     return rc;
@@ -380,7 +381,7 @@ static qwen4_xe_ctx *xe_create(void) {
                                         .pushConstantRangeCount=1, .pPushConstantRanges=&pcr };
     if (vkCreatePipelineLayout(ctx->device, &plci, NULL, &ctx->pipeline_layout) != VK_SUCCESS) goto fail;
 
-    if (xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv), &ctx->pipeline) != VK_SUCCESS) goto fail;
+    if (xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv), &ctx->pipeline, NULL) != VK_SUCCESS) goto fail;
 
     VkDescriptorPoolSize psz = { .type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=8 };
     VkDescriptorPoolCreateInfo dpci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -413,7 +414,7 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         free(ctx->ch);
         xe_release_import(ctx, &ctx->moe_scratch);
         free(ctx->moe_host);
-        if (ctx->moe_pipeline) vkDestroyPipeline(ctx->device, ctx->moe_pipeline, NULL);
+        for (unsigned p = 0; p < 3; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
         if (ctx->pipeline_layout) vkDestroyPipelineLayout(ctx->device, ctx->pipeline_layout, NULL);
@@ -634,7 +635,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     size_t tile_count = 0;
     for (size_t i = 0; i < count;) {
         size_t j = i + 1;
-        while (j < count && j-i < XE_MOE_TILE && route[j].expert == route[i].expert) ++j;
+        while (j < count && route[j].expert == route[i].expert) ++j;
         tiles[tile_count++] = (qwen4_xe_route){(uint32_t)i, (uint32_t)(j-i)};
         i = j;
     }
@@ -653,15 +654,18 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     qwen4_xe_ctx *ctx = xe_get_ctx();
     if (!ctx || !ctx->packed_dot || ctx->quarantined || ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
         ctx->limits.maxComputeWorkGroupCount[1] < count) goto unlock;
-    if (!ctx->moe_pipeline) {
-        status = xe_pipeline(ctx, qwen4_xe_moe_spv, sizeof(qwen4_xe_moe_spv), &ctx->moe_pipeline);
+    for (uint32_t phase = 0; phase < 3; ++phase) if (!ctx->moe_pipeline[phase]) {
+        VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(phase) };
+        VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
+            .dataSize = sizeof(phase), .pData = &phase };
+        status = xe_pipeline(ctx, qwen4_xe_moe_spv, sizeof(qwen4_xe_moe_spv), &ctx->moe_pipeline[phase], &spec);
         if (status != VK_SUCCESS) goto done;
-        if (ctx->timestamp_bits) {
-            VkQueryPoolCreateInfo query = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
-            status = vkCreateQueryPool(ctx->device, &query, NULL, &ctx->moe_timestamps);
-            if (status != VK_SUCCESS) goto done;
-        }
+    }
+    if (ctx->timestamp_bits && !ctx->moe_timestamps) {
+        VkQueryPoolCreateInfo query = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+        status = vkCreateQueryPool(ctx->device, &query, NULL, &ctx->moe_timestamps);
+        if (status != VK_SUCCESS) goto done;
     }
     /* The scratch regions share one host import but have disjoint aligned ranges. */
     size_t off[8] = {0}, scratch = 0;
@@ -707,14 +711,14 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     status = vkBeginCommandBuffer(ctx->cmd, &begin);
     if (status != VK_SUCCESS) goto done;
-    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->moe_pipeline);
     vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout, 0, 1, &ctx->set, 0, NULL);
     if (ctx->moe_timestamps) {
         vkCmdResetQueryPool(ctx->cmd, ctx->moe_timestamps, 0, 2);
         vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->moe_timestamps, 0);
     }
-    const uint32_t workgroups[] = {512, 2, 2048};
+    const uint32_t workgroups[] = {256, 2, 512};
     for (uint32_t phase = 0; phase < 3; ++phase) {
+        vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->moe_pipeline[phase]);
         uint32_t params[] = { phase, (uint32_t)count };
         vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
         vkCmdDispatch(ctx->cmd, workgroups[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);

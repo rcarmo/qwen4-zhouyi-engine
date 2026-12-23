@@ -3,6 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint PHASE = 0;
 layout(std430, binding = 0) readonly buffer Input { uint x[]; };
 layout(std430, binding = 1) readonly buffer Gate { uint g[]; };
 layout(std430, binding = 2) readonly buffer Up { uint u[]; };
@@ -10,10 +11,10 @@ layout(std430, binding = 3) readonly buffer Down { uint d[]; };
 layout(std430, binding = 4) readonly buffer Assignments { uvec2 route[]; }; // token, expert within span
 layout(std430, binding = 5) buffer Activation { float act[]; };
 layout(std430, binding = 6) buffer Quantised { uint q[]; };
-layout(std430, binding = 7) writeonly buffer Output { float outv[]; };
+layout(std430, binding = 7) writeonly buffer Output { vec4 outv[]; };
 layout(push_constant) uniform Params { uint phase; uint count; } pc;
 const uint TILE = 4;
-shared vec2 parts[TILE][32];
+shared vec4 parts4[TILE][32];
 
 uint gu_word(uint off, bool up) { return up ? u[off/4] : g[off/4]; }
 uint gu(uint off, bool up) { return (gu_word(off, up) >> ((off%4)*8)) & 255; }
@@ -68,51 +69,78 @@ void quantise(uint assignment, uint block) {
 void main() {
     uint row=gl_WorkGroupID.x, tile=gl_WorkGroupID.y;
     uint lane=gl_LocalInvocationID.x;
-    if (pc.phase==1) {
+    if (PHASE==1) {
         if (lane==0) quantise(tile,row);
         return;
     }
     uvec2 batch=route[pc.count+tile];
     uint expert=route[batch.x].y;
-    vec2 acc[TILE];
-    [[unroll]] for (uint t=0; t<TILE; ++t) acc[t]=vec2(0);
-    if (pc.phase==0) {
-        for (uint i=lane; i<128; i+=32) {
-            uint block=i/16, grp=i%16;
-            uint w=(expert*512+row)*672+block*84;
-            uvec4 gw=q2_words(w,grp,false), uw=q2_words(w,grp,true);
-            vec2 gs=q2_scales(w,grp,false), us=q2_scales(w,grp,true);
-            [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
-                uint a=route[batch.x+t].x*584+block*73, o=a+1+grp*4;
-                ivec4 words=ivec4(x[o],x[o+1],x[o+2],x[o+3]);
-                float bsum=float(bitfieldExtract(int(x[a+65+grp/2]),int((grp%2)*16),16));
-                acc[t]+=uintBitsToFloat(x[a])*vec2(gs.x*float(dot16(gw,words))-gs.y*bsum,
-                                                  us.x*float(dot16(uw,words))-us.y*bsum);
+    if (PHASE==0) {
+        uint row0=row*2;
+        for (uint base=0; base<batch.y; base+=TILE) {
+            uint n=min(TILE, batch.y-base);
+            vec4 acc[TILE];
+            [[unroll]] for (uint t=0; t<TILE; ++t) acc[t]=vec4(0);
+            for (uint i=lane; i<128; i+=32) {
+                uint block=i/16, grp=i%16;
+                uint w0=(expert*512+row0)*672+block*84, w1=w0+672;
+                uvec4 gw0=q2_words(w0,grp,false), uw0=q2_words(w0,grp,true);
+                vec2  gs0=q2_scales(w0,grp,false), us0=q2_scales(w0,grp,true);
+                uvec4 gw1=q2_words(w1,grp,false), uw1=q2_words(w1,grp,true);
+                vec2  gs1=q2_scales(w1,grp,false), us1=q2_scales(w1,grp,true);
+                [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    uint a=route[batch.x+base+t].x*584+block*73, o=a+1+grp*4;
+                    ivec4 words=ivec4(x[o],x[o+1],x[o+2],x[o+3]);
+                    float bsum=float(bitfieldExtract(int(x[a+65+grp/2]),int((grp%2)*16),16));
+                    float xd=uintBitsToFloat(x[a]);
+                    acc[t]+=xd*vec4(gs0.x*float(dot16(gw0,words))-gs0.y*bsum,
+                                    us0.x*float(dot16(uw0,words))-us0.y*bsum,
+                                    gs1.x*float(dot16(gw1,words))-gs1.y*bsum,
+                                    us1.x*float(dot16(uw1,words))-us1.y*bsum);
+                }
             }
+            [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) parts4[t][lane]=acc[t];
+            barrier();
+            for (uint stride=16; stride>0; stride/=2) {
+                if (lane<stride) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) parts4[t][lane]+=parts4[t][lane+stride];
+                barrier();
+            }
+            if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                vec4 guv=parts4[t][0];
+                uint dst=(batch.x+base+t)*512+row0;
+                act[dst]=(guv.x/(1.0+exp(-guv.x)))*guv.y;
+                act[dst+1]=(guv.z/(1.0+exp(-guv.z)))*guv.w;
+            }
+            if (base+TILE<batch.y) barrier();
         }
     } else {
+        uint row0=row*4;
         uint block=lane/16, grp=lane%16;
-        uint w=(expert*2048+row)*288+block*144;
-        uvec4 dw=q4_words(w,grp);
-        vec2 ds=q4_scales(w,grp);
-        [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
-            uint a=(batch.x+t)*146+block*73, o=a+1+grp*4;
-            ivec4 words=ivec4(q[o],q[o+1],q[o+2],q[o+3]);
-            float bsum=float(bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16));
-            acc[t].x=uintBitsToFloat(q[a])*(ds.x*float(dot16(dw,words))-ds.y*bsum);
+        uint w0=(expert*2048+row0)*288+block*144;
+        uint w1=w0+288, w2=w0+576, w3=w0+864;
+        uvec4 dw0=q4_words(w0,grp), dw1=q4_words(w1,grp), dw2=q4_words(w2,grp), dw3=q4_words(w3,grp);
+        vec2  ds0=q4_scales(w0,grp), ds1=q4_scales(w1,grp), ds2=q4_scales(w2,grp), ds3=q4_scales(w3,grp);
+        for (uint base=0; base<batch.y; base+=TILE) {
+            uint n=min(TILE, batch.y-base);
+            [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                uint a=(batch.x+base+t)*146+block*73, o=a+1+grp*4;
+                ivec4 words=ivec4(q[o],q[o+1],q[o+2],q[o+3]);
+                float bsum=float(bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16));
+                float qd=uintBitsToFloat(q[a]);
+                parts4[t][lane]=qd*vec4(ds0.x*float(dot16(dw0,words))-ds0.y*bsum,
+                                        ds1.x*float(dot16(dw1,words))-ds1.y*bsum,
+                                        ds2.x*float(dot16(dw2,words))-ds2.y*bsum,
+                                        ds3.x*float(dot16(dw3,words))-ds3.y*bsum);
+            }
+            barrier();
+            for (uint stride=16; stride>0; stride/=2) {
+                if (lane<stride) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) parts4[t][lane]+=parts4[t][lane+stride];
+                barrier();
+            }
+            if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                outv[(batch.x+base+t)*512+row]=parts4[t][0];
+            }
+            if (base+TILE<batch.y) barrier();
         }
-    }
-    [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) parts[t][lane]=acc[t];
-    barrier();
-    for (uint stride=16; stride>0; stride/=2) {
-        if (lane<stride) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) parts[t][lane]+=parts[t][lane+stride];
-        barrier();
-    }
-    if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
-        uint assignment=batch.x+t;
-        if (pc.phase==0) {
-            vec2 guv=parts[t][0];
-            act[assignment*512+row]=(guv.x/(1.0+exp(-guv.x)))*guv.y;
-        } else outv[assignment*2048+row]=parts[t][0].x;
     }
 }
