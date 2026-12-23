@@ -1,0 +1,36 @@
+make: Entering directory '/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-overlap-20261223T131320Z-a17fb7630ae5/src'
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/bin/gcc -B/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/bin/ -B/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/lib64/ -B/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/libexec/gcc/x86_64-redhat-linux/16/ -idirafter /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/include -DQWEN4_HAVE_XE -I/var/home/agent/workspace/tmp/llama-cpp/runs/gemma4-fusion-63c3811e1878/sdk/root/usr/include -O3 -g -march=native -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc   -c -o /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/build/src-1955959230-overlap-sigma-fixed-xe/obj/xe_backend.o src/xe_backend.c
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/bin/gcc -B/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/bin/ -B/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/lib64/ -B/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/libexec/gcc/x86_64-redhat-linux/16/ -idirafter /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/include -DQWEN4_HAVE_XE -I/var/home/agent/workspace/tmp/llama-cpp/runs/gemma4-fusion-63c3811e1878/sdk/root/usr/include -O3 -g -march=native -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc   -c -o /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/build/src-1955959230-overlap-sigma-fixed-xe/obj/check_xe_safety.tool.o tools/check_xe_safety.c
+src/xe_backend.c: In function ‘xe_moe_group’:
+src/xe_backend.c:715:20: error: ‘work’ redeclared as different kind of symbol
+  715 |     const uint32_t work[] = {512, 2, 2048};
+      |                    ^~~~
+src/xe_backend.c:626:72: note: previous definition of ‘work’ with type ‘int (*)(void *)’
+  626 |                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
+      |                                                                  ~~~~~~^~~~~~~~~~~~~
+src/xe_backend.c:715:20: error: unused variable ‘work’ [-Werror=unused-variable]
+  715 |     const uint32_t work[] = {512, 2, 2048};
+      |                    ^~~~
+src/xe_backend.c:626:72: error: unused parameter ‘work’ [-Werror=unused-parameter]
+  626 |                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
+      |                                                                  ~~~~~~^~~~~~~~~~~~~
+cc1: all warnings being treated as errors
+make: *** [Makefile:73: /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/build/src-1955959230-overlap-sigma-fixed-xe/obj/xe_backend.o] Error 1
+make: *** Waiting for unfinished jobs....
+In file included from tools/check_xe_safety.c:17:
+src/xe_backend.c: In function ‘xe_moe_group’:
+src/xe_backend.c:715:20: error: ‘work’ redeclared as different kind of symbol
+  715 |     const uint32_t work[] = {512, 2, 2048};
+      |                    ^~~~
+src/xe_backend.c:626:72: note: previous definition of ‘work’ with type ‘int (*)(void *)’
+  626 |                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
+      |                                                                  ~~~~~~^~~~~~~~~~~~~
+src/xe_backend.c:715:20: error: unused variable ‘work’ [-Werror=unused-variable]
+  715 |     const uint32_t work[] = {512, 2, 2048};
+      |                    ^~~~
+src/xe_backend.c:626:72: error: unused parameter ‘work’ [-Werror=unused-parameter]
+  626 |                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
+      |                                                                  ~~~~~~^~~~~~~~~~~~~
+cc1: all warnings being treated as errors
+make: *** [Makefile:76: /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/build/src-1955959230-overlap-sigma-fixed-xe/obj/check_xe_safety.tool.o] Error 1
+make: Leaving directory '/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-overlap-20261223T131320Z-a17fb7630ae5/src'

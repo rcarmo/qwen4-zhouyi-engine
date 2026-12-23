@@ -1,0 +1,45 @@
+From 42adfd0f562c4b6614ca73162ac4732d20202442 Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:18:44 +0000
+Subject: [PATCH] Fuse and parallelize token reduction from coherent Xe output
+
+---
+ src/xe_backend.c | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index 0633536..34445bf 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -748,18 +748,21 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+     if (index) {
+         /* The fence makes the coherent output visible. Consume it before
+          * unlocking/reusing scratch. Preserve CPU top-k accumulation order. */
++        int bad = 0;
++        #pragma omp parallel for reduction(|:bad) if(rows>=64) schedule(static)
+         for (size_t t=0; t<rows; ++t) {
+             float *y=out+t*2048;
+             const size_t j=t*8;
+-            for (size_t k=0; k<8; ++k) {
+-                const float *x=result+index[j+k]*2048;
+-                const float scale=mix[j+k];
+-                for (size_t d=0; d<2048; ++d) y[d]+=scale*x[d];
++            const float *x[8];
++            for (size_t k=0; k<8; ++k) x[k]=result+index[j+k]*2048;
++            for (size_t d=0; d<2048; ++d) {
++                float v=y[d];
++                for (size_t k=0; k<8; ++k) v+=mix[j+k]*x[k][d];
++                y[d]=v;
++                bad|=!isfinite(v);
+             }
+         }
+-        /* Without finite-math-only, a nonfinite routed contribution cannot
+-         * produce a finite sum (even a zero scale leaves NaN). */
+-        for (size_t i=0; i<rows*2048; ++i) if (!isfinite(out[i])) goto done;
++        if (bad) goto done;
+     } else {
+         for (size_t i=0; i<count*2048; ++i) if (!isfinite(result[i])) goto done;
+         memcpy(out, result, spans[7]);
+-- 
+2.56.1
+

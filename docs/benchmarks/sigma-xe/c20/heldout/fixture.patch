@@ -1,0 +1,11 @@
+--- /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-geometry-20261223T132541Z-48d5ae721dd8/fixture/bench.c	2026-12-23 13:25:41.496131569 +0000
++++ /var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-geometry-20261223T132541Z-48d5ae721dd8/heldout/bench.c	2026-12-23 13:36:05.442447638 +0000
+@@ -87,7 +87,7 @@
+     if (!input || !cpu || !gpu || !parts) goto done;
+     /* The existing MoE fixture also uses token embeddings as input. */
+     for (size_t t = 0; t < rows; ++t)
+-        if (engine_embed_token(ctx, 42 + (int)t, input+t*QWEN4_N_EMBD) != 0) goto done;
++        if (engine_embed_token(ctx, 4271 + 1409 * (int)t, input+t*QWEN4_N_EMBD) != 0) goto done;
+     qwen4_xe_moe_timing timing = {0};
+     size_t submits = 0;
+     if (engine_run_block_moe(ctx, layer, input, rows, cpu) != 0 ||

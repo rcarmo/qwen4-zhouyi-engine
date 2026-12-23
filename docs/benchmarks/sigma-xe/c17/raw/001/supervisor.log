@@ -1,0 +1,6 @@
+Running as unit: qwen4-peak-20261223T115850Z-e11de-001.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 41.619s
+             CPU time consumed: 59.428s
+                   Memory peak: 1.7G (swap: 0B)

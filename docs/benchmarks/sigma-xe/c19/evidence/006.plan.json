@@ -1,0 +1,8 @@
+{
+  "id": 6,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:18:43.876Z",
+  "hypothesis": "The mapped-output CPU reduction still reads and writes each output eight times on one core. Parallelize independent tokens and hold a column accumulator through all eight routes.",
+  "prediction": "Save >=5 ms paired at 128 rows; preserve top-k addition order and restore the same small-batch limits.",
+  "falsifier": "Any failed correctness or guardrail, or gain below 5 ms."
+}

@@ -1,0 +1,8 @@
+{
+  "id": 6,
+  "parent": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "startedAt": "2026-12-23T12:06:19.013Z",
+  "hypothesis": "A pipeline-size requirement of 32 plus shuffle-down preserves the exact reduction order without workgroup barriers. The earlier unconstrained subgroupAdd failed parity.",
+  "prediction": "At least 5 ms paired gain on the tiled best with the same parity.",
+  "falsifier": "Device cannot guarantee one full subgroup or the candidate misses parity/latency guardrails."
+}

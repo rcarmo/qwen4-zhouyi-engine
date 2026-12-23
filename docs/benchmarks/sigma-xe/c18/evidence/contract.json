@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "title": "Reduce wall time of packed tiled zero-copy Xe MoE",
+  "baseline": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "deadline": "2026-12-23T14:42:23Z",
+  "maxExperiments": 10,
+  "repetitions": 3,
+  "maxExperimentMs": 600000,
+  "maxPeakBytes": 17179869184,
+  "editable": [
+    "src/xe_moe.comp",
+    "src/xe_moe.comp.spv",
+    "src/xe_moe_spv.h",
+    "src/xe_backend.c",
+    "src/xe_backend.h",
+    "src/xe_moe_dispatch.inc"
+  ],
+  "correctness": "Offline/fallback checks, shader validation, 24 CPU parity pairs, held-out final CPU comparison",
+  "assertions": [
+    "All outputs finite and absolute error <3e-5; same checkpoint, routes and zero-copy imports",
+    "No failed submissions, service changes, memory >16 GiB, or 16–64 row wall median regression above max(5 ms, 5%); 128-row cases individually cannot regress by >5 ms",
+    "To pass C18, held-out median paired Xe wall lead over CPU >=5 ms"
+  ],
+  "benchmark": "hw-xe-moe: one sample = mean of medians of gpu_ms for 128 rows on blocks 0 and 36; three serial process pairs alternating order",
+  "environment": "Sigma i5-1340P Intel RPL-P Iris Xe 8086:a7a0, i915/Mesa 26.2.7, CIX checkpoint; four P cores 0,2,4,6 AVX-VNNI; warm block, per-process anonymous Btrfs reflink; both services off, no swap, cgroup v2 memory.peak; systemd runtime limits and KillMode=control-group; fixed embedded token fixtures",
+  "inputSha256": {
+    "tools/xe_moe_bench.c": "e3e2d83f62c523197a29cc77a525de29ef4255d1c1455456f76636cfd7404376",
+    "tools/check_xe_safety.c": "42543d6067a4ca0af9fd2d08ce74d5c8dee2a61827b2913e2b20260b79bf3402",
+    "tools/xe_selftest.c": "0a2396665b89a27f79d47bee649f7f3fad6f2da8d840ebf4771ab7e42f41e868",
+    "Makefile": "44f7c5a033feb916ef76a6050d199bcfeb7aab02e815d44d2fe148389fba1049",
+    "scripts/build-xe-shader.sh": "7c207c25d37de4f6012a5523634f91393c431fbc3d7c7e6fc04c88641df4300b",
+    "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf": "6461af7b5ba3b888925e85cfbd15834705e30e69234c528963170b1ee051efd1",
+    "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf": "71b83f6501e5356adffa7ae5c4dbb485018e2c47b9c1784b44d903cc31af174f",
+    "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf": "92caba995e51efe9f9ccca4752f14d4cf753d893e7ed57d5d171483f66a86f8f",
+    "mtp-Qwen4-35B-A3B-Q8_0.gguf": "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"
+  },
+  "metric": {
+    "name": "128-row mean of block median Xe wall latency",
+    "unit": "ms",
+    "direction": "lower",
+    "minImprovement": 5
+  }
+}

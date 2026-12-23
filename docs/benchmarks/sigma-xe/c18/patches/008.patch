@@ -1,0 +1,119 @@
+From 10bd341346ac7f4df6698bf6d98ac99971acec88 Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:50:10 +0000
+Subject: [PATCH] Test eight-token tiles only in the Q4_K down projection
+
+---
+ src/xe_backend.c    |  17 +++++++++++++----
+ src/xe_moe.comp     |   2 +-
+ src/xe_moe.comp.spv | Bin 23332 -> 23332 bytes
+ src/xe_moe_spv.h    |   6 +++---
+ 4 files changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index a9733a1..0c54c90 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -271,7 +271,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
+     ctx->limits = p.properties.limits;
+     if (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX ||
+         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
+-        ctx->limits.maxComputeSharedMemorySize < XE_MOE_TILE * 64 * sizeof(float) ||
++        ctx->limits.maxComputeSharedMemorySize < 8 * 64 * sizeof(float) ||
+         ctx->limits.maxPerStageDescriptorStorageBuffers < 8 || ctx->limits.maxDescriptorSetStorageBuffers < 8 || !ctx->limits.minStorageBufferOffsetAlignment) return -1;
+     ctx->alignment = host.minImportedHostPointerAlignment > page ? host.minImportedHostPointerAlignment : page;
+     ctx->max_buffer = m4.maxBufferSize;
+@@ -627,8 +627,16 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
+         tiles[tile_count++] = (qwen4_xe_route){(uint32_t)i, (uint32_t)(j-i)};
+         i = j;
+     }
++    qwen4_xe_route down_tiles[256 * 8];
++    size_t down_count=0;
++    for (size_t i=0; i<count;) {
++        size_t j=i+1;
++        while (j<count && j-i<8 && route[j].expert==route[i].expert) ++j;
++        down_tiles[down_count++]=(qwen4_xe_route){(uint32_t)i,(uint32_t)(j-i)};
++        i=j;
++    }
+     const size_t spans[8] = {rows * 8 * 292, experts * 512 * 8 * 84, experts * 512 * 8 * 84,
+-                             experts * 2048 * 2 * 144, (count + tile_count) * sizeof(*route),
++                             experts * 2048 * 2 * 144, (count + tile_count + down_count) * sizeof(*route),
+                              count * 512 * sizeof(float), count * 2 * 292, count * 2048 * sizeof(float)};
+     xe_mapping *maps[3];
+     xe_import w[3] = {0};
+@@ -678,6 +686,7 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
+     memcpy(host, input, spans[0]);
+     memcpy(host + off[4], route, count * sizeof(*route));
+     memcpy(host + off[4] + count * sizeof(*route), tiles, tile_count * sizeof(*tiles));
++    memcpy(host + off[4] + (count+tile_count)*sizeof(*route), down_tiles, down_count*sizeof(*down_tiles));
+     status = vkResetCommandBuffer(ctx->cmd, 0);
+     if (status != VK_SUCCESS) goto done;
+     status = vkResetFences(ctx->device, 1, &ctx->fence);
+@@ -704,9 +713,9 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
+     }
+     const uint32_t work[] = {512, 2, 2048};
+     for (uint32_t phase = 0; phase < 3; ++phase) {
+-        uint32_t params[] = { phase, (uint32_t)count };
++        uint32_t params[] = { phase, (uint32_t)(phase==2 ? count+tile_count : count) };
+         vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+-        vkCmdDispatch(ctx->cmd, work[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);
++        vkCmdDispatch(ctx->cmd, work[phase], (uint32_t)(phase == 1 ? count : phase == 2 ? down_count : tile_count), 1);
+         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+             .dstAccessMask = phase == 2 ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT };
+         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+diff --git a/src/xe_moe.comp b/src/xe_moe.comp
+index 61c5fd0..8c5da1f 100644
+--- a/src/xe_moe.comp
++++ b/src/xe_moe.comp
+@@ -11,7 +11,7 @@ layout(std430, binding = 5) buffer Activation { float act[]; };
+ layout(std430, binding = 6) buffer Quantised { uint q[]; };
+ layout(std430, binding = 7) writeonly buffer Output { float outv[]; };
+ layout(push_constant) uniform Params { uint phase; uint count; } pc;
+-const uint TILE = 4;
++const uint TILE = 8;
+ shared vec2 parts[TILE][32];
+ 
+ uint gu_word(uint off, bool up) { return up ? u[off/4] : g[off/4]; }
+diff --git a/src/xe_moe.comp.spv b/src/xe_moe.comp.spv
+index 3daad479b80c7fcb4939ad3e35a90e106c8df9b9..1794cd75dedd57d43b37c254619064527ee987b2 100644
+GIT binary patch
+delta 30
+mcmZ3ojd95~#tkck851_I6c%P=OxV0vB$%BsVY8r&usr~<j0xBP
+
+delta 30
+mcmZ3ojd95~#tkck89g?y6c%P=^w_*tB$%DiW3!-)usr~*<Oz@f
+
+diff --git a/src/xe_moe_spv.h b/src/xe_moe_spv.h
+index 5980889..d6e4ad7 100644
+--- a/src/xe_moe_spv.h
++++ b/src/xe_moe_spv.h
+@@ -157,7 +157,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000002, 0x00040020, 0x00000234, 0x00000007, 0x00000233, 0x0003001d, 0x00000236, 0x00000233,
+     0x0003001e, 0x00000237, 0x00000236, 0x00040020, 0x00000238, 0x0000000c, 0x00000237, 0x0004003b,
+     0x00000238, 0x00000239, 0x0000000c, 0x00040020, 0x0000023e, 0x0000000c, 0x00000233, 0x0004001c,
+-    0x0000024e, 0x00000018, 0x00000048, 0x00040020, 0x0000024f, 0x00000007, 0x0000024e, 0x0005002c,
++    0x0000024e, 0x00000018, 0x00000060, 0x00040020, 0x0000024f, 0x00000007, 0x0000024e, 0x0005002c,
+     0x00000018, 0x00000252, 0x0000016f, 0x0000016f, 0x00040020, 0x00000253, 0x00000007, 0x00000018,
+     0x0004002b, 0x00000006, 0x00000264, 0x00000080, 0x0004002b, 0x00000006, 0x00000271, 0x000002a0,
+     0x0004002b, 0x00000006, 0x00000274, 0x00000054, 0x0003002a, 0x00000008, 0x00000278, 0x00030029,
+@@ -165,7 +165,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000006, 0x0003001e, 0x000002b3, 0x000002b2, 0x00040020, 0x000002b4, 0x0000000c, 0x000002b3,
+     0x0004003b, 0x000002b4, 0x000002b5, 0x0000000c, 0x0004002b, 0x00000006, 0x0000030d, 0x00000800,
+     0x0004002b, 0x00000006, 0x00000311, 0x00000120, 0x0004002b, 0x00000006, 0x00000314, 0x00000090,
+-    0x0004001c, 0x00000381, 0x00000018, 0x00000098, 0x0004001c, 0x00000382, 0x00000381, 0x00000048,
++    0x0004001c, 0x00000381, 0x00000018, 0x00000098, 0x0004001c, 0x00000382, 0x00000381, 0x00000060,
+     0x00040020, 0x00000383, 0x00000004, 0x00000382, 0x0004003b, 0x00000383, 0x00000384, 0x00000004,
+     0x00040020, 0x0000038a, 0x00000004, 0x00000018, 0x0004002b, 0x00000006, 0x0000038e, 0x00000108,
+     0x0003001d, 0x000003e3, 0x00000017, 0x0003001e, 0x000003e4, 0x000003e3, 0x00040020, 0x000003e5,
+@@ -224,7 +224,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000245, 0x00000244, 0x0003003e, 0x00000241, 0x00000245, 0x0003003e, 0x00000246, 0x00000142,
+     0x000200f9, 0x00000247, 0x000200f8, 0x00000247, 0x000400f6, 0x00000249, 0x0000024a, 0x00000000,
+     0x000200f9, 0x0000024b, 0x000200f8, 0x0000024b, 0x0004003d, 0x00000006, 0x0000024c, 0x00000246,
+-    0x000500b0, 0x00000008, 0x0000024d, 0x0000024c, 0x00000048, 0x000400fa, 0x0000024d, 0x00000248,
++    0x000500b0, 0x00000008, 0x0000024d, 0x0000024c, 0x00000060, 0x000400fa, 0x0000024d, 0x00000248,
+     0x00000249, 0x000200f8, 0x00000248, 0x0004003d, 0x00000006, 0x00000251, 0x00000246, 0x00050041,
+     0x00000253, 0x00000254, 0x00000250, 0x00000251, 0x0003003e, 0x00000254, 0x00000252, 0x000200f9,
+     0x0000024a, 0x000200f8, 0x0000024a, 0x0004003d, 0x00000006, 0x00000255, 0x00000246, 0x00050080,
+-- 
+2.56.1
+

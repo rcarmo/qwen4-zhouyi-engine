@@ -1,0 +1,8 @@
+{
+  "id": 9,
+  "parent": "30b88b329bd1c1b0ec0d2fcbd75e334644a90140",
+  "startedAt": "2026-12-23T12:50:57.001Z",
+  "hypothesis": "Dynamic indexing of the four-token accumulator and reduction scratch can force inefficient lowering. Use constant-index unrolling with uniform tail guards and identical maths.",
+  "prediction": "Save >=5 ms paired at 128 rows; all parity and small-batch guards pass.",
+  "falsifier": "Paired gate or parity fails."
+}

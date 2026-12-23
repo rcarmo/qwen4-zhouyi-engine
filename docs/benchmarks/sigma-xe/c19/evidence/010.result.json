@@ -1,0 +1,36 @@
+{
+  "id": 10,
+  "candidate": "a17fb7630ae5db697277bd3bb30881cb1fa9a1e4",
+  "outcome": "measured",
+  "verdict": "discard",
+  "elapsedMs": 35319,
+  "peakBytes": 2107322368,
+  "measurements": {
+    "samples": [
+      93.4805,
+      91.646,
+      99.45349999999999
+    ],
+    "control": [
+      68.421,
+      67.9305,
+      67.923
+    ],
+    "medianPairedImprovement": -25.0595
+  },
+  "evidence": [
+    "raw/010/ok",
+    "raw/010/checks.log",
+    "raw/010/parity.log",
+    "raw/010/supervisor.log",
+    "raw/010/memory.events",
+    "heldout/SHA256SUMS",
+    "heldout/fixture.patch",
+    "raw/010/heldout-summary.json",
+    "raw/010/parity-base.log",
+    "raw/010/parity-best.log"
+  ],
+  "reason": "Held-out comparison, prior Xe as candidate and incumbent as control. Median incumbent gain over prior Xe: 25.059 ms; C19 gate passed.",
+  "checksPassed": true,
+  "finishedAt": "2026-12-23T13:23:11.840Z"
+}

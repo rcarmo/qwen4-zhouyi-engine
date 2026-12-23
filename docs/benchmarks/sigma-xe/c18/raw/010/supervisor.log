@@ -1,0 +1,24 @@
+Running as unit: qwen4-moe-batch-heldout-010.service
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-batch-20261223T124223Z-d1dffe0ca6b3/heldout/bench.c: OK
+Warning: you are leaving 4 commits behind, not connected to
+any of your branches:
+
+  a17fb76 Unroll the four-token tile with guarded constant indices
+  30b88b3 Evaluate one transient 256-expert window per MoE block
+  8781117 Try two bounded 128-expert windows per MoE block
+  7d6b53b Batch up to 64 contiguous experts per Xe submission
+
+If you want to keep them by creating a new branch, this may be a good time
+to do so with:
+
+ git branch <new-branch-name> a17fb76
+
+HEAD is now at d1dffe0 Tile four routed rows per expert to reuse packed weights
+Previous HEAD position was d1dffe0 Tile four routed rows per expert to reuse packed weights
+HEAD is now at a17fb76 Unroll the four-token tile with guarded constant indices
+HEAD is now at a17fb76 Unroll the four-token tile with guarded constant indices
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 42.411s
+             CPU time consumed: 1min 29.479s
+                   Memory peak: 1.9G (swap: 0B)

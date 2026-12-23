@@ -1,0 +1,8 @@
+{
+  "id": 10,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:22:36.352Z",
+  "hypothesis": "Overlap and mapped-output reduction retain a measurable advantage on unseen routes, lowering 128-row total time.",
+  "prediction": "Incumbent saves >=5 ms paired versus a17fb76 with parity and no small-batch regressions, and beats CPU at 128 rows.",
+  "falsifier": "Any parity, safety or latency guardrail fails. The recorder compares a17fb76 as candidate and incumbent as control with retain=false."
+}

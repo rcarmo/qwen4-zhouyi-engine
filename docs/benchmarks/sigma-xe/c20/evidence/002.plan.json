@@ -1,0 +1,8 @@
+{
+  "id": 2,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:26:48.910Z",
+  "hypothesis": "Use full native SIMD16, one subgroup per output. Accumulate GGUF groups lane-locally and use subgroup reduction instead of shared barriers.",
+  "prediction": "At least 5 ms paired wall gain at 128 rows, preserving all parity and small-batch limits.",
+  "falsifier": "Paired gate or parity fails."
+}

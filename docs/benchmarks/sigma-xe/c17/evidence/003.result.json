@@ -1,0 +1,17 @@
+{
+  "id": 3,
+  "candidate": "292e1eb4ff6aea8cf4ecc1f1db981bacdd5ccf66",
+  "outcome": "failed",
+  "verdict": "failed",
+  "elapsedMs": 1506,
+  "peakBytes": 974741504,
+  "measurements": null,
+  "evidence": [
+    "raw/003/supervisor.log",
+    "raw/003/controller.log",
+    "patches/003.patch"
+  ],
+  "reason": "Verification or timed execution failed; inspect raw logs.",
+  "checksPassed": false,
+  "finishedAt": "2026-12-23T12:02:57.648Z"
+}

@@ -1,0 +1,8 @@
+{
+  "id": 10,
+  "parent": "a17fb7630ae5db697277bd3bb30881cb1fa9a1e4",
+  "startedAt": "2026-12-23T12:52:14.921Z",
+  "hypothesis": "On new token IDs and therefore unseen routing, one transient full-layer import with guarded unrolling beats the prior eight-submit implementation and the matched CPU.",
+  "prediction": "Incumbent shows a >=5 ms median paired CPU lead at 128 rows, passes parity and has >=5 ms median gain vs original eight-submit baseline.",
+  "falsifier": "Any parity, safety, small-shape guardrail, or either 5 ms lead fails. The recorder compares original candidate vs incumbent control with retain=false."
+}

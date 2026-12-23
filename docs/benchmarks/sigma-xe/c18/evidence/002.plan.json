@@ -1,0 +1,8 @@
+{
+  "id": 2,
+  "parent": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "startedAt": "2026-12-23T12:43:05.289Z",
+  "hypothesis": "Doubling contiguous experts per weight window halves submit/wait and repeated activation uploads, while keeping only one transient window imported.",
+  "prediction": "Save >= 5 ms paired at 128 rows, retaining parity and small-batch guardrails; <=80 MiB of tensor span per submit.",
+  "falsifier": "Reject if commands stall, parity fails, or paired wall improvement is under 5 ms."
+}

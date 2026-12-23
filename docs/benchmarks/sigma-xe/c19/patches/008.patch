@@ -1,0 +1,44 @@
+From 216d22a2e6be453c06e41f6a4c2bc61a366d97ef Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:20:37 +0000
+Subject: [PATCH] Test two CPU workers during Xe overlap
+
+---
+ src/xe_backend.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index 0633536..16dcc05 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -6,6 +6,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ #include <pthread.h>
+ #include <unistd.h>
+ #include <time.h>
+@@ -431,7 +434,16 @@ static VkResult xe_submit_work(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_
+                           const VkSubmitInfo *info, VkFence fence, int (*work)(void *), void *arg, int *work_rc) {
+     VkResult rc = vkQueueSubmit(ctx->queue, 1, info, fence);
+     if (rc == VK_SUCCESS) {
+-        if (work) *work_rc = work(arg);
++        if (work) {
++#ifdef _OPENMP
++            const int prior = omp_get_max_threads();
++            if (prior > 2) omp_set_num_threads(2);
++#endif
++            *work_rc = work(arg);
++#ifdef _OPENMP
++            if (prior > 2) omp_set_num_threads(prior);
++#endif
++        }
+         rc = vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, XE_FENCE_TIMEOUT_NS);
+     }
+     else if (rc != VK_ERROR_DEVICE_LOST) return rc;
+-- 
+2.56.1
+

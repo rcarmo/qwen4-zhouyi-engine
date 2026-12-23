@@ -1,0 +1,8 @@
+{
+  "id": 3,
+  "parent": "7d6b53b32336526f6c67e069d723595a97951efc",
+  "startedAt": "2026-12-23T12:44:17.664Z",
+  "hypothesis": "A window of 128 experts reduces four synchronous submissions to two without pinning a full layer.",
+  "prediction": "Save >=5 ms paired at 128 rows; release each bounded ~156 MiB weight window before importing the next.",
+  "falsifier": "Any stall, parity failure or latency guardrail miss rejects the larger window."
+}

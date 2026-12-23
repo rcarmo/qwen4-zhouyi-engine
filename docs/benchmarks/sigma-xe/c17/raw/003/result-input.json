@@ -1,0 +1,1 @@
+{"id": 3, "startedAt": "2026-12-23T12:02:55.583Z", "candidate": "292e1eb4ff6aea8cf4ecc1f1db981bacdd5ccf66", "outcome": "failed", "checksPassed": false, "elapsedMs": 1506, "peakBytes": 974741504, "evidence": ["raw/003/supervisor.log", "raw/003/controller.log", "patches/003.patch"], "reason": "Verification or timed execution failed; inspect raw logs."}

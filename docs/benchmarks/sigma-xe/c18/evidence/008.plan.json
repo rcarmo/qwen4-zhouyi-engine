@@ -1,0 +1,8 @@
+{
+  "id": 8,
+  "parent": "30b88b329bd1c1b0ec0d2fcbd75e334644a90140",
+  "startedAt": "2026-12-23T12:50:10.230Z",
+  "hypothesis": "A separate wider Q4_K down tile can save weight reads at 128 rows, where down dominates. Keep Q2_K at four tokens and vary only down to eight.",
+  "prediction": "At least 5 ms paired gain without loss of parity or smaller-batch guardrails.",
+  "falsifier": "No gain above 5 ms or correctness/latency violation."
+}

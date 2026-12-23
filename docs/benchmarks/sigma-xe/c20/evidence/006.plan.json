@@ -1,0 +1,8 @@
+{
+  "id": 6,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:30:45.176Z",
+  "hypothesis": "Retain the original gate/up arithmetic and scheduling, while using two independent SIMD16 rows only for Q4_K down. Isolate geometry to the down projection, which has twice the number of row workgroups as gate/up plus requantization.",
+  "prediction": "At least 5 ms paired gain at 128 rows, preserving parity and small batches.",
+  "falsifier": "Parity or the paired gate fails."
+}

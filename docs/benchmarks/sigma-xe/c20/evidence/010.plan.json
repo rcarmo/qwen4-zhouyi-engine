@@ -1,0 +1,8 @@
+{
+  "id": 10,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:36:05.485Z",
+  "hypothesis": "Recheck the strongest single change, single-output SIMD16, on unseen routes, using 48d5ae7 as the control.",
+  "prediction": "Confirm whether the candidate clears 5 ms paired on held-out routes and preserves CPU parity. No automatic promotion because its fixed-fixture gain was below threshold.",
+  "falsifier": "Any parity, safety or latency guardrail fails or held-out paired gain is below 5 ms."
+}

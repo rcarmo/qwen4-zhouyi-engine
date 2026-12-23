@@ -1,0 +1,8 @@
+{
+  "id": 4,
+  "parent": "730b75229c36875c37a08632e45b2da1938c23d8",
+  "startedAt": "2026-12-23T13:16:05.619Z",
+  "hypothesis": "Reduce routed outputs in original top-k order on Xe, and only read back a single output vector per token instead of eight.",
+  "prediction": "At least 5 ms paired gain at 128 rows; parity and small batches pass.",
+  "falsifier": "The dispatch/readback tradeoff saves <5 ms, changes parity, or violates a shape guardrail."
+}

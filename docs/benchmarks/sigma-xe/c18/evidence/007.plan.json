@@ -1,0 +1,8 @@
+{
+  "id": 7,
+  "parent": "30b88b329bd1c1b0ec0d2fcbd75e334644a90140",
+  "startedAt": "2026-12-23T12:48:57.144Z",
+  "hypothesis": "A 16-lane team removes one shared reduction stage and combines blocks within a lane. Smaller workgroups may map better to Xe execution than the 32-lane shared tree.",
+  "prediction": "Save >=5 ms paired at 128 rows, preserving all parity and small-batch limits.",
+  "falsifier": "Paired gate or parity fails."
+}

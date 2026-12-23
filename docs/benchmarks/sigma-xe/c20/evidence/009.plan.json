@@ -1,0 +1,8 @@
+{
+  "id": 9,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:34:41.630Z",
+  "hypothesis": "The independently promising two-token gate tile and single-output SIMD16 may combine: reduce gate register pressure and remove the shared reduction for gate/down.",
+  "prediction": "At least 5 ms paired wall gain at 128 rows; all parity and small-batch gates pass.",
+  "falsifier": "The combined variant fails parity, small-batch limits or the 5 ms median paired improvement gate."
+}

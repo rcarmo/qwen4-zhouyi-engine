@@ -1,0 +1,29 @@
+{
+  "id": 3,
+  "startedAt": "2026-12-23T12:44:17.664Z",
+  "candidate": "87811179c3351d92f58d644ea08d7d24a4a6f2d6",
+  "outcome": "measured",
+  "checksPassed": true,
+  "elapsedMs": 34783,
+  "peakBytes": 1846030336,
+  "samples": [
+    114.48100000000001,
+    112.5415,
+    105.1525
+  ],
+  "retain": true,
+  "evidence": [
+    "raw/003/ok",
+    "raw/003/checks.log",
+    "raw/003/parity.log",
+    "raw/003/supervisor.log",
+    "raw/003/memory.events",
+    "patches/003.patch"
+  ],
+  "reason": "Fixed tests and parity passed; see paired measurements.",
+  "control": [
+    127.33449999999999,
+    125.8735,
+    122.569
+  ]
+}

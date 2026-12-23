@@ -1,0 +1,6 @@
+Running as unit: qwen4-moe-geometry-48d5ae721dd8-001.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 20.371s
+             CPU time consumed: 56.185s
+                   Memory peak: 1.2G (swap: 0B)

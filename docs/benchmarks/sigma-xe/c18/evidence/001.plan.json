@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "parent": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "startedAt": "2026-12-23T12:42:23.820Z",
+  "hypothesis": "Requalify the packed-dot four-token prototype as the untouched baseline.",
+  "prediction": "All shapes and parity pass with the established four-P-core warm benchmark.",
+  "falsifier": "Incomplete measurements or any parity, safety or resource failure."
+}

@@ -1,0 +1,8 @@
+{
+  "id": 5,
+  "parent": "01b28dbbbcfd646bcc61fd855f0aa616ed4aabde",
+  "startedAt": "2026-12-23T12:05:03.616Z",
+  "hypothesis": "On 128-row batches the same expert is often reused. Tile four contiguous assignments of the same expert per workgroup and share GGUF word loads/unpack, without changing each dot reduction order.",
+  "prediction": "Save >= 15 ms at 128 rows; small batches stay within guardrails.",
+  "falsifier": "Parity or layout bounds fail, or gain is below 5 ms after small-batch guardrails."
+}

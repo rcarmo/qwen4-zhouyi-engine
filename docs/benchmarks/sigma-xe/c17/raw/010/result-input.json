@@ -1,0 +1,32 @@
+{
+  "id": 10,
+  "startedAt": "2026-12-23T12:10:54.159Z",
+  "candidate": "44ad2f7cb7284b0739bd5a53d70e664f05db4ab7",
+  "outcome": "measured",
+  "checksPassed": true,
+  "elapsedMs": 57413,
+  "peakBytes": 2366164992,
+  "samples": [
+    380.20500000000004,
+    380.7415,
+    380.1155
+  ],
+  "retain": false,
+  "evidence": [
+    "raw/010/ok",
+    "raw/010/checks.log",
+    "raw/010/parity.log",
+    "raw/010/supervisor.log",
+    "raw/010/memory.events",
+    "heldout/SHA256SUMS",
+    "heldout/fixture.patch",
+    "raw/010/parity-base.log",
+    "raw/010/parity-best.log"
+  ],
+  "reason": "Held-out validation: original baseline is candidate and incumbent best is control. All CPU parity and safety gates passed. Negative improvement means the original baseline is slower. No change to best.",
+  "control": [
+    131.425,
+    115.72649999999999,
+    136.642
+  ]
+}

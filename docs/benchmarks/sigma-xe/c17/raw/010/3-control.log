@@ -1,0 +1,26 @@
+PASS layer=0 rows=16 pair=1 cpu_ms=15.390 gpu_ms=30.502 import_ms=0.056 submit_wait_ms=26.455 device_ms=15.639 submits=8 max_abs=5.8207661e-11
+PASS layer=0 rows=16 pair=2 cpu_ms=16.891 gpu_ms=31.641 import_ms=0.070 submit_wait_ms=26.314 device_ms=15.644 submits=8 max_abs=5.8207661e-11
+PASS layer=0 rows=16 pair=3 cpu_ms=13.416 gpu_ms=30.328 import_ms=0.059 submit_wait_ms=26.588 device_ms=15.711 submits=8 max_abs=5.8207661e-11
+PASS layer=0 rows=32 pair=1 cpu_ms=30.100 gpu_ms=46.837 import_ms=0.064 submit_wait_ms=38.879 device_ms=27.537 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=32 pair=2 cpu_ms=33.437 gpu_ms=52.565 import_ms=0.077 submit_wait_ms=41.597 device_ms=27.507 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=32 pair=3 cpu_ms=26.603 gpu_ms=46.837 import_ms=0.060 submit_wait_ms=39.169 device_ms=27.483 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=64 pair=1 cpu_ms=60.352 gpu_ms=76.543 import_ms=0.117 submit_wait_ms=60.361 device_ms=45.721 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=64 pair=2 cpu_ms=57.862 gpu_ms=88.290 import_ms=0.127 submit_wait_ms=63.587 device_ms=45.743 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=64 pair=3 cpu_ms=52.262 gpu_ms=76.512 import_ms=0.099 submit_wait_ms=60.457 device_ms=45.781 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=128 pair=1 cpu_ms=107.436 gpu_ms=128.196 import_ms=0.185 submit_wait_ms=98.701 device_ms=82.862 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=128 pair=2 cpu_ms=142.032 gpu_ms=144.370 import_ms=0.159 submit_wait_ms=79.583 device_ms=63.203 submits=8 max_abs=7.6608558e-08
+PASS layer=0 rows=128 pair=3 cpu_ms=142.849 gpu_ms=113.940 import_ms=0.153 submit_wait_ms=80.596 device_ms=62.493 submits=8 max_abs=7.6608558e-08
+PASS layer=36 rows=16 pair=1 cpu_ms=14.646 gpu_ms=25.616 import_ms=0.061 submit_wait_ms=21.885 device_ms=11.442 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=16 pair=2 cpu_ms=14.916 gpu_ms=27.040 import_ms=0.050 submit_wait_ms=22.095 device_ms=11.515 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=16 pair=3 cpu_ms=13.795 gpu_ms=25.909 import_ms=0.058 submit_wait_ms=22.164 device_ms=11.498 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=32 pair=1 cpu_ms=27.007 gpu_ms=37.837 import_ms=0.071 submit_wait_ms=30.566 device_ms=19.245 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=32 pair=2 cpu_ms=28.493 gpu_ms=39.490 import_ms=0.054 submit_wait_ms=31.017 device_ms=19.149 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=32 pair=3 cpu_ms=27.418 gpu_ms=40.067 import_ms=0.068 submit_wait_ms=31.582 device_ms=20.277 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=64 pair=1 cpu_ms=54.631 gpu_ms=64.932 import_ms=0.090 submit_wait_ms=50.052 device_ms=36.417 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=64 pair=2 cpu_ms=57.624 gpu_ms=72.571 import_ms=0.110 submit_wait_ms=52.826 device_ms=36.242 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=64 pair=3 cpu_ms=51.658 gpu_ms=75.778 import_ms=0.113 submit_wait_ms=59.894 device_ms=44.264 submits=8 max_abs=4.6802597e-08
+PASS layer=36 rows=128 pair=1 cpu_ms=108.138 gpu_ms=139.563 import_ms=0.281 submit_wait_ms=104.322 device_ms=81.898 submits=8 max_abs=1.4999387e-07
+PASS layer=36 rows=128 pair=2 cpu_ms=121.677 gpu_ms=145.088 import_ms=0.289 submit_wait_ms=104.202 device_ms=81.978 submits=8 max_abs=1.4999387e-07
+PASS layer=36 rows=128 pair=3 cpu_ms=132.465 gpu_ms=149.075 import_ms=0.176 submit_wait_ms=109.707 device_ms=93.007 submits=8 max_abs=1.4999387e-07
+xe: init_attempts=1 attempts=0 successes=0 skip_shape=192 skip_mapping=0 fallback_unavailable=0 fallback_error=0 fallback_quarantined=0
+xe: weight_imports=0 cache_hits=0 evictions=0 peak_import_bytes=0

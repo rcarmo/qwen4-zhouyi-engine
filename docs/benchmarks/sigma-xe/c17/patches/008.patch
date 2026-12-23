@@ -1,0 +1,81 @@
+From 8dd3b4337eac6fc9e90cf3963ffe56a757f744ef Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 12:08:11 +0000
+Subject: [PATCH] Compare eight routed rows per weight tile
+
+---
+ src/xe_backend.c    |   2 +-
+ src/xe_moe.comp     |   2 +-
+ src/xe_moe.comp.spv | Bin 23332 -> 23332 bytes
+ src/xe_moe_spv.h    |   6 +++---
+ 4 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index a9733a1..b9dd690 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -17,7 +17,7 @@
+ /* Keep imported pages bounded even if a checkpoint has more eligible tensors. */
+ #define XE_CACHE_BYTES (UINT64_C(64) << 20)
+ #define XE_CACHE_ENTRIES 64u
+-#define XE_MOE_TILE 4u /* Must match the shader. */
++#define XE_MOE_TILE 8u /* Must match the shader. */
+ 
+ typedef struct {
+     VkBuffer buffer;
+diff --git a/src/xe_moe.comp b/src/xe_moe.comp
+index 61c5fd0..8c5da1f 100644
+--- a/src/xe_moe.comp
++++ b/src/xe_moe.comp
+@@ -11,7 +11,7 @@ layout(std430, binding = 5) buffer Activation { float act[]; };
+ layout(std430, binding = 6) buffer Quantised { uint q[]; };
+ layout(std430, binding = 7) writeonly buffer Output { float outv[]; };
+ layout(push_constant) uniform Params { uint phase; uint count; } pc;
+-const uint TILE = 4;
++const uint TILE = 8;
+ shared vec2 parts[TILE][32];
+ 
+ uint gu_word(uint off, bool up) { return up ? u[off/4] : g[off/4]; }
+diff --git a/src/xe_moe.comp.spv b/src/xe_moe.comp.spv
+index 3daad479b80c7fcb4939ad3e35a90e106c8df9b9..1794cd75dedd57d43b37c254619064527ee987b2 100644
+GIT binary patch
+delta 30
+mcmZ3ojd95~#tkck851_I6c%P=OxV0vB$%BsVY8r&usr~<j0xBP
+
+delta 30
+mcmZ3ojd95~#tkck89g?y6c%P=^w_*tB$%DiW3!-)usr~*<Oz@f
+
+diff --git a/src/xe_moe_spv.h b/src/xe_moe_spv.h
+index 5980889..d6e4ad7 100644
+--- a/src/xe_moe_spv.h
++++ b/src/xe_moe_spv.h
+@@ -157,7 +157,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000002, 0x00040020, 0x00000234, 0x00000007, 0x00000233, 0x0003001d, 0x00000236, 0x00000233,
+     0x0003001e, 0x00000237, 0x00000236, 0x00040020, 0x00000238, 0x0000000c, 0x00000237, 0x0004003b,
+     0x00000238, 0x00000239, 0x0000000c, 0x00040020, 0x0000023e, 0x0000000c, 0x00000233, 0x0004001c,
+-    0x0000024e, 0x00000018, 0x00000048, 0x00040020, 0x0000024f, 0x00000007, 0x0000024e, 0x0005002c,
++    0x0000024e, 0x00000018, 0x00000060, 0x00040020, 0x0000024f, 0x00000007, 0x0000024e, 0x0005002c,
+     0x00000018, 0x00000252, 0x0000016f, 0x0000016f, 0x00040020, 0x00000253, 0x00000007, 0x00000018,
+     0x0004002b, 0x00000006, 0x00000264, 0x00000080, 0x0004002b, 0x00000006, 0x00000271, 0x000002a0,
+     0x0004002b, 0x00000006, 0x00000274, 0x00000054, 0x0003002a, 0x00000008, 0x00000278, 0x00030029,
+@@ -165,7 +165,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000006, 0x0003001e, 0x000002b3, 0x000002b2, 0x00040020, 0x000002b4, 0x0000000c, 0x000002b3,
+     0x0004003b, 0x000002b4, 0x000002b5, 0x0000000c, 0x0004002b, 0x00000006, 0x0000030d, 0x00000800,
+     0x0004002b, 0x00000006, 0x00000311, 0x00000120, 0x0004002b, 0x00000006, 0x00000314, 0x00000090,
+-    0x0004001c, 0x00000381, 0x00000018, 0x00000098, 0x0004001c, 0x00000382, 0x00000381, 0x00000048,
++    0x0004001c, 0x00000381, 0x00000018, 0x00000098, 0x0004001c, 0x00000382, 0x00000381, 0x00000060,
+     0x00040020, 0x00000383, 0x00000004, 0x00000382, 0x0004003b, 0x00000383, 0x00000384, 0x00000004,
+     0x00040020, 0x0000038a, 0x00000004, 0x00000018, 0x0004002b, 0x00000006, 0x0000038e, 0x00000108,
+     0x0003001d, 0x000003e3, 0x00000017, 0x0003001e, 0x000003e4, 0x000003e3, 0x00040020, 0x000003e5,
+@@ -224,7 +224,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000245, 0x00000244, 0x0003003e, 0x00000241, 0x00000245, 0x0003003e, 0x00000246, 0x00000142,
+     0x000200f9, 0x00000247, 0x000200f8, 0x00000247, 0x000400f6, 0x00000249, 0x0000024a, 0x00000000,
+     0x000200f9, 0x0000024b, 0x000200f8, 0x0000024b, 0x0004003d, 0x00000006, 0x0000024c, 0x00000246,
+-    0x000500b0, 0x00000008, 0x0000024d, 0x0000024c, 0x00000048, 0x000400fa, 0x0000024d, 0x00000248,
++    0x000500b0, 0x00000008, 0x0000024d, 0x0000024c, 0x00000060, 0x000400fa, 0x0000024d, 0x00000248,
+     0x00000249, 0x000200f8, 0x00000248, 0x0004003d, 0x00000006, 0x00000251, 0x00000246, 0x00050041,
+     0x00000253, 0x00000254, 0x00000250, 0x00000251, 0x0003003e, 0x00000254, 0x00000252, 0x000200f9,
+     0x0000024a, 0x000200f8, 0x0000024a, 0x0004003d, 0x00000006, 0x00000255, 0x00000246, 0x00050080,
+-- 
+2.56.1
+

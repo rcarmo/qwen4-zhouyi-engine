@@ -1,0 +1,8 @@
+{
+  "id": 2,
+  "parent": "44ad2f7cb7284b0739bd5a53d70e664f05db4ab7",
+  "startedAt": "2026-12-23T12:01:41.697Z",
+  "hypothesis": "Byte-wise unpack and multiply are costing instruction throughput. Replace 16 byte multiplies with four packed hardware dots and aligned 32-bit weight loads.",
+  "prediction": "Save >= 50 ms for 128 rows with CPU parity.",
+  "falsifier": "SPIR-V lacks OpSUDot, parity fails, or paired wall improvement < 5 ms."
+}

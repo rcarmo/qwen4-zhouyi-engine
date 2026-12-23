@@ -1,0 +1,6 @@
+Running as unit: qwen4-moe-batch-d1dffe0ca6b3-004.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 32.791s
+             CPU time consumed: 1min 12.409s
+                   Memory peak: 1.7G (swap: 0B)

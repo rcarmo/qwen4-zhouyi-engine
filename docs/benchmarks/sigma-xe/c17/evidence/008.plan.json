@@ -1,0 +1,8 @@
+{
+  "id": 8,
+  "parent": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "startedAt": "2026-12-23T12:08:11.029Z",
+  "hypothesis": "A larger token tile can cover more repeated expert assignments and further reduce weight loads.",
+  "prediction": "Eight assignments reduce 128-row wall by at least 5 ms without a small batch penalty.",
+  "falsifier": "A throughput improvement is below 5 ms or guardrails fail."
+}

@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:25:41.732Z",
+  "hypothesis": "Requalify unmodified 48d5ae7 with the frozen harness.",
+  "prediction": "All shapes and parity pass with the established four-P-core warm benchmark.",
+  "falsifier": "Incomplete measurements or any parity, safety or resource failure."
+}
