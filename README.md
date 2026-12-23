@@ -39,14 +39,15 @@ No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runti
 
 ### 1. Build & Verify
 
-Build outputs go out-of-tree to `$PROJECT_TMP_ROOT/build/zhouyi-engine` (or `${TMPDIR:-/tmp}/build/zhouyi-engine`):
+Build outputs, caches and scratch stay under the workspace's `tmp/qwen4-zhouyi-engine/`.
 
 ```bash
-make all
-make check-offline                                           # CPU + mocked-driver + VLIW codegen tests
-make check-shards MODEL_DIR=/path/to/Qwen4-35B-A3B-Q2_K      # 882-tensor, greedy parity, vllm#75424/#75697
-make hw-m1 && make hw-prefill                                # Opt-in /dev/aipu hardware checks
+bash scripts/project-env.sh make paths validate-paths
+bash scripts/project-env.sh make all check-offline
+bash scripts/project-env.sh make check-shards MODEL_DIR=/path/to/Qwen4-35B-A3B-Q2_K-ggml-org
 ```
+
+On Sigma, `check-shards` defaults to the original CIX three-shard Q2_K checkpoint. See [the Sigma `xe` runbook](docs/sigma-xe.md) for the exact MTP sidecar, optional Vulkan build and verification steps. See [the ARM backport note](docs/arm-backports.md) for portable fixes and the CIX verification checklist. Use `hw-m1` and `hw-prefill` only for authorised Zhouyi hardware checks.
 
 ### 2. Run the OpenAI API + Llama Chat Web UI Server (Foreground or `systemd`)
 

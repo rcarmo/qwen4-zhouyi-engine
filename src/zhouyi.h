@@ -12,10 +12,156 @@
  *     quarantine the device handle and hold all in-flight buffers until confirmed idle.
  */
 
-#include <armchina_aipu.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
+
+#if defined(__has_include) && __has_include(<armchina_aipu.h>)
+#include <armchina_aipu.h>
+#define QWEN4_REAL_AIPU_UAPI 1
+#else
+/* Portable fallback UAPI declarations when building or running offline CPU/mocked
+ * tests on hosts without the CIX/ArmChina `aipu` DKMS kernel headers installed. */
+#define AIPU_IOCTL_MAGIC 'A'
+
+enum {
+    AIPU_ISA_VERSION_ZHOUYI_V3   = 5,
+    AIPU_ISA_VERSION_ZHOUYI_V3_2 = 6,
+};
+
+enum {
+    AIPU_MM_DATA_TYPE_NONE   = 0,
+    AIPU_MM_DATA_TYPE_TEXT   = 1,
+    AIPU_MM_DATA_TYPE_RODATA = 2,
+    AIPU_MM_DATA_TYPE_STACK  = 3,
+    AIPU_MM_DATA_TYPE_STATIC = 4,
+    AIPU_MM_DATA_TYPE_REUSE  = 5,
+    AIPU_MM_DATA_TYPE_TCB    = 6,
+};
+
+enum {
+    AIPU_BUF_REGION_DEFAULT = 0,
+};
+
+enum {
+    AIPU_JOB_EXEC_FLAG_QOS_SLOW    = (1u << 2),
+    AIPU_JOB_EXEC_FLAG_MULTI_GROUP = (1u << 4),
+};
+
+enum {
+    AIPU_JOB_STATE_DONE      = 0x3,
+    AIPU_JOB_STATE_EXCEPTION = 0x4,
+};
+
+struct aipu_cluster_cap {
+    uint32_t id;
+    uint32_t core_cnt;
+    uint32_t aiff_cnt;
+    uint32_t tec_cnt;
+    uint32_t gm_bytes;
+};
+
+struct aipu_partition_cap {
+    uint32_t id;
+    uint32_t arch;
+    uint32_t version;
+    uint32_t config;
+    uint32_t cluster_cnt;
+    struct aipu_cluster_cap clusters[8];
+};
+
+struct aipu_cap {
+    uint32_t partition_cnt;
+    uint32_t is_homogeneous;
+    uint64_t asid_base[4];
+    uint32_t dtf_cnt;
+    struct aipu_partition_cap partition_cap;
+};
+
+struct aipu_buf_desc {
+    uint64_t pa;
+    uint64_t dev_offset;
+    uint64_t bytes;
+    uint8_t  asid;
+    uint8_t  region;
+    uint32_t mode;
+};
+
+struct aipu_buf_request {
+    uint64_t bytes;
+    uint32_t align_in_page;
+    uint32_t data_type;
+    uint8_t  region;
+    uint8_t  asid;
+    uint32_t reserve_iova_size;
+    uint32_t exec_id;
+    struct aipu_buf_desc desc;
+};
+
+struct aipu_job_desc {
+    uint32_t is_defer_run;
+    uint32_t version_compatible;
+    uint32_t core_id;
+    uint32_t do_trigger;
+    uint32_t aipu_arch;
+    uint32_t aipu_version;
+    uint32_t aipu_config;
+    uint32_t start_pc_addr;
+    uint32_t intr_handler_addr;
+    uint32_t data_0_addr;
+    uint32_t data_1_addr;
+    uint64_t job_id;
+    uint32_t enable_prof;
+    int32_t  profile_fd;
+    uint64_t profile_pa;
+    uint32_t profile_sz;
+    uint32_t enable_asid;
+    uint64_t asid0_base;
+    uint64_t asid1_base;
+    uint64_t asid2_base;
+    uint64_t asid3_base;
+    uint64_t head_tcb_pa;
+    uint64_t first_task_tcb_pa;
+    uint64_t last_task_tcb_pa;
+    uint64_t tail_tcb_pa;
+    uint32_t exec_flag;
+    uint32_t dtcm_size_kb;
+    uint32_t enable_poll_opt;
+    uint64_t exec_id;
+};
+
+struct aipu_job_status_desc {
+    uint64_t job_id;
+    uint32_t thread_id;
+    uint32_t state;
+    struct {
+        int64_t  execution_time_ns;
+        uint32_t rdata_tot_msb;
+        uint32_t rdata_tot_lsb;
+        uint32_t wdata_tot_msb;
+        uint32_t wdata_tot_lsb;
+        uint32_t tot_cycle_msb;
+        uint32_t tot_cycle_lsb;
+    } pdata;
+};
+
+struct aipu_job_status_query {
+    uint32_t max_cnt;
+    uint32_t of_this_thread;
+    struct aipu_job_status_desc *status;
+    uint32_t poll_cnt;
+};
+
+#define AIPU_IOCTL_QUERY_CAP         _IOR(AIPU_IOCTL_MAGIC,  0, struct aipu_cap)
+#define AIPU_IOCTL_REQ_BUF           _IOWR(AIPU_IOCTL_MAGIC, 2, struct aipu_buf_request)
+#define AIPU_IOCTL_FREE_BUF          _IOW(AIPU_IOCTL_MAGIC,  3, struct aipu_buf_desc)
+#define AIPU_IOCTL_SCHEDULE_JOB      _IOW(AIPU_IOCTL_MAGIC,  5, struct aipu_job_desc)
+#define AIPU_IOCTL_QUERY_STATUS      _IOWR(AIPU_IOCTL_MAGIC, 6, struct aipu_job_status_query)
+#define AIPU_IOCTL_ALLOC_GRID_ID     _IOR(AIPU_IOCTL_MAGIC, 14, int)
+#define AIPU_IOCTL_BUF_CACHE_INVALID _IOW(AIPU_IOCTL_MAGIC, 19, struct aipu_buf_desc)
+#define AIPU_IOCTL_BUF_CACHE_FLUSH   _IOW(AIPU_IOCTL_MAGIC, 20, struct aipu_buf_desc)
+#endif
 
 #define ZHOUYI_ASID0_LIMIT  0xC0000000ULL
 #define ZHOUYI_TCB_LEN      128u

@@ -90,6 +90,23 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
             snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
             long fq = qwen4_read_sysfs_long(path);
 
+            int sibling_dup = 0;
+            char sib_path[128];
+            snprintf(sib_path, sizeof(sib_path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+            FILE *sf = fopen(sib_path, "r");
+            if (sf) {
+                char sbuf[64];
+                if (fgets(sbuf, sizeof(sbuf), sf)) {
+                    char *send = NULL;
+                    long primary = strtol(sbuf, &send, 10);
+                    if (send != sbuf && primary >= 0 && primary != c && CPU_ISSET((int) primary, &allowed)) {
+                        sibling_dup = 1;
+                    }
+                }
+                fclose(sf);
+            }
+            if (sibling_dup) continue;
+
             cand[n_all] = c;
             cap[n_all]  = cp;
             freq[n_all] = fq;

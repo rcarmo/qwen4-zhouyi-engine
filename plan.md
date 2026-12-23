@@ -6,7 +6,28 @@
 
 ---
 
-## Current Repository & Performance Summary
+## Sigma / `xe` — original CIX checkpoint
+
+Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate checkpoint and out of scope. The earlier GSQ-RCO one-token timings do not establish Xe performance. Keep device tests opt-in and leave live services untouched.
+
+- [x] C00 · Verified three ggml-org Q2_K shards (0 + 118 + 764 tensors) and the separate Unsloth Q8_0 MTP sidecar (32 tensors). All four passed `sha256sum --check SHA256SUMS`. The weights and source URLs are in `projects/models/Qwen4-35B-A3B-Q2_K-ggml-org/` relative to the workspace.
+- [x] C01 · Default `check-shards` to the verified CIX weights. `check-offline` passed. The first `check-shards` run passed inventory and split layer 36 checks, then failed at `forward_pass_init` before reaching the golden data. Restoring IQ4_NL registration for PLE fixed the bind. `QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make check-shards` then passed the original golden suite unchanged, including eight-token greedy parity.
+- [x] C02 · `make check-cix-quant GGML_CPU_SO=…` passed against llama.cpp `8a7564c5257d9cf6ff4220a2a50845f189522db0`: seven real tensor slices, multi-block dots, Q8_K bytes with rounding ties and invalid spans.
+- [x] C03 · `make check-shards` passed split layer 36 single-row, grouped, tiled and constrained-cache MoE, partial-acquire cleanup, unchanged eight-token greedy references and original replay checks. Existing ARM/SVE2 kernels remain in dispatch; ARM hardware was not exercised.
+- [x] C04 · The external MTP sidecar matched eight target-only tokens on `Hi`. On `Hello, world! 1`, raw Q8_0 and both requantised expert modes (Q2_K and Q4_K) matched target-only on cold and prefix replay; each accepted 3/4 drafts and replay reused five prompt tokens. The original tool-loop fixtures passed in `check-shards`.
+- [x] C05 · CPU and `ENABLE_XE=1` builds passed `check-offline`. `--cpu-only --xe --npu` on the Xe build generated token 11 with no accelerator diagnostic. Live Zhouyi requires the vendor header; the offline mock suite passes with the placeholder declarations. Its original layout is checked before routed expert packing.
+- [x] C06 · `make ENABLE_XE=1 check-xe-fallback` passed five mocked submit/wait cases including timeout and device loss, retained mappings and checked that a quarantined queue is not retried. With Vulkan drivers disabled, CPU fallback was bit-identical on three actual Q8_0 projections. Rebuilding the SPIR-V with glslang 16.2.0 and SPIRV-Tools 2026.1 produced identical validated artifacts.
+- [x] C07 · `check-cix-quant` passed with scalar, AVX2 and AVX-VNNI dispatch on Sigma against pinned GGML. Kept the original BF16 accumulation and prevented FMA contraction in the SIMD Q8_0 sum; all three modes then matched the eight greedy tokens for `Hello, world! 1`.
+- [x] C07a · Measured 3.86–4.27 tokens/s decode and 1.90 tokens/s including prefill on a CPU-only tool loop with the CIX MTP2 and n-gram profile. See [the Sigma runbook](docs/sigma-xe.md).
+- [x] C07b · Added `serve-cix-cpu` as a separate foreground profile with the original Q8_0 MTP sidecar, two-token drafts and ranked adaptive n-gram (`6/127`). `/health` confirmed readiness, and an isolated run matched the eight-token CIX golden completion with 3/4 MTP drafts accepted. The live service was untouched.
+- [x] C07c · Started the separate CIX MTP CPU service at `192.168.1.70:9932`. The API matched the eight-token golden output and accepted three MTP drafts. The existing llama.cpp PID and health were unchanged.
+- [x] C08 · Implemented opt-in anonymous Btrfs reflinks (`QWEN4_XE_REFLINK_DIR`) for i915. Shared writable probe spans stayed file-backed; private writable pins copied all tested pages. The original weights are opened read-only. `hw-xe` completed three real Q8_0 projections without fallback (maximum absolute error `2.6226e-6`). Unset or invalid reflink settings passed the bit-identical CPU fallback check.
+- [x] C09 · Matched CPU / Xe / Xe / CPU on anonymous GGUF reflinks. Greedy IDs matched on all eight requests. Each Xe run completed 2,722 dispatches with no errors, but prefix-replay decode fell to 0.55–0.68 tok/s versus 6.71–7.37 tok/s on CPU. Keep the LAN service CPU-only. See [the Sigma runbook](docs/sigma-xe.md) for settings and results.
+- [x] C10 · Documented the shared CIX checkpoint and MoE fixes, ARM-specific boundaries and native CIX verification in [the ARM backport note](docs/arm-backports.md). Native ARM and live Zhouyi verification are still required.
+- [x] C11a · Verified the port before publication: `validate-paths`, `check-offline`, `check-shards`, `check-webui`, the quant oracle in scalar/AVX2/AVX-VNNI modes, the Xe build and CPU fallback checks, and SPIR-V regeneration all passed on Sigma. Neither live service was changed.
+- [ ] C11b · Publish `xe` to `origin` and verify the remote ref.
+
+## Original `main` repository and CIX P1 performance
 
 - **Repository:** `main` (`https://github.com/rcarmo/qwen4-zhouyi-engine.git`), pure C (`src/`, `tools/`), vendored UI (`webui/`), pinned reference assets (`assets/`), and structured docs (`docs/`).
 - **All verification gates passing (22 Dec 2026):**

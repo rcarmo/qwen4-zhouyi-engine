@@ -1,0 +1,50 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer InputQ8_0 { uint8_t data[]; } aq;
+layout(std430, binding = 1) readonly buffer WeightQ8_0 { uint8_t data[]; } bq;
+layout(std430, binding = 2) writeonly buffer OutputF32 { float data[]; } outc;
+layout(push_constant) uniform Params { uint rows; uint blocks; } pc;
+shared float reduce_sums[32];
+
+float fp16_to_f32(uint off, bool weight) {
+    uint bits = uint(weight ? bq.data[off] : aq.data[off]) |
+                (uint(weight ? bq.data[off + 1] : aq.data[off + 1]) << 8);
+    return unpackHalf2x16(bits).x;
+}
+
+int qbyte(uint off, bool weight) {
+    return weight ? int(int8_t(bq.data[off])) : int(int8_t(aq.data[off]));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = pc.blocks;
+    uint row_stride = nb * 34u;
+    float partial = 0.0;
+    for (uint block = lane; block < nb; block += gl_WorkGroupSize.x) {
+        uint aoff = block * 34u;
+        uint boff = row * row_stride + aoff;
+        float scale = fp16_to_f32(aoff, false) * fp16_to_f32(boff, true);
+        int dot = 0;
+        for (uint i = 0; i < 32u; i++) dot += qbyte(aoff + 2u + i, false) * qbyte(boff + 2u + i, true);
+        partial += scale * float(dot);
+    }
+    reduce_sums[lane] = partial;
+    barrier();
+    if (lane < 16u) reduce_sums[lane] += reduce_sums[lane + 16u];
+    barrier();
+    if (lane < 8u) reduce_sums[lane] += reduce_sums[lane + 8u];
+    barrier();
+    if (lane < 4u) reduce_sums[lane] += reduce_sums[lane + 4u];
+    barrier();
+    if (lane < 2u) reduce_sums[lane] += reduce_sums[lane + 2u];
+    barrier();
+    if (lane == 0u) outc.data[row] = reduce_sums[0] + reduce_sums[1];
+}

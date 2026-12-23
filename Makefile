@@ -1,30 +1,58 @@
 SHELL := /bin/bash
-CC ?= cc
+SOURCE_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+ENV_SH := $(SOURCE_ROOT)/scripts/project-env.sh
+RUN_ENV := source "$(ENV_SH)" >/dev/null && qwen4_init_paths && qwen4_prepare_paths
+
+CC ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s' "$$QWEN4_CC")
 AIPU_INCLUDE ?= $(firstword $(wildcard /usr/src/aipu-*/armchina-npu/include))
+# On hosts without system Vulkan headers, pass VULKAN_INCLUDE=/path/to/include.
+VULKAN_INCLUDE ?=
 HOST_IS_A720_SVE2 := $(shell grep -q '0xd81' /proc/cpuinfo 2>/dev/null && grep -qw 'sve2' /proc/cpuinfo 2>/dev/null && printf 1 || printf 0)
+HOST_IS_X86_64 := $(shell [ "$$(uname -m)" = x86_64 ] && printf 1 || printf 0)
 ifeq ($(HOST_IS_A720_SVE2),1)
 ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720' || printf '%s' '-march=native')
 else
 ARCH_CFLAGS ?= $(shell $(CC) -march=native -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=native' || ($(CC) -mcpu=native -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-mcpu=native' || printf ''))
 endif
 AIPU_INC_FLAG := $(shell [ -n "$(AIPU_INCLUDE)" ] && [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
+VULKAN_INC_FLAG = $(shell [ -n "$(VULKAN_INCLUDE)" ] && [ -d "$(VULKAN_INCLUDE)/vulkan" ] && printf '%s' "-I$(VULKAN_INCLUDE)")
 EXTRA_CFLAGS ?=
 CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
 LDLIBS := -lm -fopenmp -pthread
+ENABLE_XE ?= 0
+ifeq ($(ENABLE_XE),1)
+CPPFLAGS += -DQWEN4_HAVE_XE $(VULKAN_INC_FLAG)
+VULKAN_LIB ?= -l:libvulkan.so.1
+LDLIBS += $(VULKAN_LIB)
+endif
 
-ENV_SH := /home/me/llama-cpp/tools/local/env.sh
-RUN_ENV := if [ -f "$(ENV_SH)" ]; then source "$(ENV_SH)"; fi
-PROJECT_TMP_ROOT ?= $(shell $(RUN_ENV); printf '%s' "$${PROJECT_TMP_ROOT:-$${TMPDIR:-/tmp}}")
-BUILD ?= $(PROJECT_TMP_ROOT)/build/zhouyi-engine
+PROJECT_TMP_ROOT ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s' "$$PROJECT_TMP_ROOT")
+BUILD ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s' "$$QWEN4_BUILD_DIR")
+# Keep feature variants separate, including the final links.
+ifeq ($(ENABLE_XE),1)
+override BUILD := $(BUILD)-xe
+endif
 OBJDIR := $(BUILD)/obj
 
-MODEL_DIR ?= /home/me/models/Qwen4-35B-A3B-Q2_K-ggml-org
-SHARD1 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf
-SHARD2 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf
-SHARD3 := $(MODEL_DIR)/Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf
+CIX_CHECKPOINT := Qwen4-35B-A3B-Q2_K
+QWEN4_WORKSPACE_ROOT ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s' "$$QWEN4_WORKSPACE_ROOT")
+CIX_LOCAL_DIR := $(QWEN4_WORKSPACE_ROOT)/projects/models/$(CIX_CHECKPOINT)-ggml-org
+MODEL_DIR ?= $(firstword $(wildcard $(CIX_LOCAL_DIR)) $(HOME)/models/$(CIX_CHECKPOINT)-ggml-org)
+SHARD1 ?= $(MODEL_DIR)/$(CIX_CHECKPOINT)-00001-of-00003.gguf
+SHARD2 ?= $(MODEL_DIR)/$(CIX_CHECKPOINT)-00002-of-00003.gguf
+SHARD3 ?= $(MODEL_DIR)/$(CIX_CHECKPOINT)-00003-of-00003.gguf
+SHARDS ?= "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+MTP_MODEL ?= $(if $(wildcard $(MODEL_DIR)/mtp-Qwen4-35B-A3B-Q8_0.gguf),$(MODEL_DIR)/mtp-Qwen4-35B-A3B-Q8_0.gguf,$(HOME)/models/Qwen4-35B-A3B/mtp-Qwen4-35B-A3B-Q8_0.gguf)
+CIX_CPU_PORT ?= 9932
+CIX_CPU_CTX ?= 131072
 
-CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/gguf.c src/quant.c src/quant_sve.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c
-CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS))
+CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c
+QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o $(OBJDIR)/quant_x86.o $(OBJDIR)/quant_simd.o
+ifeq ($(ENABLE_XE),1)
+XE_OBJS := $(OBJDIR)/xe_backend.o
+QUANT_OBJS += $(XE_OBJS)
+endif
+CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS)) $(QUANT_OBJS)
 
 BINS := \
 	$(BUILD)/check_cpu \
@@ -35,14 +63,17 @@ BINS := \
 	$(BUILD)/npu_prefill_test \
 	$(BUILD)/engine_main \
 	$(BUILD)/engine_server
+ifeq ($(ENABLE_XE),1)
+BINS += $(BUILD)/xe_selftest
+endif
 
 all: $(BINS)
 
 $(OBJDIR)/%.o: src/%.c | $(OBJDIR)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 $(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 $(BUILD)/check_cpu: $(OBJDIR)/check_cpu.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -53,16 +84,19 @@ $(BUILD)/engine_main: $(OBJDIR)/engine_main.tool.o $(CORE_OBJS) | $(BUILD)
 $(BUILD)/engine_server: $(OBJDIR)/engine_server.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $^
+$(BUILD)/xe_selftest: $(OBJDIR)/xe_selftest.tool.o $(QUANT_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o | $(BUILD)
+$(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o $(XE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/zhouyi.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
-$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o | $(BUILD)
+$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) | $(BUILD)
@@ -71,15 +105,21 @@ $(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) | $(BU
 $(BUILD) $(OBJDIR):
 	mkdir -p $@
 
+paths:
+	@bash "$(ENV_SH)" paths
+
+validate-paths:
+	@bash "$(ENV_SH)" validate
+
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 check-offline: $(BUILD)/check_cpu $(BUILD)/engine_server
 	$(RUN_ENV); "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test
 
-# Offline 3-shard checkpoint validation (read-only mmap, NEVER opens /dev/aipu)
+# CPU-only validation of the original CIX three-shard checkpoint (read-only mmap).
 check-shards: $(BUILD)/check_cpu $(BUILD)/gguf_inspect
-	$(RUN_ENV); \
-		"$(BUILD)/gguf_inspect" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)" --layer 36 && \
-		"$(BUILD)/check_cpu" --shards "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+	$(RUN_ENV) && \
+		"$(BUILD)/gguf_inspect" $(SHARDS) --layer 36 && \
+		"$(BUILD)/check_cpu" --shards $(SHARDS)
 
 # Opt-in live hardware targets — run ONLY when authorized and service is confirmed inactive
 hw-m1: $(BUILD)/m1_devtest
@@ -90,14 +130,34 @@ hw-m2-replay: $(BUILD)/m2_replay
 	$(RUN_ENV); "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
 
 hw-prefill: $(BUILD)/npu_prefill_test
-	$(RUN_ENV); "$(BUILD)/npu_prefill_test" "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
+	$(RUN_ENV); "$(BUILD)/npu_prefill_test" $(SHARDS)
+
+# Live Intel Iris Xe zero-copy host-import + SPIR-V hardware check.
+ifeq ($(ENABLE_XE),1)
+hw-xe: $(BUILD)/xe_selftest
+	$(RUN_ENV); "$(BUILD)/xe_selftest" $(SHARDS)
+else
+hw-xe:
+	@echo 'Rebuild with ENABLE_XE=1 to run hw-xe' >&2; exit 2
+endif
 
 # Bun-only offline verification of vendored UI assets and license notices.
+BUN_BIN ?= $(shell command -v bun 2>/dev/null || printf '%s' '/var/opt/piclaw/releases/piclaw-4.0.10-linux-x64-baseline-03cae157/bun/bin/bun')
 check-webui:
-	bun tools/webui_notices.ts --check
+	$(RUN_ENV); "$(BUN_BIN)" tools/webui_notices.ts --check
 
 STAGE_DIR ?= $(HOME)/.local/lib/qwen4-zhouyi-engine
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
+
+# Foreground Sigma profile: CIX speculation settings without accelerator access.
+serve-cix-cpu: $(BUILD)/engine_server
+	@test -r "$(MTP_MODEL)" || { echo 'Set MTP_MODEL to the original CIX Q8_0 sidecar' >&2; exit 2; }
+	$(RUN_ENV) && exec env MALLOC_ARENA_MAX=2 "$(BUILD)/engine_server" \
+		--host 127.0.0.1 --port "$(CIX_CPU_PORT)" --ctx-size "$(CIX_CPU_CTX)" --cpu-only \
+		--mtp-model "$(MTP_MODEL)" --mtp-draft-max 2 --ngram-n 6 --ngram-m 127 \
+		--spec-type ngram-simple,draft-mtp $(SHARDS)
+
+.PHONY: serve-cix-cpu
 
 # Stage self-contained runtime (binaries + pinned q4m assets + Web UI) outside /tmp
 stage-runtime: $(BUILD)/engine_server $(BUILD)/engine_main
@@ -128,4 +188,24 @@ clean:
 
 -include $(OBJDIR)/*.d
 
-.PHONY: all check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill stage-runtime install-service clean
+.PHONY: all paths validate-paths check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill hw-xe stage-runtime install-service clean
+
+# Test-only oracle. Use a pinned llama.cpp build with generic GGML dot symbols.
+$(BUILD)/check_cix_quant: $(OBJDIR)/check_cix_quant.tool.o $(QUANT_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS) -ldl
+
+check-cix-quant: $(BUILD)/check_cix_quant
+	@test -n "$(GGML_CPU_SO)" || { echo 'Set GGML_CPU_SO to a pinned libggml-cpu.so' >&2; exit 2; }
+	$(RUN_ENV) && "$(BUILD)/check_cix_quant" "$(GGML_CPU_SO)" $(SHARDS)
+
+.PHONY: check-cix-quant
+
+ifeq ($(ENABLE_XE),1)
+$(BUILD)/check_xe_safety: $(OBJDIR)/check_xe_safety.tool.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+check-xe-fallback: $(BUILD)/check_xe_safety $(BUILD)/xe_selftest
+	$(RUN_ENV) && "$(BUILD)/check_xe_safety" && \
+		VK_DRIVER_FILES=/nonexistent VK_ICD_FILENAMES=/nonexistent "$(BUILD)/xe_selftest" --fallback $(SHARDS)
+endif
+.PHONY: check-xe-fallback

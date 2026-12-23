@@ -19,9 +19,10 @@ contents of `webui/` or the pinned NPU binaries.
   and `tools/m2_replay.c`. Full notice:
   [`licenses/tinygrad-MIT.txt`](licenses/tinygrad-MIT.txt).
 - **Arm China Zhouyi driver UAPI**: `src/zhouyi.h` includes the externally
-  installed `armchina_aipu.h` from the target's DKMS driver. That header and
-  the driver are not vendored here and are not relicensed by this project.
-  Building requires the applicable driver development headers.
+  installed `armchina_aipu.h` from the target's DKMS driver when available.
+  That header and the driver are not vendored here and are not relicensed by
+  this project. Live Zhouyi support requires the driver development headers;
+  the fallback declarations in `src/zhouyi.h` are for offline tests.
 
 These are source/pattern attributions, not claims that either upstream project
 endorses this engine. No upstream runtime library is linked merely by virtue

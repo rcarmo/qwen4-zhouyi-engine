@@ -1,4 +1,8 @@
 #include "quant.h"
+#include "quant_simd.h"
+#if defined(QWEN4_HAVE_XE)
+#include "xe_backend.h"
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -556,9 +560,18 @@ void q8_0_quant_row(const float *arow, uint8_t *qrow, size_t K) {
 
 int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
                          size_t M, size_t N, size_t K) {
-    if (!aq || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
-    if (M > SIZE_MAX / N) return -1;
+    if (!aq || !B_q8 || !C || M == 0 || N == 0 || K == 0 || K % 32 || M > SIZE_MAX / sizeof(float) / N ||
+        K/32 > SIZE_MAX/34 || M > SIZE_MAX/(K/32*34) || N > SIZE_MAX/(K/32*34)) return -1;
+#if defined(QWEN4_HAVE_XE)
+    if (qwen4_xe_global_q8_0_prequant(aq, B_q8, C, M, N, K) == 0) return 0;
+#endif
+    return matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
+}
 
+int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                            size_t M, size_t N, size_t K) {
+    if (!aq || !B_q8 || !C || M == 0 || N == 0 || K == 0 || K % 32 || M > SIZE_MAX / sizeof(float) / N ||
+        K/32 > SIZE_MAX/34 || M > SIZE_MAX/(K/32*34) || N > SIZE_MAX/(K/32*34)) return -1;
     size_t nb = K / 32;
     size_t row_bytes = nb * 34;
     size_t tail = 0;
@@ -601,10 +614,19 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
         tail = pairs * 2;
     }
 #endif
+#if defined(__x86_64__)
+    qwen4_quant_dot dot = qwen4_x86_get_kernels()->q8;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
+#endif
+#endif
     for (size_t nt = tail; nt < N; nt++) {
         const uint8_t *brow = B_q8 + nt * row_bytes;
         for (size_t m = 0; m < M; m++) {
             const uint8_t *arow = aq + m * row_bytes;
+#if defined(__x86_64__)
+            if (dot) { C[m*N+nt] = dot(arow, brow, nb); continue; }
+#endif
             float sum = 0.0f;
             for (size_t b = 0; b < nb; b++) {
                 const uint8_t *ab = arow + b * 34;
@@ -849,7 +871,7 @@ void q8k_quant_row(const float *x, uint8_t *out, size_t K) {
         int8_t *qs = (int8_t *) (blk + 4);
         int16_t *bsums = (int16_t *) (blk + 260);
         for (int j = 0; j < 256; j++) {
-            int q = (int) roundf(iscale * in[j]);
+            int q = (int) nearbyintf(iscale * in[j]);
             if (q > 127) q = 127;
             if (q < -128) q = -128;
             qs[j] = (int8_t) q;
@@ -865,6 +887,10 @@ void q8k_quant_row(const float *x, uint8_t *out, size_t K) {
 static float q2k_q8k_dot(const uint8_t *q2, const uint8_t *q8, size_t blocks) {
 #ifdef __ARM_FEATURE_SVE
     if (svcntb() == 16) return q2k_q8k_dot_sve128(q2, q8, blocks);
+#endif
+#if defined(__x86_64__)
+    qwen4_quant_dot dot = qwen4_x86_get_kernels()->q2k;
+    if (dot) return dot(q2, q8, blocks);
 #endif
     double sumf = 0.0;
     for (size_t ib = 0; ib < blocks; ib++) {
@@ -901,6 +927,10 @@ static float q2k_q8k_dot(const uint8_t *q2, const uint8_t *q8, size_t blocks) {
 static float q4k_q8k_dot(const uint8_t *q4, const uint8_t *q8, size_t blocks) {
 #ifdef __ARM_FEATURE_SVE
     if (svcntb() == 16) return q4k_q8k_dot_sve128(q4, q8, blocks);
+#endif
+#if defined(__x86_64__)
+    qwen4_quant_dot dot = qwen4_x86_get_kernels()->q4k;
+    if (dot) return dot(q4, q8, blocks);
 #endif
     double sums[8] = {0};
     double sub = 0.0;
@@ -1338,6 +1368,9 @@ int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C,
     if (abf != stack_buf) free(abf);
     return 0;
 #else
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
+#endif
     for (size_t n = 0; n < N; n++) {
         const uint16_t *brow = B_bf16 + n * K;
         for (size_t m = 0; m < M; m++) {

@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "xe_backend.h"
 #include "engine.h"
 #include "gguf.h"
 #include "hw_caps.h"
@@ -51,9 +52,9 @@ static double cpu_ms(void) {
     return (double) ts.tv_sec * 1000.0 + (double) ts.tv_nsec * 1e-6;
 }
 
-static int check_model(const char *const paths[3]) {
+static int check_model(const char *const *paths, int npaths) {
     gguf_model_set set;
-    if (gguf_set_open(&set, paths, 3) != 0) {
+    if (gguf_set_open(&set, paths, npaths) != 0) {
         fprintf(stderr, "engine_main: failed to open GGUF shards\n");
         return 1;
     }
@@ -85,14 +86,14 @@ typedef struct {
 } cli_spec_opts;
 
 static int generate_speculative(const char *prompt, int max_tokens,
-                                const char *const paths[3], int use_npu,
+                                const char *const *paths, int npaths, int use_npu,
                                 const cli_spec_opts *sopts) {
     if (!prompt || max_tokens == 0 || !sopts) {
         fprintf(stderr, "engine_main: invalid prompt or --max-tokens\n");
         return 2;
     }
     gguf_model_set set;
-    if (gguf_set_open(&set, paths, 3) != 0) {
+    if (gguf_set_open(&set, paths, npaths) != 0) {
         fprintf(stderr, "engine_main: failed to open GGUF shards\n");
         return 1;
     }
@@ -335,13 +336,14 @@ static char *read_prompt_file(const char *path) {
     return buf;
 }
 
-static int generate(const char *prompt, int max_tokens, const char *const paths[3], int use_npu) {
+static int generate(const char *prompt, int max_tokens,
+                    const char *const *paths, int npaths, int use_npu) {
     if (!prompt || max_tokens == 0) {
         fprintf(stderr, "engine_main: invalid prompt or --max-tokens\n");
         return 2;
     }
     gguf_model_set set;
-    if (gguf_set_open(&set, paths, 3) != 0) {
+    if (gguf_set_open(&set, paths, npaths) != 0) {
         fprintf(stderr, "engine_main: failed to open GGUF shards\n");
         return 1;
     }
@@ -492,17 +494,16 @@ static int generate(const char *prompt, int max_tokens, const char *const paths[
 int main(int argc, char **argv) {
     qwen4_setup_omp_topology(argv, "300000");
 
-    int use_npu = (getenv("QWEN4_NO_NPU") == NULL);
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) use_npu = 0;
-        else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
-    }
+    int use_npu = 0, use_xe = 0, cpu_only = 0;
     if (pin_perf_cores() != 0) {
         fprintf(stderr, "warning: could not pin performance CPUs: %s\n", strerror(errno));
     }
-    if (argc == 5 && strcmp(argv[1], "--check-model") == 0) {
-        const char *paths[3] = {argv[2], argv[3], argv[4]};
-        return check_model(paths);
+    if (argc >= 4 && strcmp(argv[1], "--check-model") == 0) {
+        if (argc - 2 > GGUF_MAX_SHARDS) {
+            fprintf(stderr, "engine_main: too many --check-model shards (max %d)\n", GGUF_MAX_SHARDS);
+            return 2;
+        }
+        return check_model((const char *const *) &argv[2], argc - 2);
     }
 
     const char *prompt = NULL;
@@ -520,7 +521,7 @@ int main(int argc, char **argv) {
         .mtp_draft_max  = 2,
         .repeat_warm    = 0,
     };
-    const char *paths[3] = {NULL, NULL, NULL};
+    const char *paths[GGUF_MAX_SHARDS] = {0};
     int npaths = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
@@ -555,8 +556,12 @@ int main(int argc, char **argv) {
             use_spec_cli = 1;
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
-        } else if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) {
+        } else if (strcmp(argv[i], "--xe") == 0) {
+            use_xe = 1;
+        } else if (strcmp(argv[i], "--no-npu") == 0) {
             use_npu = 0;
+        } else if (strcmp(argv[i], "--cpu-only") == 0) {
+            cpu_only = 1;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             char *end = NULL;
             errno = 0;
@@ -569,10 +574,10 @@ int main(int argc, char **argv) {
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
             return 2;
-        } else if (npaths < 3) {
+        } else if (npaths < GGUF_MAX_SHARDS) {
             paths[npaths++] = argv[i];
         } else {
-            fprintf(stderr, "too many shard paths\n");
+            fprintf(stderr, "too many shard paths (max %d)\n", GGUF_MAX_SHARDS);
             return 2;
         }
     }
@@ -584,10 +589,14 @@ int main(int argc, char **argv) {
         }
         prompt = owned_prompt;
     }
-    if (prompt && npaths == 3) {
+    if (prompt && npaths >= 1) {
+        if (cpu_only) use_npu = use_xe = 0;
+        if (getenv("QWEN4_NO_NPU")) use_npu = 0;
+        if (use_xe && qwen4_xe_enable() != 0)
+            fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
         int rc = use_spec_cli
-               ? generate_speculative(prompt, max_tokens, paths, use_npu, &sopts)
-               : generate(prompt, max_tokens, paths, use_npu);
+               ? generate_speculative(prompt, max_tokens, paths, npaths, use_npu, &sopts)
+               : generate(prompt, max_tokens, paths, npaths, use_npu);
         free(owned_prompt);
         return rc;
     }
@@ -596,7 +605,7 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "usage:\n"
             "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
-            "  %s --prompt \"text\" [--max-tokens N] [--npu] [--mtp-model <mtp.gguf>] [--spec-type ngram-simple,draft-mtp] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+            "  %s --prompt \"text\" [--max-tokens N] [--npu | --xe | --cpu-only] [--mtp-model <mtp.gguf>] [--spec-type ngram-simple,draft-mtp] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
             argv[0], argv[0]);
     return 2;
 }

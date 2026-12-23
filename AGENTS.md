@@ -63,10 +63,11 @@ with zero runtime Python, tinygrad, or llama.cpp dependencies.
 
 ## Constraints
 
-- Repo scratch/build policy applies: source `/home/me/llama-cpp/tools/local/env.sh`
-  (which invokes `tools/local/project-tmp.sh`) before any child tool; all build
-  and test outputs must stay under `$PROJECT_TMP_ROOT` — never create build
-  trees inside `/home/me/llama-cpp` or this folder.
+- Run builds and tests through `bash scripts/project-env.sh make` or
+  `bash scripts/project-env.sh exec`. Keep build outputs, caches and scratch
+  under the actual workspace's `tmp/qwen4-zhouyi-engine/{build,cache,runs}/`.
+  Use `paths` and `validate-paths` to inspect and verify this layout. Do not
+  use system temporary directories or change existing runtime state.
 - Do not unload the `aipu` driver with a job outstanding; do not retry a
   timed-out kernel job; never unmap or `FREE_BUF` memory owned by an unresolved
   job. Quarantine `/dev/aipu` and fall back to CPU on any device error.

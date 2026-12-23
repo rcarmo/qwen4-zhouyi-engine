@@ -138,6 +138,17 @@ static const void *require_hc_matrix(const gguf_model_set *set, const char *name
     return gguf_tensor_ptr(shard, t);
 }
 
+static const void *require_linear_any(const gguf_model_set *set, const char *name,
+                                      uint32_t ndim, const uint64_t *dims,
+                                      uint32_t *out_type) {
+    const gguf_file *shard = NULL;
+    const gguf_tensor_info *t = gguf_set_find_tensor(set, name, &shard);
+    if (!t || !shard || t->ndim != ndim || !ggml_is_supported_linear_type(t->type)) return NULL;
+    for (uint32_t d = 0; d < ndim; d++) if (t->dims[d] != dims[d]) return NULL;
+    if (out_type) *out_type = t->type;
+    return gguf_tensor_ptr(shard, t);
+}
+
 static const float *require_hc_norm(const gguf_model_set *set, const char *name) {
     const gguf_file *shard = NULL;
     const gguf_tensor_info *t = gguf_set_find_tensor(set, name, &shard);
@@ -579,9 +590,12 @@ int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
 
     const gguf_file *shard = NULL;
     const gguf_tensor_info *table = gguf_set_find_tensor(set, "per_layer_token_embd.weight", &shard);
-    if (!table || !shard || table->type != GGML_T_IQ4_NL || table->ndim != 2 ||
-        table->dims[0] != (uint64_t) ctx->head_dim) return -1;
+    if (!table || !shard || table->ndim != 2 ||
+        table->dims[0] != (uint64_t) ctx->head_dim ||
+        ggml_weight_row_bytes(table->type, (size_t) ctx->head_dim) == 0) return -1;
     ctx->table_iq4nl = gguf_tensor_ptr(shard, table);
+    ctx->table_type = table->type;
+    ctx->table_row_bytes = ggml_weight_row_bytes(table->type, (size_t) ctx->head_dim);
     ctx->table_rows = (size_t) table->dims[1];
 
     const uint64_t key_dims[2] = {2048, QWEN4_HC_DIM};
@@ -590,9 +604,9 @@ int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
     const uint64_t conv_dims[2] = {4, QWEN4_HC_DIM};
 
     snprintf(name, sizeof(name), "blk.%d.ple_key.weight", block_idx);
-    ctx->ple_key = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, key_dims, NULL);
+    ctx->ple_key = require_linear_any(set, name, 2, key_dims, &ctx->ple_key_type);
     snprintf(name, sizeof(name), "blk.%d.ple_value.weight", block_idx);
-    ctx->ple_value = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, val_dims, NULL);
+    ctx->ple_value = require_linear_any(set, name, 2, val_dims, &ctx->ple_value_type);
     snprintf(name, sizeof(name), "blk.%d.ple_norm_key.weight", block_idx);
     ctx->norm_key = gguf_set_require_tensor(set, name, GGML_T_F32, 1, norm_dims, NULL);
     snprintf(name, sizeof(name), "blk.%d.ple_norm_query.weight", block_idx);
@@ -674,7 +688,7 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) conv_state;
     float query[QWEN4_HC_DIM], gated_value[QWEN4_HC_DIM];
     float normalized[QWEN4_HC_DIM], conv_out[QWEN4_HC_DIM];
-    const size_t ple_row_bytes = (QWEN4_INDEXER_DIM / 32u) * 18u;
+    const size_t ple_row_bytes = ctx->table_row_bytes;
 
     /* Fast path for single-token decode (zero heap allocation). */
     if (n_tokens == 1) {
@@ -714,14 +728,16 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
                         return -1;
                     uint64_t row = (mixed % vocab) + offset;
                     const uint8_t *src = (const uint8_t *) ctx->table_iq4nl + (size_t) row * ple_row_bytes;
-                    if (iq4_nl_dequant_row(src, emb + head * ctx->head_dim, (size_t) ctx->head_dim) != 0)
+                    if (ggml_dequant_row_f32(ctx->table_type, src,
+                                             emb + head * ctx->head_dim,
+                                             (size_t) ctx->head_dim) != 0)
                         return -1;
                 }
             }
-            if (matmul_q8_0_f32(emb, (const uint8_t *) ctx->ple_key, key_local,
-                                1, QWEN4_HC_DIM, 2048) != 0 ||
-                matmul_q8_0_f32(emb, (const uint8_t *) ctx->ple_value, val_local,
-                                1, QWEN4_N_EMBD, 2048) != 0) return -1;
+            if (matmul_any_f32(emb, ctx->ple_key, ctx->ple_key_type, key_local,
+                               1, QWEN4_HC_DIM, 2048) != 0 ||
+                matmul_any_f32(emb, ctx->ple_value, ctx->ple_value_type, val_local,
+                               1, QWEN4_N_EMBD, 2048) != 0) return -1;
             for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
                 rms_norm_inplace(key_local + (size_t) s * QWEN4_N_EMBD,
                                  ctx->norm_key + (size_t) s * QWEN4_N_EMBD,
@@ -842,8 +858,9 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
                         goto batch_out;
                     uint64_t row = (mixed % vocab) + offset;
                     const uint8_t *src = (const uint8_t *) ctx->table_iq4nl + (size_t) row * ple_row_bytes;
-                    if (iq4_nl_dequant_row(src, emb_heads + head * ctx->head_dim,
-                                           (size_t) ctx->head_dim) != 0)
+                    if (ggml_dequant_row_f32(ctx->table_type, src,
+                                             emb_heads + head * ctx->head_dim,
+                                             (size_t) ctx->head_dim) != 0)
                         goto batch_out;
                 }
             }
@@ -855,10 +872,10 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
         float *miss_keys = malloc(n_miss * QWEN4_HC_DIM * sizeof(float));
         float *miss_vals = malloc(n_miss * QWEN4_N_EMBD * sizeof(float));
         if (!miss_keys || !miss_vals) { free(miss_keys); free(miss_vals); goto batch_out; }
-        if (matmul_q8_0_f32(miss_emb, (const uint8_t *) ctx->ple_key, miss_keys,
-                            n_miss, QWEN4_HC_DIM, 2048) != 0 ||
-            matmul_q8_0_f32(miss_emb, (const uint8_t *) ctx->ple_value, miss_vals,
-                            n_miss, QWEN4_N_EMBD, 2048) != 0) {
+        if (matmul_any_f32(miss_emb, ctx->ple_key, ctx->ple_key_type, miss_keys,
+                           n_miss, QWEN4_HC_DIM, 2048) != 0 ||
+            matmul_any_f32(miss_emb, ctx->ple_value, ctx->ple_value_type, miss_vals,
+                           n_miss, QWEN4_N_EMBD, 2048) != 0) {
             free(miss_keys); free(miss_vals);
             goto batch_out;
         }
@@ -1033,7 +1050,7 @@ int ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_e
     char name[64];
 
     snprintf(name, sizeof(name), "blk.%d.attn_qkv_gate.weight", block_idx);
-    ctx->qkv_gate_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, qkvz_dims, NULL);
+    ctx->qkv_gate_weight = require_linear_any(set, name, 2, qkvz_dims, &ctx->qkv_gate_type);
     snprintf(name, sizeof(name), "blk.%d.ssm_conv1d.weight", block_idx);
     ctx->conv1d_weight = gguf_set_require_tensor(set, name, GGML_T_F32, 2, conv_dims, NULL);
     snprintf(name, sizeof(name), "blk.%d.ssm_a", block_idx);
@@ -1045,7 +1062,7 @@ int ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_e
     snprintf(name, sizeof(name), "blk.%d.ssm_norm.weight", block_idx);
     ctx->norm_weight = gguf_set_require_tensor(set, name, GGML_T_F32, 1, norm_dims, NULL);
     snprintf(name, sizeof(name), "blk.%d.ssm_out.weight", block_idx);
-    ctx->out_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, out_dims, NULL);
+    ctx->out_weight = require_linear_any(set, name, 2, out_dims, &ctx->out_type);
 
     return (ctx->qkv_gate_weight && ctx->conv1d_weight && ctx->ssm_a &&
             ctx->beta_alpha_weight && ctx->dt_bias && ctx->norm_weight && ctx->out_weight) ? 0 : -1;
@@ -1117,7 +1134,8 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
         return -1;
     }
     int rc = -1;
-    const int use_npu_ssm = (ctx->npu != NULL && ctx->npu->ready &&
+    const int use_npu_ssm = (ctx->qkv_gate_type == GGML_T_Q8_0 &&
+                             ctx->npu != NULL && ctx->npu->ready &&
                              ctx->block_idx >= 0 && ctx->block_idx < 40 &&
                              seq_len >= (int) NPU_DENSE_MIN_ROWS);
     size_t npu_rows = 0;
@@ -1144,15 +1162,15 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
     int cpu_tail_rc = 0;
     if ((size_t) seq_len > npu_rows) {
         size_t tail_m = (size_t) seq_len - npu_rows;
-        cpu_tail_rc = matmul_q8_0_f32(input + npu_rows * 2048u,
-                                      (const uint8_t *) ctx->qkv_gate_weight,
-                                      qkvz + npu_rows * 12288u,
-                                      tail_m, 12288u, 2048u);
+        cpu_tail_rc = matmul_any_f32(input + npu_rows * 2048u,
+                                     ctx->qkv_gate_weight, ctx->qkv_gate_type,
+                                     qkvz + npu_rows * 12288u,
+                                     tail_m, 12288u, 2048u);
     }
     if (npu_qkv_pending) {
         if (npu_wait_async(ctx->npu) != 0) {
-            if (matmul_q8_0_f32(input, (const uint8_t *) ctx->qkv_gate_weight, qkvz,
-                                npu_rows, 12288u, 2048u) != 0) goto out;
+            if (matmul_any_f32(input, ctx->qkv_gate_weight, ctx->qkv_gate_type,
+                               qkvz, npu_rows, 12288u, 2048u) != 0) goto out;
         }
     }
     if (ba_rc != 0 || cpu_tail_rc != 0) goto out;
@@ -1365,6 +1383,9 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
                     const float *s1 = s_prev + (size_t)(j + 1) * 128u;
                     const float *s2 = s_prev + (size_t)(j + 2) * 128u;
                     const float *s3 = s_prev + (size_t)(j + 3) * 128u;
+#if !defined(__aarch64__)
+                    (void) s0; (void) s1; (void) s2; (void) s3;
+#endif
                     int b = 0;
 #if defined(__aarch64__)
                     for (; b + 3 < B; b += 4) {
@@ -1457,6 +1478,9 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
                     const float *s1 = s_prev + (size_t)(j + 1) * 128u;
                     const float *s2 = s_prev + (size_t)(j + 2) * 128u;
                     const float *s3 = s_prev + (size_t)(j + 3) * 128u;
+#if !defined(__aarch64__)
+                    (void) s0; (void) s1; (void) s2; (void) s3;
+#endif
                     int b = 0;
 #if defined(__aarch64__)
                     for (; b + 3 < B; b += 4) {
@@ -1701,9 +1725,12 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
         ctx->verify_len = need;
     }
 
-    if (run_coop_out_q8_0(ctx->npu, use_npu_ssm, ctx->block_idx * 2 + 1,
-                          core, (const uint8_t *) ctx->out_weight,
-                          output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+    if (ctx->out_type == GGML_T_Q8_0) {
+        if (run_coop_out_q8_0(ctx->npu, use_npu_ssm, ctx->block_idx * 2 + 1,
+                              core, (const uint8_t *) ctx->out_weight,
+                              output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+    } else if (matmul_any_f32(core, ctx->out_weight, ctx->out_type, output,
+                              (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
     rc = 0;
 out:
     if (qkvz  != qkvz_stack)  free(qkvz);
@@ -1832,17 +1859,17 @@ int attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx,
     char name[64];
 
     snprintf(name, sizeof(name), "blk.%d.attn_q.weight", block_idx);
-    ctx->q_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, q_dims, NULL);
+    ctx->q_weight = require_linear_any(set, name, 2, q_dims, &ctx->q_type);
     snprintf(name, sizeof(name), "blk.%d.attn_k.weight", block_idx);
-    ctx->k_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, kv_dims, NULL);
+    ctx->k_weight = require_linear_any(set, name, 2, kv_dims, &ctx->k_type);
     snprintf(name, sizeof(name), "blk.%d.attn_v.weight", block_idx);
-    ctx->v_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, kv_dims, NULL);
+    ctx->v_weight = require_linear_any(set, name, 2, kv_dims, &ctx->v_type);
     snprintf(name, sizeof(name), "blk.%d.attn_q_norm.weight", block_idx);
     ctx->q_norm = gguf_set_require_tensor(set, name, GGML_T_F32, 1, nm_dims, NULL);
     snprintf(name, sizeof(name), "blk.%d.attn_k_norm.weight", block_idx);
     ctx->k_norm = gguf_set_require_tensor(set, name, GGML_T_F32, 1, nm_dims, NULL);
     snprintf(name, sizeof(name), "blk.%d.attn_output.weight", block_idx);
-    ctx->output_weight = gguf_set_require_tensor(set, name, GGML_T_Q8_0, 2, wo_dims, NULL);
+    ctx->output_weight = require_linear_any(set, name, 2, wo_dims, &ctx->output_type);
 
     const uint64_t iq_dims[2] = {2048, 512};
     const uint64_t ik_dims[2] = {2048, 128};
@@ -2254,10 +2281,10 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
     }
 
     int rc = 0;
-    if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->k_weight, knew,
-                             (size_t) seq_len, kn, 2048u) != 0 ||
-        matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->v_weight, vnew,
-                             (size_t) seq_len, kn, 2048u) != 0 ||
+    if (matmul_any_f32(input, ctx->k_weight, ctx->k_type, knew,
+                       (size_t) seq_len, kn, 2048u) != 0 ||
+        matmul_any_f32(input, ctx->v_weight, ctx->v_type, vnew,
+                       (size_t) seq_len, kn, 2048u) != 0 ||
         matmul_bf16_f32(input, (const uint16_t *) ctx->idx_k_proj, ik,
                         (size_t) seq_len, QWEN4_INDEXER_DIM, 2048u) != 0) {
         rc = -1;
@@ -2325,7 +2352,8 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
     float *attnflat = ctx->scratch_attnflat;
     int rc = -1;
 
-    const int use_npu_qsa = (ctx->npu != NULL && ctx->npu->ready &&
+    const int use_npu_qsa = (ctx->q_type == GGML_T_Q8_0 &&
+                             ctx->npu != NULL && ctx->npu->ready &&
                              ctx->block_idx >= 0 && ctx->block_idx <= 40 &&
                              seq_len >= (int) NPU_DENSE_MIN_ROWS);
     size_t npu_q_rows = 0;
@@ -2359,10 +2387,10 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
 
     /* Cooperative NPU + CPU execution: Zhouyi NPU runs Q[0..npu_q_rows) while CPU runs K/V/Indexer + Q[npu_q_rows..seq_len)! */
     int kv_rc = 0;
-    if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->k_weight, knew,
-                             (size_t) seq_len, kn, 2048) != 0 ||
-        matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->v_weight, vnew,
-                             (size_t) seq_len, kn, 2048) != 0 ||
+    if (matmul_any_f32(input, ctx->k_weight, ctx->k_type, knew,
+                       (size_t) seq_len, kn, 2048) != 0 ||
+        matmul_any_f32(input, ctx->v_weight, ctx->v_type, vnew,
+                       (size_t) seq_len, kn, 2048) != 0 ||
         matmul_bf16_f32(input, (const uint16_t *) ctx->idx_q_proj, iq,
                         (size_t) seq_len, iqn, 2048) != 0 ||
         matmul_bf16_f32(input, (const uint16_t *) ctx->idx_k_proj, ik,
@@ -2370,17 +2398,17 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
         kv_rc = -1;
     }
     if ((size_t) seq_len > npu_q_rows) {
-        if (matmul_q8_0_prequant(in_q8 + npu_q_rows * in_q8_row,
-                                 (const uint8_t *) ctx->q_weight,
-                                 qfull + npu_q_rows * qn,
-                                 (size_t) seq_len - npu_q_rows, qn, 2048) != 0) {
+        if (matmul_any_f32(input + npu_q_rows * 2048u,
+                           ctx->q_weight, ctx->q_type,
+                           qfull + npu_q_rows * qn,
+                           (size_t) seq_len - npu_q_rows, qn, 2048) != 0) {
             kv_rc = -1;
         }
     }
     if (npu_q_pending) {
         if (npu_wait_async(ctx->npu) != 0) {
-            if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->q_weight, qfull,
-                                     npu_q_rows, qn, 2048) != 0) kv_rc = -1;
+            if (matmul_any_f32(input, ctx->q_weight, ctx->q_type, qfull,
+                               npu_q_rows, qn, 2048) != 0) kv_rc = -1;
         }
     }
     if (in_q8 != in_q8_stack) free(in_q8);
@@ -2735,9 +2763,12 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
     }
     if (attn_fail) goto out;
 
-    if (run_coop_out_q8_0(ctx->npu, use_npu_qsa, ctx->block_idx * 2 + 1,
-                          attnflat, (const uint8_t *) ctx->output_weight,
-                          output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+    if (ctx->output_type == GGML_T_Q8_0) {
+        if (run_coop_out_q8_0(ctx->npu, use_npu_qsa, ctx->block_idx * 2 + 1,
+                              attnflat, (const uint8_t *) ctx->output_weight,
+                              output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+    } else if (matmul_any_f32(attnflat, ctx->output_weight, ctx->output_type,
+                              output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
     rc = 0;
 out:
     return rc;
@@ -3090,15 +3121,11 @@ static int validate_expert_request(int block_idx, int expert_id, int component,
                                    size_t *out_blocks, size_t *out_elems) {
     if (block_idx < 0 || block_idx >= QWEN4_N_BLOCKS) return -1;
     if (expert_id < 0 || expert_id >= QWEN4_N_EXPERTS) return -1;
-    if (component == EXPERT_COMP_GATE || component == EXPERT_COMP_UP) {
-        if (tensor_type != GGML_T_Q2_K || source_size == 0 || (source_size % 84) != 0) return -1;
-        *out_blocks = source_size / 84;
-    } else if (component == EXPERT_COMP_DOWN) {
-        if (tensor_type != GGML_T_Q4_K || source_size == 0 || (source_size % 144) != 0) return -1;
-        *out_blocks = source_size / 144;
-    } else {
-        return -1;
-    }
+    if (component < EXPERT_COMP_GATE || component > EXPERT_COMP_DOWN || source_size == 0) return -1;
+    if (!ggml_is_q8k_type(tensor_type)) return -1;
+    size_t one_block = ggml_weight_row_bytes(tensor_type, 256u);
+    if (one_block == 0 || (source_size % one_block) != 0) return -1;
+    *out_blocks = source_size / one_block;
     if (*out_blocks > SIZE_MAX / (256 * sizeof(float))) return -1;
     *out_elems = (*out_blocks) * 256;
     return 0;
@@ -3188,10 +3215,7 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     float *buf = malloc(need_bytes);
     if (!buf) return NULL;
 
-    int64_t got = (tensor_type == GGML_T_Q2_K)
-                      ? q2k_dequant_to_f32(source_data, (int64_t) n_blocks, buf)
-                      : q4k_dequant_to_f32(source_data, (int64_t) n_blocks, buf);
-    if (got != (int64_t) n_blocks) {
+    if (ggml_dequant_row_f32(tensor_type, source_data, buf, n_elems) != 0) {
         free(buf);
         return NULL;
     }

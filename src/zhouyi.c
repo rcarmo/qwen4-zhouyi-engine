@@ -67,6 +67,9 @@ int zhouyi_open_with_ops(zhouyi_dev *dev, const char *path, const zhouyi_ops *op
     }
     memset(dev, 0, sizeof(*dev));
     dev->ops = ops ? ops : &DEFAULT_OPS;
+#ifndef QWEN4_REAL_AIPU_UAPI
+    if (!ops || ops == &DEFAULT_OPS) { dev->fd = -1; errno = ENOSYS; return -1; }
+#endif
     dev->next_job_id = 0x4660000ULL;
     dev->fd = dev->ops->open_fn(path, O_RDWR | O_CLOEXEC);
     if (dev->fd < 0) return -1;

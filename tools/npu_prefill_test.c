@@ -58,7 +58,10 @@ int main(int argc, char **argv) {
 
     const void *vg = NULL, *vu = NULL, *vd = NULL;
     size_t gs = 0, us = 0, ds = 0;
-    if (layer_load_experts_set(&set, 0, &vg, &gs, &vu, &us, &vd, &ds) != 0) {
+    uint32_t gt, ut, dt;
+    if (layer_load_experts_set_ex(&set, 0, &vg, &gs, &gt, &vu, &us, &ut, &vd, &ds, &dt) != 0 ||
+        gt != GGML_T_Q2_K || ut != GGML_T_Q2_K || dt != GGML_T_Q4_K) {
+        fprintf(stderr, "hw-prefill requires Q2_K/Q2_K/Q4_K routed experts\n");
         gguf_set_close(&set); return 1;
     }
 
