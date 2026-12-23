@@ -231,6 +231,20 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
 #endif
     }
 
+#if defined(QWEN4_HAVE_XE)
+    if (qwen4_xe_is_enabled() && ctx->output_type == GGML_T_Q8_0 && ctx->output_weight) {
+        const uint8_t *h_src = ctx->output_weight;
+        const size_t   h_len = (size_t) ctx->vocab_size * (QWEN4_N_EMBD / 32u) * 34u;
+        const uint8_t *h_out = NULL;
+        if (qwen4_xe_setup_dense_spans(1u, &h_src, &h_len, &h_out) == 0 && h_out) {
+            ctx->output_weight = h_out;
+#if defined(__linux__)
+            xe_drop_gguf_span(set, h_src, h_len);
+#endif
+        }
+    }
+#endif
+
     size_t ctx_cap = QWEN4_DEFAULT_CONTEXT;
     {
         const char *env_ctx = getenv("QWEN4_CTX_SIZE");
@@ -485,6 +499,9 @@ static int engine_ensure_pass_ws(forward_pass_ctx *ctx, size_t T, size_t logit_r
         if (i) ctx->ws_inject  = i;
         if (b) ctx->ws_blk_out = b;
         if (!s || !m || !i || !b) return -1;
+        qwen4_advise_huge(s, cap * QWEN4_HC_DIM * sizeof(float));
+        qwen4_advise_huge(m, cap * QWEN4_N_EMBD * sizeof(float));
+        qwen4_advise_huge(b, cap * QWEN4_N_EMBD * sizeof(float));
         ctx->ws_seq_cap = cap;
     }
     if (logit_rows > ctx->ws_logit_cap) {
@@ -540,6 +557,9 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     if (!sc || !sid || !sw || !sho || !npa || !aq || !aa || !acq || !at || !as || !aeo || !ntl) {
         return -1;
     }
+    qwen4_advise_huge(aa,  total_assign * QWEN4_FFN_EXP * sizeof(float));
+    qwen4_advise_huge(acq, total_assign * q8k_act_row);
+    qwen4_advise_huge(aeo, total_assign * QWEN4_N_EMBD * sizeof(float));
     ctx->moe_ws_cap = cap;
     return 0;
 }
@@ -802,7 +822,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (n_rows >= 5u && qwen4_xe_is_enabled() && !ctx->npu_prefill &&
         blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 128u;
+        size_t xe_min_rows = 384u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);
@@ -992,7 +1012,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (qwen4_xe_is_enabled() && !ctx->npu_prefill &&
         blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 128u;
+        size_t xe_min_rows = 384u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);
@@ -1406,6 +1426,29 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     return 0;
 }
 
+#if defined(QWEN4_HAVE_XE)
+typedef struct {
+    const float   *a_f32;
+    const uint8_t *b_q8;
+    float         *c;
+    float         *cpu_vals;
+    int           *cpu_ids;
+    size_t         m, n, k, col_beg;
+} xe_head_cpu_job;
+
+static int xe_head_argmax_cb(void *opaque) {
+    xe_head_cpu_job *j = (xe_head_cpu_job *) opaque;
+    return matmul_q8_0_argmax_cols_cpu(j->a_f32, j->b_q8, j->m, j->k,
+                                       j->col_beg, j->n, j->cpu_vals, j->cpu_ids);
+}
+
+static int xe_head_logits_cb(void *opaque) {
+    xe_head_cpu_job *j = (xe_head_cpu_job *) opaque;
+    return matmul_q8_0_f32_cols_cpu(j->a_f32, j->b_q8, j->c,
+                                    j->m, j->n, j->k, j->col_beg, j->n);
+}
+#endif
+
 static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                  int seq_len, int head_all, float *output_logits,
                                  int *out_argmax_ids, float *out_h_nextn,
@@ -1527,7 +1570,74 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         tb = profile_now_ms();
         const float *head_streams = head_all ? streams : (streams + (T - 1) * QWEN4_HC_DIM);
         if (hc_mix(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL) != 0) goto cleanup;
-        if (output_logits) {
+        int head_done = 0;
+#if defined(QWEN4_HAVE_XE)
+        if (qwen4_xe_is_enabled() && !ctx->npu_prefill && ctx->output_type == GGML_T_Q8_0 &&
+            ctx->vocab_size > 62080) {
+            const char *ehm = getenv("QWEN4_XE_HEAD_MIN_ROWS");
+            long h_min = (ehm && *ehm) ? strtol(ehm, NULL, 10) : 32;
+            const size_t xe_n = 62080u; /* 25% of 248,320 (<= 65,535 uint16 shader limit, 64-aligned) */
+            if (h_min > 0 && logit_rows >= (size_t) h_min) {
+                if (!output_logits && out_argmax_ids) {
+                    float gpu_v_stk[32], cpu_v_stk[32];
+                    int   gpu_i_stk[32], cpu_i_stk[32];
+                    float *gpu_v = logit_rows <= 32u ? gpu_v_stk : malloc(logit_rows * sizeof(float));
+                    float *cpu_v = logit_rows <= 32u ? cpu_v_stk : malloc(logit_rows * sizeof(float));
+                    int   *gpu_i = logit_rows <= 32u ? gpu_i_stk : malloc(logit_rows * sizeof(int));
+                    int   *cpu_i = logit_rows <= 32u ? cpu_i_stk : malloc(logit_rows * sizeof(int));
+                    if (gpu_v && cpu_v && gpu_i && cpu_i) {
+                        xe_head_cpu_job hj = {
+                            .a_f32 = last_norm, .b_q8 = ctx->output_weight, .c = NULL,
+                            .cpu_vals = cpu_v, .cpu_ids = cpu_i,
+                            .m = logit_rows, .n = (size_t) ctx->vocab_size,
+                            .k = QWEN4_N_EMBD, .col_beg = xe_n,
+                        };
+                        if (qwen4_xe_argmax_q8_0_f32_coop(last_norm, ctx->output_weight,
+                                                          logit_rows, xe_n, QWEN4_N_EMBD,
+                                                          gpu_v, gpu_i, xe_head_argmax_cb, &hj) == 0) {
+                            for (size_t r = 0; r < logit_rows; r++) {
+                                /* gpu_i[r] < xe_n <= cpu_i[r]: strict '>' preserves lowest-ID tie rule! */
+                                out_argmax_ids[r] = (cpu_v[r] > gpu_v[r]) ? cpu_i[r] : gpu_i[r];
+                            }
+                            head_done = 1;
+                        }
+                    }
+                    if (gpu_v != gpu_v_stk) free(gpu_v);
+                    if (cpu_v != cpu_v_stk) free(cpu_v);
+                    if (gpu_i != gpu_i_stk) free(gpu_i);
+                    if (cpu_i != cpu_i_stk) free(cpu_i);
+                } else if (output_logits) {
+                    xe_head_cpu_job hj = {
+                        .a_f32 = last_norm, .b_q8 = ctx->output_weight, .c = output_logits,
+                        .cpu_vals = NULL, .cpu_ids = NULL,
+                        .m = logit_rows, .n = (size_t) ctx->vocab_size,
+                        .k = QWEN4_N_EMBD, .col_beg = xe_n,
+                    };
+                    if (qwen4_xe_dense_q8_0_f32_ncol_coop(last_norm, ctx->output_weight, output_logits,
+                                                          logit_rows, xe_n, (size_t) ctx->vocab_size,
+                                                          QWEN4_N_EMBD, xe_head_logits_cb, &hj) == 0) {
+                        int bad_l = 0;
+                        for (size_t v = 0; v < logit_rows * (size_t) ctx->vocab_size; v++) {
+                            if (!isfinite(output_logits[v])) { bad_l = 1; break; }
+                        }
+                        if (bad_l) goto cleanup;
+                        if (out_argmax_ids) {
+                            for (size_t r = 0; r < logit_rows; r++) {
+                                const float *row = output_logits + r * (size_t) ctx->vocab_size;
+                                int best = 0; float best_v = row[0];
+                                for (int v = 1; v < ctx->vocab_size; v++) {
+                                    if (row[v] > best_v) { best_v = row[v]; best = v; }
+                                }
+                                out_argmax_ids[r] = best;
+                            }
+                        }
+                        head_done = 1;
+                    }
+                }
+            }
+        }
+#endif
+        if (!head_done && output_logits) {
             if (matmul_any_f32(last_norm, ctx->output_weight, ctx->output_type,
                                output_logits, logit_rows,
                                (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
@@ -1546,7 +1656,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                     out_argmax_ids[r] = best;
                 }
             }
-        } else if (out_argmax_ids) {
+        } else if (!head_done && out_argmax_ids) {
             if (matmul_any_argmax_rows(last_norm, ctx->output_weight, ctx->output_type,
                                        logit_rows, (size_t) ctx->vocab_size,
                                        QWEN4_N_EMBD, out_argmax_ids) != 0) {

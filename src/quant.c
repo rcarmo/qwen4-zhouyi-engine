@@ -595,27 +595,37 @@ int matmul_f32(const float *A, const float *B, float *C,
     if (C == A || C == B || M > SIZE_MAX / N || M * N > SIZE_MAX / sizeof(float)) return -1;
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
+#pragma omp parallel if (QUANT_CAN_OMP(N, K))
 #endif
-    for (size_t n = 0; n < N; n++) {
-        const float *brow = B + n * K;
-        if (n + 2 < N) __builtin_prefetch(B + (n + 2) * K, 0, 0);
-        for (size_t m = 0; m < M; m++) {
-            const float *arow = A + m * K;
-#ifdef __ARM_FEATURE_SVE
-            svfloat32_t acc = svdup_f32(0.0f);
-            for (size_t k = 0; k < K; k += svcntw()) {
-                svbool_t p = svwhilelt_b32((uint64_t) k, (uint64_t) K);
-                svfloat32_t av = svld1_f32(p, arow + k);
-                svfloat32_t bv = svld1_f32(p, brow + k);
-                acc = svmla_f32_x(p, acc, av, bv);
-            }
-            C[m * N + n] = svaddv_f32(svptrue_b32(), acc);
+    {
+#ifdef _OPENMP
+        int tid = omp_get_thread_num();
+        int nth = omp_get_num_threads();
 #else
-            float sum = 0.0f;
-            for (size_t k = 0; k < K; k++) sum += arow[k] * brow[k];
-            C[m * N + n] = sum;
+        int tid = 0, nth = 1;
 #endif
+        size_t n_beg = 0, n_end = N;
+        qwen4_omp_range(N, tid, nth, &n_beg, &n_end);
+        for (size_t n = n_beg; n < n_end; n++) {
+            const float *brow = B + n * K;
+            if (n + 2 < n_end) __builtin_prefetch(B + (n + 2) * K, 0, 0);
+            for (size_t m = 0; m < M; m++) {
+                const float *arow = A + m * K;
+#ifdef __ARM_FEATURE_SVE
+                svfloat32_t acc = svdup_f32(0.0f);
+                for (size_t k = 0; k < K; k += svcntw()) {
+                    svbool_t p = svwhilelt_b32((uint64_t) k, (uint64_t) K);
+                    svfloat32_t av = svld1_f32(p, arow + k);
+                    svfloat32_t bv = svld1_f32(p, brow + k);
+                    acc = svmla_f32_x(p, acc, av, bv);
+                }
+                C[m * N + n] = svaddv_f32(svptrue_b32(), acc);
+#else
+                float sum = 0.0f;
+                for (size_t k = 0; k < K; k++) sum += arow[k] * brow[k];
+                C[m * N + n] = sum;
+#endif
+            }
         }
     }
     return 0;
@@ -683,16 +693,74 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
     return matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
 }
 
-int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
-                            size_t M, size_t N, size_t K) {
-    if (!aq || !B_q8 || !C || M == 0 || N == 0 || K == 0 || K % 32 || M > SIZE_MAX / sizeof(float) / N ||
+int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                                  size_t M, size_t N, size_t ldc, size_t K) {
+    if (!aq || !B_q8 || !C || M == 0 || N == 0 || ldc < N || K == 0 || K % 32 ||
+        M > SIZE_MAX / sizeof(float) / ldc ||
         K/32 > SIZE_MAX/34 || M > SIZE_MAX/(K/32*34) || N > SIZE_MAX/(K/32*34)) return -1;
     size_t nb = K / 32;
     size_t row_bytes = nb * 34;
     size_t tail = 0;
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
-    if (xk->q8_mx2 && xk->q8_prep && N >= 2u) {
+    if (xk->q8_mx4 && xk->q8_prep && N >= 4u) {
+        const size_t quads = N / 4u;
+        const size_t bm_step = 32u;
+        float   ad_stk[32 * 256];
+        int32_t as_stk[32 * 256];
+        const size_t need = (M < bm_step ? M : bm_step) * nb;
+        float   *ad_buf = need <= (sizeof(ad_stk) / sizeof(ad_stk[0])) ? ad_stk : malloc(need * sizeof(float));
+        int32_t *as_buf = need <= (sizeof(as_stk) / sizeof(as_stk[0])) ? as_stk : malloc(need * sizeof(int32_t));
+        if (!ad_buf || !as_buf) {
+            if (ad_buf != ad_stk) free(ad_buf);
+            if (as_buf != as_stk) free(as_buf);
+            return -1;
+        }
+        for (size_t m0 = 0; m0 < M; m0 += bm_step) {
+            const size_t m_len = (m0 + bm_step < M) ? bm_step : (M - m0);
+            xk->q8_prep(aq + m0 * row_bytes, row_bytes, m_len, nb, ad_buf, as_buf);
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(N, K))
+#endif
+            {
+#ifdef _OPENMP
+                int tid = omp_get_thread_num();
+                int nth = omp_get_num_threads();
+#else
+                int tid = 0, nth = 1;
+#endif
+                size_t q_beg = 0, q_end = quads;
+                qwen4_omp_range(quads, tid, nth, &q_beg, &q_end);
+                for (size_t q = q_beg; q < q_end; q++) {
+                    const size_t nn = 4u * q;
+                    if (q + 1u < q_end) __builtin_prefetch(B_q8 + (nn + 4u) * row_bytes, 0, 0);
+                    const uint8_t *b0 = B_q8 + (nn + 0u) * row_bytes;
+                    const uint8_t *b1 = B_q8 + (nn + 1u) * row_bytes;
+                    const uint8_t *b2 = B_q8 + (nn + 2u) * row_bytes;
+                    const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
+                    size_t m = 0;
+                    for (; m + 3u < m_len; m += 4u) {
+                        xk->q8_mx4(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
+                                   b0, b1, b2, b3, nb, 4u,
+                                   &C[(m0 + m + 0u) * ldc + nn], &C[(m0 + m + 1u) * ldc + nn],
+                                   &C[(m0 + m + 2u) * ldc + nn], &C[(m0 + m + 3u) * ldc + nn]);
+                    }
+                    if (m < m_len) {
+                        const size_t rem = m_len - m;
+                        xk->q8_mx4(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
+                                   b0, b1, b2, b3, nb, rem,
+                                   &C[(m0 + m + 0u) * ldc + nn],
+                                   rem > 1u ? &C[(m0 + m + 1u) * ldc + nn] : NULL,
+                                   rem > 2u ? &C[(m0 + m + 2u) * ldc + nn] : NULL,
+                                   NULL);
+                    }
+                }
+            }
+        }
+        if (ad_buf != ad_stk) free(ad_buf);
+        if (as_buf != as_stk) free(as_buf);
+        tail = quads * 4u;
+    } else if (xk->q8_mx2 && xk->q8_prep && N >= 2u) {
         const size_t pairs = N / 2u;
         const size_t bm_step = 32u;
         float   ad_stk[32 * 256];
@@ -729,16 +797,16 @@ int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
                     for (; m + 3u < m_len; m += 4u) {
                         xk->q8_mx2(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
                                    b0, b1, nb, 4u,
-                                   &C[(m0 + m + 0u) * N + nn], &C[(m0 + m + 1u) * N + nn],
-                                   &C[(m0 + m + 2u) * N + nn], &C[(m0 + m + 3u) * N + nn], 1u);
+                                   &C[(m0 + m + 0u) * ldc + nn], &C[(m0 + m + 1u) * ldc + nn],
+                                   &C[(m0 + m + 2u) * ldc + nn], &C[(m0 + m + 3u) * ldc + nn], 1u);
                     }
                     if (m < m_len) {
                         const size_t rem = m_len - m;
                         xk->q8_mx2(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
                                    b0, b1, nb, rem,
-                                   &C[(m0 + m + 0u) * N + nn],
-                                   rem > 1u ? &C[(m0 + m + 1u) * N + nn] : NULL,
-                                   rem > 2u ? &C[(m0 + m + 2u) * N + nn] : NULL,
+                                   &C[(m0 + m + 0u) * ldc + nn],
+                                   rem > 1u ? &C[(m0 + m + 1u) * ldc + nn] : NULL,
+                                   rem > 2u ? &C[(m0 + m + 2u) * ldc + nn] : NULL,
                                    NULL, 1u);
                     }
                 }
@@ -766,22 +834,22 @@ int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
                 size_t m = m0;
                 for (; m + 3 < m_end; m += 4) {
                     q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                             &C[(m + 0) * N + nn], &C[(m + 1) * N + nn],
-                                             &C[(m + 2) * N + nn], &C[(m + 3) * N + nn], 1);
+                                             &C[(m + 0) * ldc + nn], &C[(m + 1) * ldc + nn],
+                                             &C[(m + 2) * ldc + nn], &C[(m + 3) * ldc + nn], 1);
                 }
                 if (m + 3 == m_end) {
                     q8_0_q8_0_dot_3x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                             &C[(m + 0) * N + nn], &C[(m + 1) * N + nn],
-                                             &C[(m + 2) * N + nn], 1);
+                                             &C[(m + 0) * ldc + nn], &C[(m + 1) * ldc + nn],
+                                             &C[(m + 2) * ldc + nn], 1);
                     m += 3;
                 }
                 for (; m + 1 < m_end; m += 2) {
                     q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                             &C[(m + 0) * N + nn], &C[(m + 1) * N + nn], 1);
+                                             &C[(m + 0) * ldc + nn], &C[(m + 1) * ldc + nn], 1);
                 }
                 for (; m < m_end; m++) {
                     q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb,
-                                              &C[m * N + nn], &C[m * N + nn + 1]);
+                                              &C[m * ldc + nn], &C[m * ldc + nn + 1]);
                 }
             }
         }
@@ -799,7 +867,7 @@ int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
         for (size_t m = 0; m < M; m++) {
             const uint8_t *arow = aq + m * row_bytes;
 #if defined(__x86_64__)
-            if (dot) { C[m*N+nt] = dot(arow, brow, nb); continue; }
+            if (dot) { C[m*ldc+nt] = dot(arow, brow, nb); continue; }
 #endif
             float sum = 0.0f;
             for (size_t b = 0; b < nb; b++) {
@@ -822,10 +890,34 @@ int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
 #endif
                 sum += (f16_to_f32_fast(rd16(ab)) * f16_to_f32_fast(rd16(bb))) * (float) sumi;
             }
-            C[m * N + nt] = sum;
+            C[m * ldc + nt] = sum;
         }
     }
     return 0;
+}
+
+int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                            size_t M, size_t N, size_t K) {
+    return matmul_q8_0_prequant_cols_cpu(aq, B_q8, C, M, N, N, K);
+}
+
+int matmul_q8_0_f32_cols_cpu(const float *A, const uint8_t *B_q8, float *C,
+                             size_t M, size_t N, size_t K, size_t col_beg, size_t col_end) {
+    if (!A || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
+    if (col_beg >= col_end || col_end > N || C == A || M > SIZE_MAX / N) return -1;
+    const size_t row_bytes = (K / 32u) * 34u;
+    const size_t total_bytes = M * row_bytes;
+    uint8_t stack_buf[16384];
+    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
+    if (!aq) return -1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && M >= 16u)
+#endif
+    for (size_t m = 0; m < M; m++) q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
+    int rc = matmul_q8_0_prequant_cols_cpu(aq, B_q8 + col_beg * row_bytes,
+                                           C + col_beg, M, col_end - col_beg, N, K);
+    if (aq != stack_buf) free(aq);
+    return rc;
 }
 
 int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
@@ -850,10 +942,158 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
     return rc;
 }
 
+int matmul_q8_0_argmax_cols_cpu(const float *A, const uint8_t *B_q8,
+                                size_t M, size_t K, size_t col_beg, size_t col_end,
+                                float *out_vals, int *out_ids) {
+    if (!A || !B_q8 || !out_vals || !out_ids || M == 0 || K == 0 || (K % 32) != 0) return -1;
+    if (col_beg >= col_end || col_end > (size_t) INT_MAX || M > SIZE_MAX / (K / 32 * 34)) return -1;
+    const size_t N = col_end - col_beg;
+    const uint8_t *B_sub = B_q8 + col_beg * ((K / 32u) * 34u);
+
+#if defined(__x86_64__)
+    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (xk->q8_mx4 && xk->q8_prep && (N % 4u) == 0u) {
+        const size_t nb = K / 32u;
+        const size_t row_bytes = nb * 34u;
+        const size_t total_bytes = M * row_bytes;
+        uint8_t stack_buf[16384];
+        float   ad_stk[8 * 256];
+        int32_t as_stk[8 * 256];
+        uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
+        float   *ad = (M * nb) <= (sizeof(ad_stk) / sizeof(ad_stk[0])) ? ad_stk : malloc(M * nb * sizeof(float));
+        int32_t *as = (M * nb) <= (sizeof(as_stk) / sizeof(as_stk[0])) ? as_stk : malloc(M * nb * sizeof(int32_t));
+        if (!aq || !ad || !as) {
+            if (aq != stack_buf) free(aq);
+            if (ad != ad_stk) free(ad);
+            if (as != as_stk) free(as);
+            return -1;
+        }
+        for (size_t m = 0; m < M; m++) q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
+        xk->q8_prep(aq, row_bytes, M, nb, ad, as);
+
+#ifdef _OPENMP
+        int max_th = omp_get_max_threads();
+        if (max_th < 1) max_th = 1;
+#else
+        const int max_th = 1;
+#endif
+        float thr_vals[32 * 32];
+        int   thr_ids[32 * 32];
+        const size_t n_slots = (size_t) max_th * M;
+        float *tvals = n_slots <= 1024u ? thr_vals : malloc(n_slots * sizeof(float));
+        int   *tids  = n_slots <= 1024u ? thr_ids  : malloc(n_slots * sizeof(int));
+        if (!tvals || !tids) {
+            if (tvals != thr_vals) free(tvals);
+            if (tids  != thr_ids)  free(tids);
+            if (aq != stack_buf) free(aq);
+            if (ad != ad_stk) free(ad);
+            if (as != as_stk) free(as);
+            return -1;
+        }
+        for (size_t i = 0; i < n_slots; i++) { tvals[i] = -INFINITY; tids[i] = -1; }
+
+        const size_t quads = N / 4u;
+        int any_nonfinite = 0;
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:any_nonfinite) if (!omp_in_parallel() && quads >= 128u)
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t q_beg = 0, q_end = quads;
+            qwen4_omp_range(quads, tid, nth, &q_beg, &q_end);
+            float *my_val = tvals + (size_t) tid * M;
+            int   *my_id  = tids  + (size_t) tid * M;
+
+            for (size_t q = q_beg; q < q_end; q++) {
+                size_t nn = 4u * q;
+                if (q + 1u < q_end) __builtin_prefetch(B_sub + (nn + 4u) * row_bytes, 0, 0);
+                const uint8_t *b0 = B_sub + (nn + 0u) * row_bytes;
+                const uint8_t *b1 = B_sub + (nn + 1u) * row_bytes;
+                const uint8_t *b2 = B_sub + (nn + 2u) * row_bytes;
+                const uint8_t *b3 = B_sub + (nn + 3u) * row_bytes;
+                const int gid0 = (int)(col_beg + nn);
+                size_t m = 0;
+                for (; m < M; ) {
+                    size_t step = (M - m >= 4u) ? 4u : (M - m);
+                    float c[4][4];
+                    xk->q8_mx4(aq + m * row_bytes, row_bytes, ad + m * nb, as + m * nb,
+                               b0, b1, b2, b3, nb, step, c[0], c[1], c[2], c[3]);
+                    for (size_t r = 0; r < step; r++) {
+                        for (int j = 0; j < 4; j++) {
+                            float vj = c[r][j];
+                            if (!isfinite(vj)) { any_nonfinite = 1; continue; }
+                            if (vj > my_val[m + r]) { my_val[m + r] = vj; my_id[m + r] = gid0 + j; }
+                        }
+                    }
+                    m += step;
+                }
+            }
+        }
+
+        if (!any_nonfinite) {
+            for (size_t m = 0; m < M; m++) {
+                float best_v = -INFINITY;
+                int best_i = (int) col_beg;
+                for (int t = 0; t < max_th; t++) {
+                    int id = tids[(size_t) t * M + m];
+                    float v = tvals[(size_t) t * M + m];
+                    if (id >= 0 && v > best_v) { best_v = v; best_i = id; }
+                }
+                out_vals[m] = best_v;
+                out_ids[m]  = best_i;
+            }
+        }
+
+        if (tvals != thr_vals) free(tvals);
+        if (tids  != thr_ids)  free(tids);
+        if (aq != stack_buf) free(aq);
+        if (ad != ad_stk) free(ad);
+        if (as != as_stk) free(as);
+        return any_nonfinite ? -1 : 0;
+    }
+#endif
+    float *tmp_c = malloc(M * N * sizeof(float));
+    if (!tmp_c) return -1;
+    int rc = matmul_q8_0_f32(A, B_sub, tmp_c, M, N, K);
+    if (rc == 0) {
+        for (size_t m = 0; m < M; m++) {
+            const float *row = tmp_c + m * N;
+            float best_v = row[0];
+            int best_i = (int) col_beg;
+            if (!isfinite(best_v)) { rc = -1; break; }
+            for (size_t v = 1; v < N; v++) {
+                if (!isfinite(row[v])) { rc = -1; break; }
+                if (row[v] > best_v) { best_v = row[v]; best_i = (int)(col_beg + v); }
+            }
+            if (rc != 0) break;
+            out_vals[m] = best_v;
+            out_ids[m]  = best_i;
+        }
+    }
+    free(tmp_c);
+    return rc;
+}
+
 int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
                             size_t M, size_t N, size_t K, int *out_argmax) {
     if (!A || !B_q8 || !out_argmax || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
     if (N > (size_t) INT_MAX || M > SIZE_MAX / (K / 32 * 34)) return -1;
+#if defined(__x86_64__)
+    const qwen4_x86_kernels *xk_arg = qwen4_x86_get_kernels();
+    if (xk_arg->q8_mx4 && xk_arg->q8_prep && (N % 4u) == 0u) {
+        float v_stk[32];
+        float *v_buf = M <= 32u ? v_stk : malloc(M * sizeof(float));
+        if (!v_buf) return -1;
+        int rc = matmul_q8_0_argmax_cols_cpu(A, B_q8, M, K, 0u, N, v_buf, out_argmax);
+        if (v_buf != v_stk) free(v_buf);
+        return rc;
+    }
+#endif
 
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();

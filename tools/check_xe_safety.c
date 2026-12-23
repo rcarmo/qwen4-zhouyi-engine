@@ -1,4 +1,7 @@
 /* Exercise the exact submission policy without creating any Vulkan objects. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <vulkan/vulkan.h>
 static VkResult submit_result, wait_result;
 static unsigned submits, waits;

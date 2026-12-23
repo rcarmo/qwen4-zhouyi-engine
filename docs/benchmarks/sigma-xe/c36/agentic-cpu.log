@@ -1,0 +1,24 @@
+MEMINFO_BEFORE MemAvailable:   29942572 kB
+MEMINFO_BEFORE SwapFree:        7897316 kB
+MEMINFO_BEFORE Dirty:               884 kB
+MEMINFO_BEFORE Writeback:             0 kB
+MEMINFO_BEFORE AnonHugePages:    595968 kB
+{"pass_tag": "pass1-cold", "turn": 1, "wall_s": 19.228, "timings": {"cache_n": 0, "prompt_n": 337, "prompt_ms": 13207.908, "prompt_per_token_ms": 39.193, "prompt_per_second": 25.515, "predicted_n": 96, "predicted_ms": 6049.878, "predicted_per_token_ms": 63.02, "predicted_per_second": 15.868, "draft_n": 74, "draft_n_accepted": 50}, "finish": "length"}
+{"pass_tag": "pass1-cold", "turn": 2, "wall_s": 2.874, "timings": {"cache_n": 432, "prompt_n": 7, "prompt_ms": 234.853, "prompt_per_token_ms": 33.55, "prompt_per_second": 29.806, "predicted_n": 44, "predicted_ms": 2698.455, "predicted_per_token_ms": 61.329, "predicted_per_second": 16.306, "draft_n": 37, "draft_n_accepted": 26}, "finish": "tool_calls"}
+{"pass_tag": "pass1-cold", "turn": 3, "wall_s": 3.997, "timings": {"cache_n": 482, "prompt_n": 108, "prompt_ms": 2567.855, "prompt_per_token_ms": 23.776, "prompt_per_second": 42.058, "predicted_n": 30, "predicted_ms": 1476.426, "predicted_per_token_ms": 49.214, "predicted_per_second": 20.319, "draft_n": 28, "draft_n_accepted": 22}, "finish": "tool_calls"}
+{"pass_tag": "pass1-cold", "summary": {"total_wall_s": 26.1, "total_eval": 452, "mean_prefill_tok_s": 28.231, "total_out": 170, "mean_decode_tok_s": 16.626, "end_to_end_tok_s": 6.513}}
+{"pass_tag": "pass2-warm-uncached", "turn": 1, "wall_s": 10.384, "timings": {"cache_n": 0, "prompt_n": 333, "prompt_ms": 7339.134, "prompt_per_token_ms": 22.039, "prompt_per_second": 45.373, "predicted_n": 58, "predicted_ms": 3038.094, "predicted_per_token_ms": 52.381, "predicted_per_second": 19.091, "draft_n": 45, "draft_n_accepted": 36}, "finish": "tool_calls"}
+{"pass_tag": "pass2-warm-uncached", "turn": 2, "wall_s": 3.898, "timings": {"cache_n": 390, "prompt_n": 108, "prompt_ms": 2455.799, "prompt_per_token_ms": 22.739, "prompt_per_second": 43.978, "predicted_n": 30, "predicted_ms": 1490.813, "predicted_per_token_ms": 49.694, "predicted_per_second": 20.123, "draft_n": 28, "draft_n_accepted": 22}, "finish": "tool_calls"}
+{"pass_tag": "pass2-warm-uncached", "turn": 3, "wall_s": 9.136, "timings": {"cache_n": 527, "prompt_n": 72, "prompt_ms": 1680.242, "prompt_per_token_ms": 23.337, "prompt_per_second": 42.851, "predicted_n": 128, "predicted_ms": 7512.646, "predicted_per_token_ms": 58.693, "predicted_per_second": 17.038, "draft_n": 84, "draft_n_accepted": 67}, "finish": "length"}
+{"pass_tag": "pass2-warm-uncached", "summary": {"total_wall_s": 23.419, "total_eval": 513, "mean_prefill_tok_s": 44.705, "total_out": 216, "mean_decode_tok_s": 17.938, "end_to_end_tok_s": 9.223}}
+{"pass_tag": "pass3-cached", "turn": 1, "wall_s": 5.926, "timings": {"cache_n": 336, "prompt_n": 1, "prompt_ms": 84.722, "prompt_per_token_ms": 84.722, "prompt_per_second": 11.803, "predicted_n": 96, "predicted_ms": 5879.545, "predicted_per_token_ms": 61.245, "predicted_per_second": 16.328, "draft_n": 72, "draft_n_accepted": 48}, "finish": "length"}
+{"pass_tag": "pass3-cached", "turn": 2, "wall_s": 2.881, "timings": {"cache_n": 432, "prompt_n": 7, "prompt_ms": 229.77, "prompt_per_token_ms": 32.824, "prompt_per_second": 30.465, "predicted_n": 96, "predicted_ms": 2677.212, "predicted_per_token_ms": 27.888, "predicted_per_second": 35.858, "draft_n": 90, "draft_n_accepted": 90}, "finish": "length"}
+{"pass_tag": "pass3-cached", "turn": 3, "wall_s": 2.708, "timings": {"cache_n": 534, "prompt_n": 7, "prompt_ms": 221.775, "prompt_per_token_ms": 31.682, "prompt_per_second": 31.564, "predicted_n": 40, "predicted_ms": 2547.435, "predicted_per_token_ms": 63.686, "predicted_per_second": 15.702, "draft_n": 35, "draft_n_accepted": 22}, "finish": "tool_calls"}
+{"pass_tag": "pass3-cached", "summary": {"total_wall_s": 11.515, "total_eval": 15, "mean_prefill_tok_s": 27.971, "total_out": 232, "mean_decode_tok_s": 20.893, "end_to_end_tok_s": 20.148}}
+{"branch": "sibling_B", "wall_s": 1.491, "timings": {"cache_n": 534, "prompt_n": 15, "prompt_ms": 475.773, "prompt_per_token_ms": 31.718, "prompt_per_second": 31.528, "predicted_n": 32, "predicted_ms": 1045.471, "predicted_per_token_ms": 32.671, "predicted_per_second": 30.608, "draft_n": 28, "draft_n_accepted": 28}}
+{"branch": "replay_A_after_B", "wall_s": 2.018, "timings": {"cache_n": 540, "prompt_n": 1, "prompt_ms": 78.794, "prompt_per_token_ms": 78.794, "prompt_per_second": 12.691, "predicted_n": 32, "predicted_ms": 2000.421, "predicted_per_token_ms": 62.513, "predicted_per_second": 15.997, "draft_n": 21, "draft_n_accepted": 15}}
+MEMINFO_AFTER MemAvailable:   26363584 kB
+MEMINFO_AFTER SwapFree:        7897408 kB
+MEMINFO_AFTER Dirty:              1044 kB
+MEMINFO_AFTER Writeback:             0 kB
+MEMINFO_AFTER AnonHugePages:    636928 kB

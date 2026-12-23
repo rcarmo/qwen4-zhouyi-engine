@@ -1,6 +1,10 @@
 #ifndef ZHOUYI_HW_CAPS_H
 #define ZHOUYI_HW_CAPS_H
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 /*
  * Dynamic host CPU topology, heterogeneity (big.LITTLE / P+E), and physical RAM
  * discovery (pure C, zero hardcoded core IDs or fixed host memory sizes).
@@ -15,6 +19,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h>
+#include <sys/mman.h>
 #endif
 
 #define QWEN4_MAX_DETECTED_CPUS 256
@@ -279,6 +284,41 @@ static inline size_t qwen4_default_cache_slots(size_t cache_bytes) {
     if (est < 1024u) est = 1024u;
     if (est > 32768u) est = 32768u;
     return est;
+}
+
+/* Advise 2 MiB Transparent Huge Pages on large mapped/arena spans (`[madvise]` THP). */
+static inline void qwen4_advise_huge(void *ptr, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const size_t hp = 2u * 1024u * 1024u;
+    if (!ptr || bytes < hp) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t align = (ps > 0) ? (size_t) ps : 4096u;
+    uintptr_t beg = ((uintptr_t) ptr + align - 1u) & ~(uintptr_t)(align - 1u);
+    uintptr_t end = ((uintptr_t) ptr + bytes) & ~(uintptr_t)(align - 1u);
+    if (end > beg && (size_t)(end - beg) >= hp) {
+        (void) madvise((void *) beg, (size_t)(end - beg), MADV_HUGEPAGE);
+    }
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
+}
+
+/* Allocate anonymous heap memory backed by 2 MiB THP when `bytes >= 2 MiB`.
+ * Pointers remain 100% compatible with standard `free()`. */
+static inline void *qwen4_alloc_huge(size_t bytes) {
+    if (bytes == 0) return NULL;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const size_t hp = 2u * 1024u * 1024u;
+    if (bytes >= hp) {
+        void *p = NULL;
+        if (posix_memalign(&p, hp, bytes) == 0 && p) {
+            (void) madvise(p, bytes, MADV_HUGEPAGE);
+            return p;
+        }
+    }
+#endif
+    return malloc(bytes);
 }
 
 #endif /* ZHOUYI_HW_CAPS_H */

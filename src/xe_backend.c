@@ -1,4 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "xe_backend.h"
+#include "hw_caps.h"
 #include "xe_q8_0_spv.h"
 #include "xe_moe_spv.h"
 
@@ -88,6 +92,8 @@ struct qwen4_xe_ctx {
     void *ah, *ch, *moe_host;
     int moe_host_native;
     size_t ab, cb, moe_cap;
+    VkDescriptorBufferInfo desc_cache[8];
+    int desc_valid[8];
     qwen4_xe_route moe_tiles[QWEN4_XE_MOE_MAX_ROWS * 8];
     size_t moe_index[QWEN4_XE_MOE_MAX_ROWS * 8];
 };
@@ -102,8 +108,36 @@ static size_t g_moe_attempts, g_moe_successes, g_moe_arena_hits, g_moe_map_skips
 
 static size_t g_hits, g_imports, g_evictions, g_peak_cache;
 
+static void xe_invalidate_descriptors(qwen4_xe_ctx *ctx) {
+    if (ctx) memset(ctx->desc_valid, 0, sizeof(ctx->desc_valid));
+}
+
+static void xe_update_descriptors(qwen4_xe_ctx *ctx, uint32_t count, const VkDescriptorBufferInfo *bis) {
+    VkWriteDescriptorSet writes[8];
+    uint32_t n_writes = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (ctx->desc_valid[i] &&
+            ctx->desc_cache[i].buffer == bis[i].buffer &&
+            ctx->desc_cache[i].offset == bis[i].offset &&
+            ctx->desc_cache[i].range  == bis[i].range) {
+            continue;
+        }
+        ctx->desc_cache[i] = bis[i];
+        ctx->desc_valid[i] = 1;
+        writes[n_writes++] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ctx->set, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bis[i],
+        };
+    }
+    if (n_writes > 0) vkUpdateDescriptorSets(ctx->device, n_writes, writes, 0, NULL);
+}
+
 static void xe_release_import(qwen4_xe_ctx *ctx, xe_import *x) {
-    if (x->buffer) vkDestroyBuffer(ctx->device, x->buffer, NULL);
+    if (x->buffer) {
+        xe_invalidate_descriptors(ctx);
+        vkDestroyBuffer(ctx->device, x->buffer, NULL);
+    }
     if (x->memory) vkFreeMemory(ctx->device, x->memory, NULL);
     *x = (xe_import){0};
 }
@@ -256,6 +290,7 @@ static int xe_alloc_coherent(qwen4_xe_ctx *ctx, size_t bytes, VkBuffer *out_buf,
         vkDestroyBuffer(ctx->device, buf, NULL);
         return -1;
     }
+    qwen4_advise_huge(ptr, bytes);
     *out_buf = buf;
     *out_mem = mem;
     *out_ptr = ptr;
@@ -487,6 +522,7 @@ fail:
 
 static void xe_free_arenas_locked(qwen4_xe_ctx *ctx) {
     if (!ctx || ctx->unresolved) return;
+    xe_invalidate_descriptors(ctx);
     while (ctx->arenas) {
         xe_arena *a = ctx->arenas;
         ctx->arenas = a->next;
@@ -568,13 +604,7 @@ static int xe_dispatch(qwen4_xe_ctx *ctx, const uint8_t *a, const uint8_t *b, fl
     const VkDescriptorBufferInfo bis[3] = {
         { ctx->inputs.buffer, 0, ar }, { weight->buffer, weight->offset, br }, { ctx->outputs.buffer, 0, cr },
     };
-    VkWriteDescriptorSet writes[3];
-    for (uint32_t i = 0; i < 3; i++) {
-        writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = ctx->set, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bis[i] };
-    }
-    vkUpdateDescriptorSets(ctx->device, 3, writes, 0, NULL);
+    xe_update_descriptors(ctx, 3u, bis);
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     status = vkBeginCommandBuffer(ctx->cmd, &begin);
@@ -978,10 +1008,13 @@ static XE_HOST_AVX2 inline int xe_moe_reduce8_avx2(float *y, const float *result
 
 static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
                               const uint8_t *b_q8, float *c,
-                              size_t m, size_t n, size_t k,
+                              size_t m, size_t n, size_t ldc, size_t k,
+                              float *argmax_vals, int *argmax_ids,
                               int (*work)(void *), void *arg) {
-    if (!g_xe_enabled || (!a_q8 && !a_f32) || !b_q8 || !c) return 1;
-    if (m < 2u || m > 4096u || n < 64u || (n & 3u) != 0 || k < 64u || (k & 63u) != 0) return 1;
+    if (!g_xe_enabled || (!a_q8 && !a_f32) || !b_q8) return 1;
+    const int is_argmax = (argmax_vals != NULL && argmax_ids != NULL);
+    if (!is_argmax && (!c || ldc < n)) return 1;
+    if (m < 1u || m > 4096u || n < 64u || (n & 3u) != 0 || k < 64u || (k & 63u) != 0) return 1;
     const size_t npairs = k / 64u;
     if (npairs > 4096u) return 1;
     const size_t w_row_bytes = npairs * 68u;
@@ -1110,15 +1143,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         { ctx->moe_scratch.buffer, a_aln, c_bytes },
         { ctx->moe_scratch.buffer, a_aln, c_bytes },
     };
-    VkWriteDescriptorSet writes[7];
-    for (unsigned i = 0; i < 7u; i++) {
-        writes[i] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = ctx->set, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bis[i],
-        };
-    }
-    vkUpdateDescriptorSets(ctx->device, 7u, writes, 0, NULL);
+    xe_update_descriptors(ctx, 7u, bis);
 
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -1145,21 +1170,37 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
 
     const float *res = (const float *)((const uint8_t *) ctx->moe_host + a_aln);
     int bad = 0;
+    if (is_argmax) {
+        for (size_t r = 0; r < m; r++) {
+            const float *sr = res + r * n;
+            float best_v = -INFINITY;
+            int best_i = 0;
+            for (size_t j = 0; j < n; j++) {
+                float vj = sr[j];
+                if (!isfinite(vj)) { bad = 1; break; }
+                if (vj > best_v) { best_v = vj; best_i = (int) j; }
+            }
+            if (bad) break;
+            argmax_vals[r] = best_v;
+            argmax_ids[r]  = best_i;
+        }
+    } else {
 #if defined(__x86_64__)
-    const int copy_avx2 = __builtin_cpu_supports("avx2");
+        const int copy_avx2 = __builtin_cpu_supports("avx2");
 #endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 8) reduction(|:bad) if (!omp_in_parallel() && m >= 16u)
 #endif
-    for (size_t r = 0; r < m; r++) {
-        const float *sr = res + r * n;
+        for (size_t r = 0; r < m; r++) {
+            const float *sr = res + r * n;
 #if defined(__x86_64__)
-        if (copy_avx2) { bad |= xe_copy_check_row_avx2(c + r * n, sr, n); continue; }
+            if (copy_avx2) { bad |= xe_copy_check_row_avx2(c + r * ldc, sr, n); continue; }
 #endif
-        for (size_t j = 0; j < n; j++) {
-            if (!isfinite(sr[j])) { bad = 1; break; }
+            for (size_t j = 0; j < n; j++) {
+                if (!isfinite(sr[j])) { bad = 1; break; }
+            }
+            if (!bad) memcpy(c + r * ldc, sr, n * sizeof(float));
         }
-        if (!bad) memcpy(c + r * n, sr, n * sizeof(float));
     }
     if (bad) goto done;
     g_q8b_successes++;
@@ -1181,13 +1222,32 @@ unlock:
 int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
                              size_t m, size_t n, size_t k,
                              int (*work)(void *), void *arg) {
-    return xe_dense_q8_0_impl(a_q8, NULL, b_q8, c, m, n, k, work, arg);
+    return xe_dense_q8_0_impl(a_q8, NULL, b_q8, c, m, n, n, k, NULL, NULL, work, arg);
 }
 
 int qwen4_xe_dense_q8_0_f32_coop(const float *a_f32, const uint8_t *b_q8, float *c,
                                  size_t m, size_t n, size_t k,
                                  int (*work)(void *), void *arg) {
-    return xe_dense_q8_0_impl(NULL, a_f32, b_q8, c, m, n, k, work, arg);
+    return xe_dense_q8_0_impl(NULL, a_f32, b_q8, c, m, n, n, k, NULL, NULL, work, arg);
+}
+
+int qwen4_xe_dense_q8_0_ncol_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
+                                  size_t m, size_t xe_n, size_t ldc, size_t k,
+                                  int (*work)(void *), void *arg) {
+    return xe_dense_q8_0_impl(a_q8, NULL, b_q8, c, m, xe_n, ldc, k, NULL, NULL, work, arg);
+}
+
+int qwen4_xe_dense_q8_0_f32_ncol_coop(const float *a_f32, const uint8_t *b_q8, float *c,
+                                      size_t m, size_t xe_n, size_t ldc, size_t k,
+                                      int (*work)(void *), void *arg) {
+    return xe_dense_q8_0_impl(NULL, a_f32, b_q8, c, m, xe_n, ldc, k, NULL, NULL, work, arg);
+}
+
+int qwen4_xe_argmax_q8_0_f32_coop(const float *a_f32, const uint8_t *b_q8,
+                                  size_t m, size_t xe_n, size_t k,
+                                  float *out_vals, int *out_ids,
+                                  int (*work)(void *), void *arg) {
+    return xe_dense_q8_0_impl(NULL, a_f32, b_q8, NULL, m, xe_n, 0u, k, out_vals, out_ids, work, arg);
 }
 
 void qwen4_xe_release_moe_arenas(void) {
@@ -1298,15 +1358,11 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     status = vkResetFences(ctx->device, 1, &ctx->fence);
     if (status != VK_SUCCESS) goto done;
     VkDescriptorBufferInfo bis[8];
-    VkWriteDescriptorSet writes[8];
     for (unsigned i = 0; i < 8; ++i) {
         bis[i] = i >= 1 && i <= 3 ? (VkDescriptorBufferInfo){w[i-1].buffer, w[i-1].offset, spans[i]}
                                   : (VkDescriptorBufferInfo){ctx->moe_scratch.buffer, off[i], spans[i]};
-        writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = ctx->set, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bis[i] };
     }
-    vkUpdateDescriptorSets(ctx->device, 8, writes, 0, NULL);
+    xe_update_descriptors(ctx, 8u, bis);
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     status = vkBeginCommandBuffer(ctx->cmd, &begin);

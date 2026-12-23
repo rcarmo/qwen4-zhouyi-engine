@@ -73,9 +73,16 @@ int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
 int matmul_f32(const float *A, const float *B, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant(const uint8_t *A_q8, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant_cpu(const uint8_t *A, const uint8_t *B, float *C, size_t M, size_t N, size_t K);
+int matmul_q8_0_prequant_cols_cpu(const uint8_t *A_q8, const uint8_t *B_q8, float *C,
+                                  size_t M, size_t N, size_t ldc, size_t K);
 int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
+int matmul_q8_0_f32_cols_cpu(const float *A, const uint8_t *B_q8, float *C,
+                             size_t M, size_t N, size_t K, size_t col_beg, size_t col_end);
 int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
                             size_t M, size_t N, size_t K, int *out_argmax);
+int matmul_q8_0_argmax_cols_cpu(const float *A, const uint8_t *B_q8,
+                                size_t M, size_t K, size_t col_beg, size_t col_end,
+                                float *out_vals, int *out_ids);
 int matmul_bf16_f32(const float *A, const uint16_t *B_bf16, float *C, size_t M, size_t N, size_t K);
 
 /* Reconstruct CPU ggml's Q8_K activation quantization, then evaluate A_q8k @ B^T.
