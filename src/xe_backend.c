@@ -17,6 +17,7 @@
 /* Keep imported pages bounded even if a checkpoint has more eligible tensors. */
 #define XE_CACHE_BYTES (UINT64_C(64) << 20)
 #define XE_CACHE_ENTRIES 64u
+#define XE_MOE_TILE 4u /* Must match the shader. */
 
 typedef struct {
     VkBuffer buffer;
@@ -270,7 +271,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     ctx->limits = p.properties.limits;
     if (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX ||
         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
-        ctx->limits.maxComputeSharedMemorySize < 64 * sizeof(float) ||
+        ctx->limits.maxComputeSharedMemorySize < XE_MOE_TILE * 64 * sizeof(float) ||
         ctx->limits.maxPerStageDescriptorStorageBuffers < 8 || ctx->limits.maxDescriptorSetStorageBuffers < 8 || !ctx->limits.minStorageBufferOffsetAlignment) return -1;
     ctx->alignment = host.minImportedHostPointerAlignment > page ? host.minImportedHostPointerAlignment : page;
     ctx->max_buffer = m4.maxBufferSize;
@@ -618,8 +619,16 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
     for (size_t i = 0; i < count; ++i)
         if (route[i].token >= rows || route[i].expert >= experts) return 1;
 
+    qwen4_xe_route tiles[256 * 8];
+    size_t tile_count = 0;
+    for (size_t i = 0; i < count;) {
+        size_t j = i + 1;
+        while (j < count && j-i < XE_MOE_TILE && route[j].expert == route[i].expert) ++j;
+        tiles[tile_count++] = (qwen4_xe_route){(uint32_t)i, (uint32_t)(j-i)};
+        i = j;
+    }
     const size_t spans[8] = {rows * 8 * 292, experts * 512 * 8 * 84, experts * 512 * 8 * 84,
-                             experts * 2048 * 2 * 144, count * sizeof(*route),
+                             experts * 2048 * 2 * 144, (count + tile_count) * sizeof(*route),
                              count * 512 * sizeof(float), count * 2 * 292, count * 2048 * sizeof(float)};
     xe_mapping *maps[3];
     xe_import w[3] = {0};
@@ -667,7 +676,8 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
     rc = -1;
     uint8_t *host = ctx->moe_host;
     memcpy(host, input, spans[0]);
-    memcpy(host + off[4], route, spans[4]);
+    memcpy(host + off[4], route, count * sizeof(*route));
+    memcpy(host + off[4] + count * sizeof(*route), tiles, tile_count * sizeof(*tiles));
     status = vkResetCommandBuffer(ctx->cmd, 0);
     if (status != VK_SUCCESS) goto done;
     status = vkResetFences(ctx->device, 1, &ctx->fence);
@@ -694,8 +704,9 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
     }
     const uint32_t work[] = {512, 2, 2048};
     for (uint32_t phase = 0; phase < 3; ++phase) {
-        vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(phase), &phase);
-        vkCmdDispatch(ctx->cmd, work[phase], (uint32_t)count, 1);
+        uint32_t params[] = { phase, (uint32_t)count };
+        vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+        vkCmdDispatch(ctx->cmd, work[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
             .dstAccessMask = phase == 2 ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT };
         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

@@ -10,39 +10,35 @@ layout(std430, binding = 4) readonly buffer Assignments { uvec2 route[]; }; // t
 layout(std430, binding = 5) buffer Activation { float act[]; };
 layout(std430, binding = 6) buffer Quantised { uint q[]; };
 layout(std430, binding = 7) writeonly buffer Output { float outv[]; };
-layout(push_constant) uniform Params { uint phase; } pc;
-shared vec2 parts[32];
+layout(push_constant) uniform Params { uint phase; uint count; } pc;
+const uint TILE = 4;
+shared vec2 parts[TILE][32];
 
 uint gu_word(uint off, bool up) { return up ? u[off/4] : g[off/4]; }
 uint gu(uint off, bool up) { return (gu_word(off, up) >> ((off%4)*8)) & 255; }
 uint dn(uint off) { return (d[off/4] >> ((off%4)*8)) & 255; }
-// Each lane owns one 16-element group in a Q2_K superblock.
-float q2_group(uint w, uint a, uint grp, bool up) {
+// Keep each lane's arithmetic and summation order independent of the tile size.
+vec2 q2_scales(uint w, uint grp, bool up) {
     uint s = gu(w+grp, up);
-    uint wq = w + 16 + (grp/8)*32 + (grp%2)*16;
-    uint shift = ((grp%8)/2)*2;
-    int dot = 0;
-    for (uint j=0; j<4; ++j) {
-        uint packed=(gu_word(wq+4*j,up)>>shift)&0x03030303u;
-        dot += dotPacked4x8EXT(packed,int(x[a+1+grp*4+j]));
-    }
-    int bsum = bitfieldExtract(int(x[a+65+grp/2]), int((grp%2)*16), 16);
-    return uintBitsToFloat(x[a]) * (unpackHalf2x16(gu_word(w+80,up)).x*float(int(s&15)*dot) - unpackHalf2x16(gu_word(w+80,up)).y*float(int(s>>4)*bsum));
+    return unpackHalf2x16(gu_word(w+80,up)) * vec2(s&15,s>>4);
 }
-
-// Each lane owns 16 values. A Q4_K scale/min pair covers two such lanes.
-float q4_group(uint w, uint a, uint grp) {
+uvec4 q2_words(uint w, uint grp, bool up) {
+    uint wq=w+16+(grp/8)*32+(grp%2)*16;
+    return (uvec4(gu_word(wq,up),gu_word(wq+4,up),gu_word(wq+8,up),gu_word(wq+12,up)) >> (((grp%8)/2)*2)) & 0x03030303u;
+}
+vec2 q4_scales(uint w, uint grp) {
     uint sb=grp/2, p=sb%4;
     uint s = sb<4 ? dn(w+4+p)&63 : (dn(w+12+p)&15) | ((dn(w+4+p)>>6)<<4);
     uint m = sb<4 ? dn(w+8+p)&63 : (dn(w+12+p)>>4) | ((dn(w+8+p)>>6)<<4);
-    uint wq=w+16+(sb/2)*32+(grp%2)*16, shift=(sb%2)*4;
-    int dot=0;
-    for (uint j=0; j<4; ++j) {
-        uint packed=(d[wq/4+j]>>shift)&0x0f0f0f0fu;
-        dot += dotPacked4x8EXT(packed,int(q[a+1+grp*4+j]));
-    }
-    int bsum=bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16);
-    return uintBitsToFloat(q[a])*(unpackHalf2x16(d[w/4]).x*float(int(s)*dot)-unpackHalf2x16(d[w/4]).y*float(int(m)*bsum));
+    return unpackHalf2x16(d[w/4]) * vec2(s,m);
+}
+uvec4 q4_words(uint w, uint grp) {
+    uint sb=grp/2, wq=(w+16+(sb/2)*32+(grp%2)*16)/4;
+    return (uvec4(d[wq],d[wq+1],d[wq+2],d[wq+3]) >> ((sb%2)*4)) & 0x0f0f0f0fu;
+}
+int dot16(uvec4 packed, ivec4 a) {
+    return dotPacked4x8EXT(packed.x,a.x) + dotPacked4x8EXT(packed.y,a.y) +
+           dotPacked4x8EXT(packed.z,a.z) + dotPacked4x8EXT(packed.w,a.w);
 }
 
 void quantise(uint assignment, uint block) {
@@ -69,34 +65,53 @@ void quantise(uint assignment, uint block) {
 }
 
 void main() {
-    uint row=gl_WorkGroupID.x, assignment=gl_WorkGroupID.y;
+    uint row=gl_WorkGroupID.x, tile=gl_WorkGroupID.y;
     uint lane=gl_LocalInvocationID.x;
     if (pc.phase==1) {
-        if (lane==0) quantise(assignment,row);
+        if (lane==0) quantise(tile,row);
         return;
     }
-    uvec2 r=route[assignment];
-    vec2 acc=vec2(0);
+    uvec2 batch=route[pc.count+tile];
+    uint expert=route[batch.x].y;
+    vec2 acc[TILE];
+    for (uint t=0; t<TILE; ++t) acc[t]=vec2(0);
     if (pc.phase==0) {
         for (uint i=lane; i<128; i+=32) {
             uint block=i/16, grp=i%16;
-            uint a=r.x*584+block*73, w=(r.y*512+row)*672+block*84;
-            acc+=vec2(q2_group(w,a,grp,false),q2_group(w,a,grp,true));
+            uint w=(expert*512+row)*672+block*84;
+            uvec4 gw=q2_words(w,grp,false), uw=q2_words(w,grp,true);
+            vec2 gs=q2_scales(w,grp,false), us=q2_scales(w,grp,true);
+            for (uint t=0; t<batch.y; ++t) {
+                uint a=route[batch.x+t].x*584+block*73, o=a+1+grp*4;
+                ivec4 words=ivec4(x[o],x[o+1],x[o+2],x[o+3]);
+                float bsum=float(bitfieldExtract(int(x[a+65+grp/2]),int((grp%2)*16),16));
+                acc[t]+=uintBitsToFloat(x[a])*vec2(gs.x*float(dot16(gw,words))-gs.y*bsum,
+                                                  us.x*float(dot16(uw,words))-us.y*bsum);
+            }
         }
     } else {
         uint block=lane/16, grp=lane%16;
-        acc.x=q4_group((r.y*2048+row)*288+block*144, assignment*146+block*73, grp);
+        uint w=(expert*2048+row)*288+block*144;
+        uvec4 dw=q4_words(w,grp);
+        vec2 ds=q4_scales(w,grp);
+        for (uint t=0; t<batch.y; ++t) {
+            uint a=(batch.x+t)*146+block*73, o=a+1+grp*4;
+            ivec4 words=ivec4(q[o],q[o+1],q[o+2],q[o+3]);
+            float bsum=float(bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16));
+            acc[t].x=uintBitsToFloat(q[a])*(ds.x*float(dot16(dw,words))-ds.y*bsum);
+        }
     }
-    parts[lane]=acc;
+    for (uint t=0; t<batch.y; ++t) parts[t][lane]=acc[t];
     barrier();
     for (uint stride=16; stride>0; stride/=2) {
-        if (lane<stride) parts[lane]+=parts[lane+stride];
+        if (lane<stride) for (uint t=0; t<batch.y; ++t) parts[t][lane]+=parts[t][lane+stride];
         barrier();
     }
-    if (lane==0) {
+    if (lane==0) for (uint t=0; t<batch.y; ++t) {
+        uint assignment=batch.x+t;
         if (pc.phase==0) {
-            vec2 guv=parts[0];
+            vec2 guv=parts[t][0];
             act[assignment*512+row]=(guv.x/(1.0+exp(-guv.x)))*guv.y;
-        } else outv[assignment*2048+row]=parts[0].x;
+        } else outv[assignment*2048+row]=parts[t][0].x;
     }
 }
