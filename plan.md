@@ -25,7 +25,12 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - [x] C09 · Matched CPU / Xe / Xe / CPU on anonymous GGUF reflinks. Greedy IDs matched on all eight requests. Each Xe run completed 2,722 dispatches with no errors, but prefix-replay decode fell to 0.55–0.68 tok/s versus 6.71–7.37 tok/s on CPU. Keep the LAN service CPU-only. See [the Sigma runbook](docs/sigma-xe.md) for settings and results.
 - [x] C10 · Documented the shared CIX checkpoint and MoE fixes, ARM-specific boundaries and native CIX verification in [the ARM backport note](docs/arm-backports.md). Native ARM and live Zhouyi verification are still required.
 - [x] C11a · Verified the port before publication: `validate-paths`, `check-offline`, `check-shards`, `check-webui`, the quant oracle in scalar/AVX2/AVX-VNNI modes, the Xe build and CPU fallback checks, and SPIR-V regeneration all passed on Sigma. Neither live service was changed.
-- [ ] C11b · Publish `xe` to `origin` and verify the remote ref.
+- [ ] C11b · Publish `xe` to `origin` and verify the remote ref. GitHub denied the bot write access (403).
+- [x] C12 · Reused Xe command buffer, fence, descriptor set and activation buffers. In the matched four-process run, prefix-replay decode was 0.71–0.81 vs 0.68 tok/s for the original Xe path. The experimental 64 MiB weight cache had no full-graph hits; the 3 GiB trial stalled in i915. Cache remains off by default.
+- [x] C13 · Implemented and measured grouped zero-copy Q2_K/Q4_K MoE in `hw-xe-moe`. All 24 pairs passed CPU parity for blocks 0 and 36 at 16–128 input rows (max abs `1.09e-7`). Xe was 3.0–4.1× slower by median wall time; device time alone exceeded total CPU time at every shape. No-go for inference integration. See [measurements and reproduction](docs/sigma-xe.md#grouped-q2_kq4_k-moe-prototype-no-go). CPU golden tests, Xe hardware/fallback, shader reproducibility and both live health checks passed.
+
+- [x] C14 · Stopped `qwen4-cix-sigma-lan.service` and `llama-qwen4-sigma-q5pair-cache512-128k-343c.service`; both inactive and neither LAN port listening.
+- [x] C15 · Repeated `hw-xe-moe` twice with both services stopped: 48/48 parity pairs passed, but median Xe wall time was 3.0–4.6× CPU. Both runs reached 1,450 MHz. Vulkan reports accelerated packed 4×8-bit integer dot products; use GGML tiled `MUL_MAT_ID` to test headroom with resident buffers before comparing file-backed imports. See [measurements](docs/sigma-xe.md#repeat-with-the-inference-services-stopped).
 
 ## Original `main` repository and CIX P1 performance
 

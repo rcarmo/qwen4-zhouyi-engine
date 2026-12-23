@@ -62,7 +62,47 @@ Four fresh processes ran CPU / Xe / Xe / CPU with `QWEN4_XE_REFLINK_DIR` set for
 | `--cpu-only` | 4.05–4.39 s | 1.38–3.20 tok/s | 160–378 ms | 6.71–7.37 tok/s | 5.52–5.80 GiB |
 | `--xe` | 4.23–4.44 s | 0.46–0.52 tok/s | 1.45–1.65 s | 0.55–0.68 tok/s | 5.87 GiB |
 
-All requests emitted `15 16 15 16 15 16 15 16`. Each Xe process completed 2,722 dispatches with no errors; unsupported shapes and unmapped weights still ran on CPU. The current backend creates and imports buffers and waits on a fence for each projection. This path is slower than CPU, so the LAN service remains CPU-only. Evidence is under the workspace's `tmp/qwen4-zhouyi-engine/runs/cix-xe-mapping-1c7352350cc2/` and `cix-xe-reflink-1c7352350cc2/`.
+All requests emitted `15 16 15 16 15 16 15 16`. Each Xe process completed 2,722 dispatches with no errors; unsupported shapes and unmapped weights still ran on CPU. The baseline imported buffers and waited on a fence for each projection. This path is slower than CPU, so the LAN service remains CPU-only. Evidence is under the workspace's `tmp/qwen4-zhouyi-engine/runs/cix-xe-mapping-1c7352350cc2/` and `cix-xe-reflink-1c7352350cc2/`.
+
+### Reusing Q8_0 dispatch resources
+
+The Xe path now reuses the command buffer, fence, descriptor set and activation buffers. In a baseline / reuse / reuse / baseline run on the same short prompt, prefix-replay decode rose from **0.68 tok/s** to **0.71–0.81 tok/s**. The experimental 64 MiB import cache had zero hits across the full graph and skipped 16 projections per run that exceeded its budget. A 3 GiB trial stalled in repeated i915 `EXECBUFFER2` `EAGAIN` retries. The cache is off unless `QWEN4_XE_CACHE_WEIGHTS=1` is set. Logs: `tmp/qwen4-zhouyi-engine/runs/xe-reuse-e11de3c84d4c/`.
+
+### Grouped Q2_K/Q4_K MoE prototype: no-go
+
+`hw-xe-moe` compares the existing CPU MoE block with an isolated Vulkan prototype. Both use the real CIX router and weights with token embeddings as input. The CPU routes tokens, runs the shared expert and applies the final top-8 weighted sum. Xe runs paired Q2_K gate/up, SwiGLU, Q8_K requantisation and Q4_K down in one submission per group of up to 32 contiguous experts. Weights come from file-backed imports; intermediates stay on the GPU between dispatches. A shard can end mid-page, so the anonymous reflink is padded to the page boundary while tensor bounds still use the original file size.
+
+```bash
+RUN_PURPOSE=xe-moe QWEN4_CPUSET=0,2,4,6 OMP_NUM_THREADS=4 GOMP_SPINCOUNT=0 \
+QWEN4_X86_SIMD=avx-vnni QWEN4_CTX_SIZE=512 bash scripts/project-env.sh exec bash -c '
+    export QWEN4_XE_REFLINK_DIR="$TMPDIR"
+    exec timeout -k 3 35 taskset -c 0,2,4,6 bash scripts/project-env.sh make \
+        ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include hw-xe-moe
+'
+```
+
+Median of three paired runs per case after warmup. These are isolated MoE block times, not end-to-end prefill rates.
+
+| Block | Rows | CPU wall | Xe wall | Xe device |
+|---|---:|---:|---:|---:|
+| 0 | 16 | 24.6 ms | 101.1 ms | 77.2 ms |
+| 0 | 32 | 37.3 ms | 128.3 ms | 87.9 ms |
+| 0 | 64 | 71.7 ms | 218.3 ms | 175.7 ms |
+| 0 | 128 | 107.4 ms | 432.0 ms | 314.2 ms |
+| 36 | 16 | 15.8 ms | 61.9 ms | 41.8 ms |
+| 36 | 32 | 34.1 ms | 113.3 ms | 82.6 ms |
+| 36 | 64 | 57.1 ms | 206.1 ms | 163.1 ms |
+| 36 | 128 | 107.7 ms | 379.3 ms | 313.2 ms |
+
+All 24 pairs passed the existing `3e-5` absolute-error gate; maximum error was `1.09e-7`. Xe was 3.0–4.1× slower by median wall time. Host import calls took under 0.4 ms median per block; submit/wait also includes driver work such as page pinning. Device timestamps alone exceeded the full CPU block time in all eight cases. The shader groups routing but still computes one token/output pair per workgroup, with byte-wise unpack and shared-memory reductions. A follow-up should tile several tokens of the same expert together so they reuse decoded weights. Keep the prototype in `hw-xe-moe`; the engine does not dispatch it. Logs: `tmp/qwen4-zhouyi-engine/runs/xe-moe-e11de3c84d4c/`.
+
+### Repeat with the inference services stopped
+
+Both Sigma inference units were stopped before this repeat. Ports 9932 and 11434 stayed closed. Two runs of the same benchmark passed all 48 parity pairs. Xe took **3.0–4.6×** the CPU wall time across case medians. At 128 rows, blocks 0 and 36 took **106–117 ms** on CPU and **381–394 ms** on Xe; device timestamps alone took **313–334 ms**. Nonzero GT clock samples had medians of 1,450 and 1,250 MHz, and both runs reached the 1,450 MHz limit. No PL1, PL2 or thermal throttle flag appeared in the samples. These measurements do not identify a specific GPU bottleneck, but stopping the services did not close the gap.
+
+ANV on this device advertises accelerated packed 4×8-bit integer dot products (signed and mixed signedness) and compute subgroup arithmetic. The prototype uses byte-wise multiply/add and shared-memory reductions instead. The next comparison should use the exact same CIX expert tensors and activation/route fixtures with GGML's tiled Vulkan `MUL_MAT_ID` kernels as a reference. Run a small resident-buffer control first, then compare the same kernel with file-backed imports to isolate the cost of the memory path. Prioritise packed integer dots and tiling several tokens per expert if the reference shows headroom. Keep the existing CPU path unless the complete MoE block wins, including routing and reduction, at realistic prefill batch sizes and the existing parity limit.
+
+Logs and sampled clocks: `tmp/qwen4-zhouyi-engine/runs/xe-moe-idle-e11de3c84d4c/`.
 
 ### Earlier matched fallback run on Sigma
 
