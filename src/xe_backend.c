@@ -8,6 +8,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
 #ifdef _OPENMP
@@ -43,6 +44,14 @@ typedef struct xe_weight {
     struct xe_weight *next;
 } xe_weight;
 
+typedef struct xe_arena {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint8_t *mapped;
+    size_t bytes;
+    struct xe_arena *next;
+} xe_arena;
+
 typedef struct qwen4_xe_ctx qwen4_xe_ctx;
 struct qwen4_xe_ctx {
     VkInstance instance;
@@ -68,10 +77,15 @@ struct qwen4_xe_ctx {
     uint64_t max_buffer;
     int quarantined, unresolved, requires_shared_reflink;
     xe_weight *weights;
+    xe_arena *arenas;
+    size_t arena_bytes, arena_count;
     size_t cache_bytes, cache_count;
     xe_import inputs, outputs, moe_scratch;
     void *ah, *ch, *moe_host;
+    int moe_host_native;
     size_t ab, cb, moe_cap;
+    qwen4_xe_route moe_tiles[QWEN4_XE_MOE_MAX_ROWS * 8];
+    size_t moe_index[QWEN4_XE_MOE_MAX_ROWS * 8];
 };
 
 static pthread_mutex_t g_xe_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -79,7 +93,7 @@ static xe_mapping *g_mappings;
 static qwen4_xe_ctx *g_xe;
 static int g_xe_enabled, g_xe_init_attempted;
 static size_t g_attempts, g_successes, g_shape_skips, g_map_skips, g_unavailable, g_failures, g_quarantined;
-static size_t g_moe_attempts, g_moe_successes, g_moe_map_skips, g_moe_failures;
+static size_t g_moe_attempts, g_moe_successes, g_moe_arena_hits, g_moe_map_skips, g_moe_failures;
 
 static size_t g_hits, g_imports, g_evictions, g_peak_cache;
 
@@ -203,6 +217,64 @@ static int xe_weight_import(qwen4_xe_ctx *ctx, const uint8_t *b, size_t bytes,
     return 0;
 }
 
+static int xe_alloc_coherent(qwen4_xe_ctx *ctx, size_t bytes, VkBuffer *out_buf,
+                             VkDeviceMemory *out_mem, void **out_ptr) {
+    if (!bytes || bytes > ctx->max_buffer) return 1;
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *ptr = NULL;
+    if (vkCreateBuffer(ctx->device, &bci, NULL, &buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(ctx->device, buf, &req);
+    const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags cached   = coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t mt = ctx->memory_props.memoryTypeCount;
+    for (uint32_t i = 0; i < ctx->memory_props.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags flags = ctx->memory_props.memoryTypes[i].propertyFlags;
+        if (!(req.memoryTypeBits & (1u << i)) || (flags & coherent) != coherent) continue;
+        if ((flags & cached) == cached) { mt = i; break; }
+        if (mt == ctx->memory_props.memoryTypeCount) mt = i;
+    }
+    if (mt == ctx->memory_props.memoryTypeCount) { vkDestroyBuffer(ctx->device, buf, NULL); return 1; }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt,
+    };
+    if (vkAllocateMemory(ctx->device, &mai, NULL, &mem) != VK_SUCCESS ||
+        vkBindBufferMemory(ctx->device, buf, mem, 0) != VK_SUCCESS ||
+        vkMapMemory(ctx->device, mem, 0, bytes, 0, &ptr) != VK_SUCCESS) {
+        if (mem) vkFreeMemory(ctx->device, mem, NULL);
+        vkDestroyBuffer(ctx->device, buf, NULL);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_mem = mem;
+    *out_ptr = ptr;
+    return 0;
+}
+
+static int xe_moe_scratch_ensure(qwen4_xe_ctx *ctx, size_t needed) {
+    if (needed <= ctx->moe_cap) return 0;
+    if (needed > ctx->limits.maxStorageBufferRange) return 1;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *ptr = NULL;
+    int rc = xe_alloc_coherent(ctx, needed, &buf, &mem, &ptr);
+    if (rc != 0) return rc;
+    if (ctx->moe_host_native && ctx->moe_scratch.memory) vkUnmapMemory(ctx->device, ctx->moe_scratch.memory);
+    else free(ctx->moe_host);
+    xe_release_import(ctx, &ctx->moe_scratch);
+    ctx->moe_scratch = (xe_import){ .buffer = buf, .memory = mem, .offset = 0 };
+    ctx->moe_host = ptr;
+    ctx->moe_host_native = 1;
+    ctx->moe_cap = needed;
+    return 0;
+}
+
 static int xe_scratch(qwen4_xe_ctx *ctx, void **host, xe_import *import, size_t *cap, size_t needed) {
     if (needed <= *cap) return 0;
     size_t size;
@@ -260,11 +332,9 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     }
     driver[len] = '\0';
     const char *name = strrchr(driver, '/');
+    /* Raw read-only GGUF userptr imports fail EXECBUFFER2 on i915 without a writable
+     * reflink, whereas native coherent MoE arenas require no userptr or reflink. */
     ctx->requires_shared_reflink = !strcmp(name ? name + 1 : driver, "i915");
-    if (ctx->requires_shared_reflink && !qwen4_xe_shared_gguf_dir()) {
-        fprintf(stderr, "xe: i915 on this GPU cannot submit read-only GGUF host imports; using CPU\n");
-        return -1;
-    }
 
     VkPhysicalDeviceMaintenance4Properties m4 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
@@ -406,18 +476,34 @@ fail:
     return NULL;
 }
 
+static void xe_free_arenas_locked(qwen4_xe_ctx *ctx) {
+    if (!ctx || ctx->unresolved) return;
+    while (ctx->arenas) {
+        xe_arena *a = ctx->arenas;
+        ctx->arenas = a->next;
+        if (a->mapped && a->memory) vkUnmapMemory(ctx->device, a->memory);
+        if (a->buffer) vkDestroyBuffer(ctx->device, a->buffer, NULL);
+        if (a->memory) vkFreeMemory(ctx->device, a->memory, NULL);
+        free(a);
+    }
+    ctx->arena_bytes = 0;
+    ctx->arena_count = 0;
+}
+
 static void xe_destroy(qwen4_xe_ctx *ctx) {
     if (!ctx || ctx->unresolved) return;
     if (ctx->device) {
         if (ctx->moe_timestamps) vkDestroyQueryPool(ctx->device, ctx->moe_timestamps, NULL);
         if (ctx->fence) vkDestroyFence(ctx->device, ctx->fence, NULL);
+        xe_free_arenas_locked(ctx);
         while (ctx->weights) xe_drop_weight(ctx, &ctx->weights);
         xe_release_import(ctx, &ctx->inputs);
         xe_release_import(ctx, &ctx->outputs);
         free(ctx->ah);
         free(ctx->ch);
+        if (ctx->moe_host_native && ctx->moe_scratch.memory) vkUnmapMemory(ctx->device, ctx->moe_scratch.memory);
+        else free(ctx->moe_host);
         xe_release_import(ctx, &ctx->moe_scratch);
-        free(ctx->moe_host);
         for (unsigned p = 0; p < 3; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
@@ -442,7 +528,7 @@ static VkResult xe_submit_work(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_
     else if (rc != VK_ERROR_DEVICE_LOST) return rc;
     if (rc != VK_SUCCESS) {
         ctx->quarantined = ctx->unresolved = 1;
-        for (size_t i = 0; i < count; ++i) maps[i]->retained = 1;
+        for (size_t i = 0; i < count; ++i) if (maps && maps[i]) maps[i]->retained = 1;
     }
     return rc;
 }
@@ -560,8 +646,8 @@ static void xe_report(void) {
     fprintf(stderr, "xe: weight_imports=%zu cache_hits=%zu evictions=%zu peak_import_bytes=%zu\n",
             g_imports, g_hits, g_evictions, g_peak_cache);
     if (g_moe_attempts || g_moe_map_skips || g_moe_failures) {
-        fprintf(stderr, "xe: moe_attempts=%zu moe_successes=%zu moe_skip_mapping=%zu moe_failures=%zu\n",
-                g_moe_attempts, g_moe_successes, g_moe_map_skips, g_moe_failures);
+        fprintf(stderr, "xe: moe_attempts=%zu moe_successes=%zu moe_arena_hits=%zu moe_skip_mapping=%zu moe_failures=%zu\n",
+                g_moe_attempts, g_moe_successes, g_moe_arena_hits, g_moe_map_skips, g_moe_failures);
     }
     xe_destroy(g_xe);
     pthread_mutex_unlock(&g_xe_lock);
@@ -632,18 +718,110 @@ static double xe_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-/* One submit per contiguous group of experts. Keep pinning bounded: do not
- * import an entire layer, and release these weights as soon as the fence signals. */
+static int xe_find_arena(const qwen4_xe_ctx *ctx, const uint8_t *ptr, size_t bytes, xe_import *out) {
+    uintptr_t p = (uintptr_t) ptr;
+    for (const xe_arena *a = ctx->arenas; a; a = a->next) {
+        uintptr_t base = (uintptr_t) a->mapped;
+        if (p >= base && p - base <= a->bytes && bytes <= a->bytes - (p - base)) {
+            VkDeviceSize off = (VkDeviceSize)(p - base);
+            if (off % ctx->limits.minStorageBufferOffsetAlignment != 0) return 0;
+            *out = (xe_import){ .buffer = a->buffer, .memory = VK_NULL_HANDLE, .offset = off };
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int qwen4_xe_setup_moe_arena(const uint8_t *src_gate, size_t gate_bytes,
+                             const uint8_t *src_up,   size_t up_bytes,
+                             const uint8_t *src_down, size_t down_bytes,
+                             const uint8_t **out_gate, const uint8_t **out_up, const uint8_t **out_down) {
+    if (!g_xe_enabled || !src_gate || !src_up || !src_down || !out_gate || !out_up || !out_down) return 1;
+    if (!gate_bytes || !up_bytes || !down_bytes) return 1;
+    const char *no_arena = getenv("QWEN4_XE_NO_ARENA");
+    if (no_arena && strcmp(no_arena, "1") == 0) return 1;
+
+    int rc = 1;
+    pthread_mutex_lock(&g_xe_lock);
+    qwen4_xe_ctx *ctx = xe_get_ctx();
+    if (!ctx || !ctx->packed_dot || ctx->quarantined) goto unlock;
+
+    size_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    if (align < 64u) align = 64u;
+    size_t g_aln = 0, u_aln = 0, d_aln = 0;
+    if (round_aligned(gate_bytes, align, &g_aln) != 0 ||
+        round_aligned(up_bytes,   align, &u_aln) != 0 ||
+        round_aligned(down_bytes, align, &d_aln) != 0 ||
+        g_aln > SIZE_MAX - u_aln || g_aln + u_aln > SIZE_MAX - d_aln) goto unlock;
+    size_t total = g_aln + u_aln + d_aln;
+    if (total > ctx->limits.maxStorageBufferRange || total > ctx->max_buffer) goto unlock;
+
+    xe_arena *a = calloc(1, sizeof(*a));
+    if (!a) { rc = -1; goto unlock; }
+    void *ptr = NULL;
+    if (xe_alloc_coherent(ctx, total, &a->buffer, &a->memory, &ptr) != 0) {
+        free(a);
+        goto unlock;
+    }
+    a->mapped = (uint8_t *) ptr;
+    a->bytes  = total;
+
+    memcpy(a->mapped,                 src_gate, gate_bytes);
+    memcpy(a->mapped + g_aln,         src_up,   up_bytes);
+    memcpy(a->mapped + g_aln + u_aln, src_down, down_bytes);
+
+    a->next = ctx->arenas;
+    ctx->arenas = a;
+    ctx->arena_bytes += total;
+    ctx->arena_count++;
+
+    *out_gate = a->mapped;
+    *out_up   = a->mapped + g_aln;
+    *out_down = a->mapped + g_aln + u_aln;
+    rc = 0;
+unlock:
+    pthread_mutex_unlock(&g_xe_lock);
+    return rc;
+}
+
+void qwen4_xe_release_moe_arenas(void) {
+    if (!g_xe_enabled) return;
+    pthread_mutex_lock(&g_xe_lock);
+    if (g_xe) xe_free_arenas_locked(g_xe);
+    pthread_mutex_unlock(&g_xe_lock);
+}
+
+/* One submit per MoE block. Uses pre-populated coherent unified-RAM arenas when
+ * available (zero userptr pins or dirty-page marks), or transient host imports. */
 static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
                         size_t experts, const qwen4_xe_route *route, size_t count,
                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg,
-                        const size_t *index, const float *mix) {
-    if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > 256 ||
+                        const size_t *slots, const float *mix) {
+    if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > QWEN4_XE_MOE_MAX_ROWS ||
         experts < 1 || experts > QWEN4_XE_MOE_MAX_EXPERTS || count < 1 || count > rows * 8) return 1;
     for (size_t i = 0; i < count; ++i)
         if (route[i].token >= rows || route[i].expert >= experts) return 1;
 
-    qwen4_xe_route tiles[256 * 8];
+    xe_mapping *maps[3] = {0};
+    xe_import w[3] = {0};
+    int in_arena[3] = {0};
+    int rc = 1;
+    VkResult status = VK_SUCCESS;
+    pthread_mutex_lock(&g_xe_lock);
+    qwen4_xe_ctx *ctx = xe_get_ctx();
+    if (!ctx || !ctx->packed_dot || ctx->quarantined) goto unlock;
+
+    size_t *index = NULL;
+    if (slots) {
+        index = ctx->moe_index;
+        for (size_t j = 0; j < count; ++j) index[j] = SIZE_MAX;
+        for (size_t j = 0; j < count; ++j) {
+            if (slots[j] >= count || index[slots[j]] != SIZE_MAX || !isfinite(mix[slots[j]])) goto unlock;
+            index[slots[j]] = j;
+        }
+    }
+
+    qwen4_xe_route *tiles = ctx->moe_tiles;
     size_t tile_count = 0;
     for (size_t i = 0; i < count;) {
         size_t j = i + 1;
@@ -654,19 +832,21 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     const size_t spans[8] = {rows * 8 * 292, experts * 512 * 8 * 84, experts * 512 * 8 * 84,
                              experts * 2048 * 2 * 144, (count + tile_count) * sizeof(*route),
                              count * 512 * sizeof(float), count * 2 * 292, count * 2048 * sizeof(float)};
-    xe_mapping *maps[3];
-    xe_import w[3] = {0};
-    int rc = 1;
-    VkResult status = VK_SUCCESS;
-    pthread_mutex_lock(&g_xe_lock);
-    for (unsigned i = 0; i < 3; ++i) {
-        maps[i] = xe_find_mapping(weights[i], spans[i+1]);
-        if (!maps[i] || !maps[i]->shared_reflink) { g_moe_map_skips++; goto unlock; }
-    }
-    qwen4_xe_ctx *ctx = xe_get_ctx();
-    if (!ctx || !ctx->packed_dot || ctx->quarantined || ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
+    if (ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
         ctx->limits.maxComputeWorkGroupCount[1] < count) goto unlock;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (xe_find_arena(ctx, weights[i], spans[i+1], &w[i])) {
+            in_arena[i] = 1;
+            continue;
+        }
+        maps[i] = xe_find_mapping(weights[i], spans[i+1]);
+        if (!maps[i] || (ctx->requires_shared_reflink && !maps[i]->shared_reflink)) {
+            g_moe_map_skips++;
+            goto unlock;
+        }
+    }
     g_moe_attempts++;
+    if (in_arena[0] && in_arena[1] && in_arena[2]) g_moe_arena_hits++;
     for (uint32_t phase = 0; phase < 3; ++phase) if (!ctx->moe_pipeline[phase]) {
         VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(phase) };
         VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
@@ -680,7 +860,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         status = vkCreateQueryPool(ctx->device, &query, NULL, &ctx->moe_timestamps);
         if (status != VK_SUCCESS) goto done;
     }
-    /* The scratch regions share one host import but have disjoint aligned ranges. */
+    /* The scratch regions share one native coherent buffer with disjoint aligned ranges. */
     size_t off[8] = {0}, scratch = 0;
     for (unsigned i = 0; i < 8; ++i) {
         if (i >= 1 && i <= 3) continue;
@@ -690,9 +870,10 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         scratch += used;
     }
     double t_import = xe_now_ms();
-    rc = xe_scratch(ctx, &ctx->moe_host, &ctx->moe_scratch, &ctx->moe_cap, scratch);
+    rc = xe_moe_scratch_ensure(ctx, scratch);
     if (rc) goto done;
     for (unsigned i = 0; i < 3; ++i) {
+        if (in_arena[i]) continue;
         rc = xe_import_host(ctx, weights[i], spans[i+1], maps[i]->base, maps[i]->mapped_bytes, &w[i]);
         if (rc) {
             fprintf(stderr, "xe: MoE weight import %u rc=%d offset=%zu bytes=%zu mapping_bytes=%zu\n",
@@ -795,7 +976,7 @@ done:
         g_moe_failures++;
         rc = -1;
     }
-    for (unsigned i = 0; i < 3; ++i) xe_release_import(ctx, &w[i]);
+    for (unsigned i = 0; i < 3; ++i) if (!in_arena[i]) xe_release_import(ctx, &w[i]);
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
     return rc;
@@ -812,12 +993,6 @@ int qwen4_xe_moe_block(const uint8_t *input, size_t rows, const uint8_t *const *
                        const qwen4_xe_route *route, size_t count, const size_t *slots, const float *mix,
                        float *out, float *parts, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
     (void)parts;
-    if (rows < 2 || rows > 256 || count != rows*8 || !slots || !mix || !out || !work) return 1;
-    size_t index[256*8];
-    for (size_t j=0; j<count; ++j) index[j]=SIZE_MAX;
-    for (size_t j=0; j<count; ++j) {
-        if (slots[j]>=count || index[slots[j]]!=SIZE_MAX || !isfinite(mix[slots[j]])) return 1;
-        index[slots[j]]=j;
-    }
-    return xe_moe_group(input, rows, weights, experts, route, count, out, timing, work, arg, index, mix);
+    if (rows < 2 || rows > QWEN4_XE_MOE_MAX_ROWS || count != rows*8 || !slots || !mix || !out || !work) return 1;
+    return xe_moe_group(input, rows, weights, experts, route, count, out, timing, work, arg, slots, mix);
 }

@@ -102,8 +102,8 @@ done:
 
 int main(int argc, char **argv) {
     setenv("QWEN4_XE_MOE_MIN_ROWS", "0", 1);
-    if (argc != 4 || !qwen4_xe_shared_gguf_dir() || qwen4_xe_enable() != 0) {
-        fprintf(stderr, "Set QWEN4_XE_REFLINK_DIR, then pass the three CIX shards\n");
+    if (argc != 4 || qwen4_xe_enable() != 0) {
+        fprintf(stderr, "Usage: %s <shard1.gguf> <shard2.gguf> <shard3.gguf>\n", argv[0]);
         return 2;
     }
     gguf_model_set set;

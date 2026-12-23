@@ -15,8 +15,18 @@ int qwen4_xe_untrack_mapping(const void *base);
 /* Returns zero only after a successful device completion. */
 int qwen4_xe_global_q8_0_prequant(const uint8_t *a, const uint8_t *b,
                                  float *c, size_t m, size_t n, size_t k);
-/* Grouped zero-copy CIX MoE prefill with overlapped CPU shared-expert callback. */
+
+/* Persistent unified-RAM MoE weight arena (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED):
+ * populated once at model init; zero userptr pins or dirty-page marks during inference. */
+int qwen4_xe_setup_moe_arena(const uint8_t *src_gate, size_t gate_bytes,
+                             const uint8_t *src_up,   size_t up_bytes,
+                             const uint8_t *src_down, size_t down_bytes,
+                             const uint8_t **out_gate, const uint8_t **out_up, const uint8_t **out_down);
+void qwen4_xe_release_moe_arenas(void);
+
+/* Grouped CIX MoE prefill with overlapped CPU shared-expert callback. */
 #define QWEN4_XE_MOE_MAX_EXPERTS 256u
+#define QWEN4_XE_MOE_MAX_ROWS    1024u
 typedef struct { uint32_t token, expert; } qwen4_xe_route;
 typedef struct { double import_ms, submit_ms, device_ms; } qwen4_xe_moe_timing;
 int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
