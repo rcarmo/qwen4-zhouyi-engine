@@ -56,7 +56,7 @@ struct qwen4_xe_ctx {
     VkFence fence;
     VkQueryPool moe_timestamps;
     uint32_t timestamp_bits;
-    int cache_enabled;
+    int cache_enabled, packed_dot;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_props;
     VkPhysicalDeviceLimits limits;
     VkPhysicalDeviceMemoryProperties memory_props;
@@ -339,8 +339,11 @@ static qwen4_xe_ctx *xe_create(void) {
                                     .queueFamilyIndex = ctx->queue_family, .queueCount = 1,
                                     .pQueuePriorities = &prio };
     const char *exts[] = { VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME };
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+    };
     VkPhysicalDeviceShaderFloat16Int8Features f16i8 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .pNext = &dot,
     };
     VkPhysicalDevice8BitStorageFeatures s8 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, .pNext = &f16i8,
@@ -348,6 +351,7 @@ static qwen4_xe_ctx *xe_create(void) {
     VkPhysicalDeviceFeatures2 enabled = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s8 };
     vkGetPhysicalDeviceFeatures2(ctx->physical, &enabled);
     if (!s8.storageBuffer8BitAccess || !f16i8.shaderInt8) goto fail;
+    ctx->packed_dot = dot.shaderIntegerDotProduct;
     enabled.features = (VkPhysicalDeviceFeatures){0};
     s8.uniformAndStorageBuffer8BitAccess = s8.storagePushConstant8 = VK_FALSE;
     f16i8.shaderFloat16 = VK_FALSE;
@@ -627,7 +631,7 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
         if (!maps[i] || !maps[i]->shared_reflink) goto unlock;
     }
     qwen4_xe_ctx *ctx = xe_get_ctx();
-    if (!ctx || ctx->quarantined || ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
+    if (!ctx || !ctx->packed_dot || ctx->quarantined || ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
         ctx->limits.maxComputeWorkGroupCount[1] < count) goto unlock;
     if (!ctx->moe_pipeline) {
         status = xe_pipeline(ctx, qwen4_xe_moe_spv, sizeof(qwen4_xe_moe_spv), &ctx->moe_pipeline);
