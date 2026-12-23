@@ -1,5 +1,6 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32) in;
 layout(std430, binding = 0) readonly buffer Input { uint x[]; };
@@ -74,14 +75,14 @@ void main() {
     uvec2 batch=route[pc.count+tile];
     uint expert=route[batch.x].y;
     vec2 acc[TILE];
-    for (uint t=0; t<TILE; ++t) acc[t]=vec2(0);
+    [[unroll]] for (uint t=0; t<TILE; ++t) acc[t]=vec2(0);
     if (pc.phase==0) {
         for (uint i=lane; i<128; i+=32) {
             uint block=i/16, grp=i%16;
             uint w=(expert*512+row)*672+block*84;
             uvec4 gw=q2_words(w,grp,false), uw=q2_words(w,grp,true);
             vec2 gs=q2_scales(w,grp,false), us=q2_scales(w,grp,true);
-            for (uint t=0; t<batch.y; ++t) {
+            [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
                 uint a=route[batch.x+t].x*584+block*73, o=a+1+grp*4;
                 ivec4 words=ivec4(x[o],x[o+1],x[o+2],x[o+3]);
                 float bsum=float(bitfieldExtract(int(x[a+65+grp/2]),int((grp%2)*16),16));
@@ -94,20 +95,20 @@ void main() {
         uint w=(expert*2048+row)*288+block*144;
         uvec4 dw=q4_words(w,grp);
         vec2 ds=q4_scales(w,grp);
-        for (uint t=0; t<batch.y; ++t) {
+        [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
             uint a=(batch.x+t)*146+block*73, o=a+1+grp*4;
             ivec4 words=ivec4(q[o],q[o+1],q[o+2],q[o+3]);
             float bsum=float(bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16));
             acc[t].x=uintBitsToFloat(q[a])*(ds.x*float(dot16(dw,words))-ds.y*bsum);
         }
     }
-    for (uint t=0; t<batch.y; ++t) parts[t][lane]=acc[t];
+    [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) parts[t][lane]=acc[t];
     barrier();
     for (uint stride=16; stride>0; stride/=2) {
-        if (lane<stride) for (uint t=0; t<batch.y; ++t) parts[t][lane]+=parts[t][lane+stride];
+        if (lane<stride) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) parts[t][lane]+=parts[t][lane+stride];
         barrier();
     }
-    if (lane==0) for (uint t=0; t<batch.y; ++t) {
+    if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
         uint assignment=batch.x+t;
         if (pc.phase==0) {
             vec2 guv=parts[t][0];
