@@ -1,12 +1,11 @@
 #version 450
-#extension GL_EXT_shader_8bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
 
 layout(local_size_x = 32) in;
 layout(std430, binding = 0) readonly buffer Input { uint x[]; };
-layout(std430, binding = 1) readonly buffer Gate { uint8_t g[]; };
-layout(std430, binding = 2) readonly buffer Up { uint8_t u[]; };
-layout(std430, binding = 3) readonly buffer Down { uint8_t d[]; };
+layout(std430, binding = 1) readonly buffer Gate { uint g[]; };
+layout(std430, binding = 2) readonly buffer Up { uint u[]; };
+layout(std430, binding = 3) readonly buffer Down { uint d[]; };
 layout(std430, binding = 4) readonly buffer Assignments { uvec2 route[]; }; // token, expert within span
 layout(std430, binding = 5) buffer Activation { float act[]; };
 layout(std430, binding = 6) buffer Quantised { uint q[]; };
@@ -14,26 +13,21 @@ layout(std430, binding = 7) writeonly buffer Output { float outv[]; };
 layout(push_constant) uniform Params { uint phase; } pc;
 shared vec2 parts[32];
 
-uint gu(uint off, bool up) { return up ? uint(u[off]) : uint(g[off]); }
-float gu_half(uint off, bool up) { return unpackHalf2x16(gu(off, up) | gu(off+1, up)<<8).x; }
-uint dn(uint off) { return uint(d[off]); }
-float dn_half(uint off) { return unpackHalf2x16(dn(off) | dn(off+1)<<8).x; }
-int signed_byte(uint word, uint byte_index) {
-    return bitfieldExtract(int(word), int(byte_index*8), 8);
-}
-
+uint gu_word(uint off, bool up) { return up ? u[off/4] : g[off/4]; }
+uint gu(uint off, bool up) { return (gu_word(off, up) >> ((off%4)*8)) & 255; }
+uint dn(uint off) { return (d[off/4] >> ((off%4)*8)) & 255; }
 // Each lane owns one 16-element group in a Q2_K superblock.
 float q2_group(uint w, uint a, uint grp, bool up) {
     uint s = gu(w+grp, up);
     uint wq = w + 16 + (grp/8)*32 + (grp%2)*16;
     uint shift = ((grp%8)/2)*2;
     int dot = 0;
-    for (uint j=0; j<16; ++j) {
-        uint idx=grp*16+j;
-        dot += signed_byte(x[a+1+idx/4],idx%4)*int((gu(wq+j,up)>>shift)&3);
+    for (uint j=0; j<4; ++j) {
+        uint packed=(gu_word(wq+4*j,up)>>shift)&0x03030303u;
+        dot += dotPacked4x8EXT(packed,int(x[a+1+grp*4+j]));
     }
     int bsum = bitfieldExtract(int(x[a+65+grp/2]), int((grp%2)*16), 16);
-    return uintBitsToFloat(x[a]) * (gu_half(w+80, up)*float(int(s&15)*dot) - gu_half(w+82, up)*float(int(s>>4)*bsum));
+    return uintBitsToFloat(x[a]) * (unpackHalf2x16(gu_word(w+80,up)).x*float(int(s&15)*dot) - unpackHalf2x16(gu_word(w+80,up)).y*float(int(s>>4)*bsum));
 }
 
 // Each lane owns 16 values. A Q4_K scale/min pair covers two such lanes.
@@ -43,12 +37,12 @@ float q4_group(uint w, uint a, uint grp) {
     uint m = sb<4 ? dn(w+8+p)&63 : (dn(w+12+p)>>4) | ((dn(w+8+p)>>6)<<4);
     uint wq=w+16+(sb/2)*32+(grp%2)*16, shift=(sb%2)*4;
     int dot=0;
-    for (uint j=0; j<16; ++j) {
-        uint idx=grp*16+j;
-        dot += signed_byte(q[a+1+idx/4],idx%4)*int((dn(wq+j)>>shift)&15);
+    for (uint j=0; j<4; ++j) {
+        uint packed=(d[wq/4+j]>>shift)&0x0f0f0f0fu;
+        dot += dotPacked4x8EXT(packed,int(q[a+1+grp*4+j]));
     }
     int bsum=bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16);
-    return uintBitsToFloat(q[a])*(dn_half(w)*float(int(s)*dot)-dn_half(w+2)*float(int(m)*bsum));
+    return uintBitsToFloat(q[a])*(unpackHalf2x16(d[w/4]).x*float(int(s)*dot)-unpackHalf2x16(d[w/4]).y*float(int(m)*bsum));
 }
 
 void quantise(uint assignment, uint block) {
