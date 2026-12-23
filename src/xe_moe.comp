@@ -1,6 +1,8 @@
 #version 450
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 32) in;
 layout(constant_id = 0) const uint PHASE = 0;
@@ -14,12 +16,12 @@ layout(std430, binding = 6) buffer Quantised { uint q[]; };
 layout(std430, binding = 7) writeonly buffer Output { vec4 outv[]; };
 layout(push_constant) uniform Params { uint phase; uint count; } pc;
 const uint TILE = 4;
-shared vec4 parts4[TILE][32];
+shared vec4 sg_parts[TILE][4];
 
 uint gu_word(uint off, bool up) { return up ? u[off/4] : g[off/4]; }
 uint gu(uint off, bool up) { return (gu_word(off, up) >> ((off%4)*8)) & 255; }
 uint dn(uint off) { return (d[off/4] >> ((off%4)*8)) & 255; }
-// Keep each lane's arithmetic and summation order independent of the tile size.
+
 vec2 q2_scales(uint w, uint grp, bool up) {
     uint s = gu(w+grp, up);
     return unpackHalf2x16(gu_word(w+80,up)) * vec2(s&15,s>>4);
@@ -35,7 +37,7 @@ vec2 q4_scales(uint w, uint grp) {
     return unpackHalf2x16(d[w/4]) * vec2(s,m);
 }
 uvec4 q4_words(uint w, uint grp) {
-    uint sb=grp/2, wq=(w+16+(sb/2)*32+(grp%2)*16)/4;
+    uint sb=grp/2, wq=(w+16+(sb/2)*32+(grp%2)*32/2)/4;
     return (uvec4(d[wq],d[wq+1],d[wq+2],d[wq+3]) >> ((sb%2)*4)) & 0x0f0f0f0fu;
 }
 int dot16(uvec4 packed, ivec4 a) {
@@ -99,19 +101,30 @@ void main() {
                                     us1.x*float(dot16(uw1,words))-us1.y*bsum);
                 }
             }
-            [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) parts4[t][lane]=acc[t];
-            barrier();
-            for (uint stride=16; stride>0; stride/=2) {
-                if (lane<stride) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) parts4[t][lane]+=parts4[t][lane+stride];
+            if (gl_NumSubgroups == 1u) {
+                [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    vec4 guv = subgroupAdd(acc[t]);
+                    if (subgroupElect()) {
+                        uint dst=(batch.x+base+t)*512+row0;
+                        act[dst]=(guv.x/(1.0+exp(-guv.x)))*guv.y;
+                        act[dst+1]=(guv.z/(1.0+exp(-guv.z)))*guv.w;
+                    }
+                }
+            } else {
+                [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    vec4 s = subgroupAdd(acc[t]);
+                    if (subgroupElect()) sg_parts[t][gl_SubgroupID] = s;
+                }
                 barrier();
+                if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    vec4 guv = sg_parts[t][0];
+                    for (uint sg=1u; sg<gl_NumSubgroups; ++sg) guv += sg_parts[t][sg];
+                    uint dst=(batch.x+base+t)*512+row0;
+                    act[dst]=(guv.x/(1.0+exp(-guv.x)))*guv.y;
+                    act[dst+1]=(guv.z/(1.0+exp(-guv.z)))*guv.w;
+                }
+                if (base+TILE<batch.y) barrier();
             }
-            if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
-                vec4 guv=parts4[t][0];
-                uint dst=(batch.x+base+t)*512+row0;
-                act[dst]=(guv.x/(1.0+exp(-guv.x)))*guv.y;
-                act[dst+1]=(guv.z/(1.0+exp(-guv.z)))*guv.w;
-            }
-            if (base+TILE<batch.y) barrier();
         }
     } else {
         uint row0=row*4;
@@ -122,25 +135,35 @@ void main() {
         vec2  ds0=q4_scales(w0,grp), ds1=q4_scales(w1,grp), ds2=q4_scales(w2,grp), ds3=q4_scales(w3,grp);
         for (uint base=0; base<batch.y; base+=TILE) {
             uint n=min(TILE, batch.y-base);
+            vec4 loc[TILE];
             [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
                 uint a=(batch.x+base+t)*146+block*73, o=a+1+grp*4;
                 ivec4 words=ivec4(q[o],q[o+1],q[o+2],q[o+3]);
                 float bsum=float(bitfieldExtract(int(q[a+65+grp/2]),int((grp%2)*16),16));
                 float qd=uintBitsToFloat(q[a]);
-                parts4[t][lane]=qd*vec4(ds0.x*float(dot16(dw0,words))-ds0.y*bsum,
-                                        ds1.x*float(dot16(dw1,words))-ds1.y*bsum,
-                                        ds2.x*float(dot16(dw2,words))-ds2.y*bsum,
-                                        ds3.x*float(dot16(dw3,words))-ds3.y*bsum);
+                loc[t]=qd*vec4(ds0.x*float(dot16(dw0,words))-ds0.y*bsum,
+                               ds1.x*float(dot16(dw1,words))-ds1.y*bsum,
+                               ds2.x*float(dot16(dw2,words))-ds2.y*bsum,
+                               ds3.x*float(dot16(dw3,words))-ds3.y*bsum);
             }
-            barrier();
-            for (uint stride=16; stride>0; stride/=2) {
-                if (lane<stride) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) parts4[t][lane]+=parts4[t][lane+stride];
+            if (gl_NumSubgroups == 1u) {
+                [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    vec4 sum = subgroupAdd(loc[t]);
+                    if (subgroupElect()) outv[(batch.x+base+t)*512+row] = sum;
+                }
+            } else {
+                [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    vec4 s = subgroupAdd(loc[t]);
+                    if (subgroupElect()) sg_parts[t][gl_SubgroupID] = s;
+                }
                 barrier();
+                if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
+                    vec4 sum = sg_parts[t][0];
+                    for (uint sg=1u; sg<gl_NumSubgroups; ++sg) sum += sg_parts[t][sg];
+                    outv[(batch.x+base+t)*512+row] = sum;
+                }
+                if (base+TILE<batch.y) barrier();
             }
-            if (lane==0) [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
-                outv[(batch.x+base+t)*512+row]=parts4[t][0];
-            }
-            if (base+TILE<batch.y) barrier();
         }
     }
 }

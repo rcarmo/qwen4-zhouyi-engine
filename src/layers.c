@@ -446,7 +446,7 @@ static inline float gdn_mad_dot_128(float *row, const float *other, float scale,
 #if defined(QWEN4_HAVE_XE)
 static size_t xe_dense_min_rows(void) {
     const char *s = getenv("QWEN4_XE_DENSE_MIN_ROWS");
-    if (!s || !*s) return 64u;
+    if (!s || !*s) return 160u;
     long v = strtol(s, NULL, 10);
     if (v <= 0) return SIZE_MAX;
     return v < 4 ? 4u : (size_t) v;
@@ -462,15 +462,32 @@ static size_t xe_dense_pct(const char *env_name, size_t def_pct) {
 }
 
 typedef struct {
-    const uint8_t *a_q8;
+    const float   *a_f32;
     const uint8_t *w_q8;
     float         *c;
     size_t         m, n, k;
 } xe_q8_tail_job;
 
+static int matmul_q8_0_f32_cpu_only(const float *A, const uint8_t *B_q8, float *C,
+                                    size_t M, size_t N, size_t K) {
+    if (M == 0) return 0;
+    const size_t row_bytes = (K / 32u) * 34u;
+    const size_t total = M * row_bytes;
+    uint8_t stk[16384];
+    uint8_t *aq = total <= sizeof(stk) ? stk : malloc(total);
+    if (!aq) return -1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (!omp_in_parallel() && M >= 16u)
+#endif
+    for (size_t r = 0; r < M; r++) q8_0_quant_row(A + r * K, aq + r * row_bytes, K);
+    int rc = matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
+    if (aq != stk) free(aq);
+    return rc;
+}
+
 static int xe_q8_tail_cb(void *opaque) {
     xe_q8_tail_job *j = (xe_q8_tail_job *) opaque;
-    return j->m > 0 ? matmul_q8_0_prequant_cpu(j->a_q8, j->w_q8, j->c, j->m, j->n, j->k) : 0;
+    return matmul_q8_0_f32_cpu_only(j->a_f32, j->w_q8, j->c, j->m, j->n, j->k);
 }
 
 static int run_xe_coop_q8_0_f32(const float *in_mat, const uint8_t *w_q8, float *out_mat,
@@ -481,38 +498,23 @@ static int run_xe_coop_q8_0_f32(const float *in_mat, const uint8_t *w_q8, float 
     const size_t pct = xe_dense_pct(pct_env, def_pct);
     if (pct == 0u) return 1;
 
-    const size_t q8_row = (K / 32u) * 34u;
-    uint8_t *aq = malloc(M * q8_row);
-    if (!aq) return -1;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && M >= 16u)
-#endif
-    for (size_t r = 0; r < M; r++) {
-        q8_0_quant_row(in_mat + r * K, aq + r * q8_row, K);
-    }
-
     size_t xe_m = (pct >= 100u) ? M : (((M * pct / 100u + 3u) / 4u) * 4u);
     if (xe_m < 4u || xe_m > M) xe_m = M;
     xe_q8_tail_job tail = {
-        .a_q8 = aq + xe_m * q8_row,
-        .w_q8 = w_q8,
-        .c    = out_mat + xe_m * N,
-        .m    = M - xe_m,
-        .n    = N,
-        .k    = K,
+        .a_f32 = in_mat + xe_m * K,
+        .w_q8  = w_q8,
+        .c     = out_mat + xe_m * N,
+        .m     = M - xe_m,
+        .n     = N,
+        .k     = K,
     };
-    int rc = qwen4_xe_dense_q8_0_coop(aq, w_q8, out_mat, xe_m, N, K,
-                                      tail.m > 0 ? xe_q8_tail_cb : NULL, &tail);
-    if (rc != 0) {
-        rc = matmul_q8_0_prequant_cpu(aq, w_q8, out_mat, M, N, K);
-    }
-    free(aq);
-    return rc;
+    return qwen4_xe_dense_q8_0_f32_coop(in_mat, w_q8, out_mat, xe_m, N, K,
+                                        tail.m > 0 ? xe_q8_tail_cb : NULL, &tail);
 }
 
 typedef struct {
     const float    *input;
-    const uint8_t  *in_q8;
+    const float    *tail_in;
     const uint16_t *ba_weight;
     const uint8_t  *qkv_weight;
     float          *ba_out;
@@ -526,7 +528,7 @@ static int xe_ssm_qkv_cb(void *opaque) {
     if (matmul_bf16_f32(j->input, j->ba_weight, j->ba_out, j->seq_len, 64u, 2048u) != 0)
         return -1;
     if (j->tail_m > 0 &&
-        matmul_q8_0_prequant_cpu(j->in_q8, j->qkv_weight, j->qkv_tail_out,
+        matmul_q8_0_f32_cpu_only(j->tail_in, j->qkv_weight, j->qkv_tail_out,
                                  j->tail_m, 12288u, 2048u) != 0) {
         return -1;
     }
@@ -779,7 +781,7 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
 
     /* 1. Grouped RMSNorm per 2048-wide stream, scaled by [2048, 4] gamma */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 1)
+#pragma omp parallel for schedule(dynamic, 1) if (!omp_in_parallel() && n_tokens >= 1)
 #endif
     for (size_t ts = 0; ts < n_tokens * QWEN4_HC_STREAMS; ts++) {
         size_t t = ts / QWEN4_HC_STREAMS;
@@ -853,7 +855,7 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
         int nonfinite = 0;
         const size_t n_chunks = n_tokens * 8u; /* 8 * 256 = 2048 -> 8 chunks even at T=1! */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:nonfinite) if (!omp_in_parallel())
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:nonfinite) if (!omp_in_parallel())
 #endif
         for (size_t tc = 0; tc < n_chunks; tc++) {
             const size_t t = tc / 8u;
@@ -1668,7 +1670,7 @@ static int run_coop_out_q8_0(struct prefill_ctx *npu, int use_npu, int slot_id,
     if (!use_npu || !npu || !npu->ready || M < NPU_DENSE_MIN_ROWS) {
 #if defined(QWEN4_HAVE_XE)
         int xrc = run_xe_coop_q8_0_f32(in_mat, w_q8, out_mat, M, N, K,
-                                       "QWEN4_XE_OUT_PCT", 70u);
+                                       "QWEN4_XE_OUT_PCT", 55u);
         if (xrc <= 0) return xrc;
 #endif
         return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
@@ -1752,23 +1754,14 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
 #if defined(QWEN4_HAVE_XE)
     if (!use_npu_ssm && ctx->qkv_gate_type == GGML_T_Q8_0 &&
         qwen4_xe_is_enabled() && (size_t) seq_len >= xe_dense_min_rows()) {
-        const size_t pct = xe_dense_pct("QWEN4_XE_DENSE_PCT", 75u);
+        const size_t pct = xe_dense_pct("QWEN4_XE_DENSE_PCT", 65u);
         if (pct > 0u) {
-            const size_t q8_row = (2048u / 32u) * 34u;
-            uint8_t *aq = malloc((size_t) seq_len * q8_row);
-            if (!aq) goto out;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 16)
-#endif
-            for (int t = 0; t < seq_len; t++) {
-                q8_0_quant_row(input + (size_t) t * 2048u, aq + (size_t) t * q8_row, 2048u);
-            }
             size_t xe_m = (pct >= 100u) ? (size_t) seq_len
                         : ((((size_t) seq_len * pct / 100u + 3u) / 4u) * 4u);
             if (xe_m < 4u || xe_m > (size_t) seq_len) xe_m = (size_t) seq_len;
             xe_ssm_qkv_job job = {
                 .input        = input,
-                .in_q8        = aq + xe_m * q8_row,
+                .tail_in      = input + xe_m * 2048u,
                 .ba_weight    = (const uint16_t *) ctx->beta_alpha_weight,
                 .qkv_weight   = (const uint8_t *) ctx->qkv_gate_weight,
                 .ba_out       = ba,
@@ -1776,12 +1769,11 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
                 .seq_len      = (size_t) seq_len,
                 .tail_m       = (size_t) seq_len - xe_m,
             };
-            if (qwen4_xe_dense_q8_0_coop(aq, (const uint8_t *) ctx->qkv_gate_weight,
-                                         qkvz, xe_m, 12288u, 2048u,
-                                         xe_ssm_qkv_cb, &job) == 0) {
+            if (qwen4_xe_dense_q8_0_f32_coop(input, (const uint8_t *) ctx->qkv_gate_weight,
+                                             qkvz, xe_m, 12288u, 2048u,
+                                             xe_ssm_qkv_cb, &job) == 0) {
                 xe_qkv_done = 1;
             }
-            free(aq);
         }
     }
 #endif
@@ -1919,7 +1911,7 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
     const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
     const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
         int kh = h % QWEN4_SSM_K_HEADS;
@@ -2478,7 +2470,7 @@ int ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count) {
 
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(dynamic, 1)
 #endif
     for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
         int kh = h % QWEN4_SSM_K_HEADS;
@@ -3210,7 +3202,7 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
 #if defined(QWEN4_HAVE_XE)
     if (!use_npu_qsa && qkv_all_q8 &&
         qwen4_xe_is_enabled() && (size_t) seq_len >= xe_dense_min_rows()) {
-        const size_t pct = xe_dense_pct("QWEN4_XE_QSA_PCT", 85u);
+        const size_t pct = xe_dense_pct("QWEN4_XE_QSA_PCT", 75u);
         if (pct > 0u) {
             size_t xe_m = (pct >= 100u) ? (size_t) seq_len
                         : ((((size_t) seq_len * pct / 100u + 3u) / 4u) * 4u);
@@ -3921,7 +3913,7 @@ int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
         const size_t q8_w_row = (QWEN4_N_EMBD / 32u) * 34u;
         int sh_fail = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:sh_fail)
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:sh_fail)
 #endif
         for (size_t s = 0; s < 8u; s++) {
             const size_t r0 = s * slice_n;

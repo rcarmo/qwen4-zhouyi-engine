@@ -123,6 +123,26 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
 
         if (out_total_allowed) *out_total_allowed = n_all;
         if (n_all > 0) {
+#if defined(__x86_64__)
+            if (!getenv("QWEN4_PERF_ONLY") && max_freq > 0 && min_freq > 0 &&
+                min_freq * 100L >= max_freq * 60L) {
+                /* Hybrid x86_64 (P+E cores sharing AVX2/AVX-VNNI): order P-cores first, E-cores second */
+                int order[QWEN4_MAX_DETECTED_CPUS];
+                for (int i = 0; i < n_all; i++) order[i] = i;
+                for (int i = 1; i < n_all; i++) {
+                    int k = order[i];
+                    int j = i;
+                    while (j > 0 && freq[order[j - 1]] < freq[k]) {
+                        order[j] = order[j - 1];
+                        j--;
+                    }
+                    order[j] = k;
+                }
+                int n_copy = n_all < max_cpus ? n_all : max_cpus;
+                for (int i = 0; i < n_copy; i++) out_cpus[i] = cand[order[i]];
+                return n_copy;
+            }
+#endif
             int n_perf = 0;
             /* Prefer architectural cpu_capacity when heterogeneous; otherwise max_freq */
             if (max_cap > 0 && min_cap > 0 && min_cap * 100L < max_cap * 65L) {
@@ -177,6 +197,21 @@ static inline void qwen4_setup_omp_topology(char **argv, const char *default_spi
     int n_perf = qwen4_detect_perf_cpus(cpus, QWEN4_MAX_DETECTED_CPUS, &total_allowed);
     if (n_perf < 1) n_perf = 1;
 
+    int want_xe = 0, want_cpu_only = 0;
+    if (argv) {
+        for (int a = 1; argv[a]; a++) {
+            if (strcmp(argv[a], "--xe") == 0) want_xe = 1;
+            else if (strcmp(argv[a], "--cpu-only") == 0) want_cpu_only = 1;
+        }
+    }
+    const char *eff_spin = default_spincount;
+    if ((want_xe && !want_cpu_only) ||
+        (n_perf > 8 && default_spincount && strcmp(default_spincount, "300000") == 0)) {
+        /* ~50 us spin avoids futex syscalls on fast CPU barriers while sleeping promptly
+         * during multi-millisecond vkWaitForFences so Iris Xe gets full package TDP! */
+        eff_spin = "20000";
+    }
+
     char nth_buf[32];
     snprintf(nth_buf, sizeof(nth_buf), "%d", n_perf);
 
@@ -200,8 +235,8 @@ static inline void qwen4_setup_omp_topology(char **argv, const char *default_spi
             if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", nth_buf, 0);
             if (!getenv("OMP_DYNAMIC"))     setenv("OMP_DYNAMIC", "false", 0);
             if (!getenv("GOMP_CPU_AFFINITY") && off > 0) setenv("GOMP_CPU_AFFINITY", aff_buf, 0);
-            if (!getenv("GOMP_SPINCOUNT") && default_spincount)
-                setenv("GOMP_SPINCOUNT", default_spincount, 0);
+            if (!getenv("GOMP_SPINCOUNT") && eff_spin)
+                setenv("GOMP_SPINCOUNT", eff_spin, 0);
             execv(exe_path, argv);
         }
     }
@@ -210,8 +245,8 @@ static inline void qwen4_setup_omp_topology(char **argv, const char *default_spi
 #endif
     if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", nth_buf, 0);
     if (!getenv("OMP_DYNAMIC"))     setenv("OMP_DYNAMIC", "false", 0);
-    if (!getenv("GOMP_SPINCOUNT") && default_spincount)
-        setenv("GOMP_SPINCOUNT", default_spincount, 0);
+    if (!getenv("GOMP_SPINCOUNT") && eff_spin)
+        setenv("GOMP_SPINCOUNT", eff_spin, 0);
     (void) total_allowed;
 }
 

@@ -30,6 +30,9 @@ void qwen4_xe_release_moe_arenas(void);
 int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
                              size_t m, size_t n, size_t k,
                              int (*work)(void *), void *arg);
+int qwen4_xe_dense_q8_0_f32_coop(const float *a_f32, const uint8_t *b_q8, float *c,
+                                 size_t m, size_t n, size_t k,
+                                 int (*work)(void *), void *arg);
 
 /* Grouped CIX MoE prefill with overlapped CPU shared-expert callback. */
 #define QWEN4_XE_MOE_MAX_EXPERTS 256u

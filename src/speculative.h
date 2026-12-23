@@ -206,6 +206,8 @@ typedef void (*qwen4_prefill_cb)(size_t total_tokens, size_t cached_tokens,
                                  size_t processed_tokens, double elapsed_ms,
                                  void *user_data);
 
+#define QWEN4_NGRAM_HASH_BUCKETS 4096u
+
 typedef struct {
     forward_pass_ctx       *engine;
     qwen4_mtp_ctx          *mtp;        /* optional (may be NULL or !mtp->ready) */
@@ -213,6 +215,9 @@ typedef struct {
     int                    *tokens;     /* [capacity] materialized token IDs (0..n_cached-1) */
     size_t                  capacity;
     size_t                  n_cached;
+    int32_t                *ngram_prev; /* [capacity] O(1) bigram hash-chain links */
+    size_t                  ngram_indexed;
+    int32_t                 ngram_head[QWEN4_NGRAM_HASH_BUCKETS];
 
     /* Lazily allocated pool of multi-branch CoW hybrid checkpoints (`vllm#75424` + `vllm#75697`). */
     qwen4_state_checkpoint *ckpts[QWEN4_MAX_CHECKPOINTS];

@@ -45,7 +45,7 @@ static void spec_rms_norm_copy(const float *x, const float *gamma, size_t n,
 
 #if defined(QWEN4_HAVE_XE)
 typedef struct {
-    const uint8_t *a_q8;
+    const float   *a_f32;
     const uint8_t *w_q8;
     float         *c;
     size_t         m, n, k;
@@ -53,7 +53,17 @@ typedef struct {
 
 static int spec_xe_tail_cb(void *opaque) {
     spec_xe_tail_job *j = (spec_xe_tail_job *) opaque;
-    return j->m > 0 ? matmul_q8_0_prequant_cpu(j->a_q8, j->w_q8, j->c, j->m, j->n, j->k) : 0;
+    if (j->m == 0) return 0;
+    const size_t rb = (j->k / 32u) * 34u;
+    uint8_t *aq = malloc(j->m * rb);
+    if (!aq) return -1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (!omp_in_parallel() && j->m >= 16u)
+#endif
+    for (size_t r = 0; r < j->m; r++) q8_0_quant_row(j->a_f32 + r * j->k, aq + r * rb, j->k);
+    int rc = matmul_q8_0_prequant_cpu(aq, j->w_q8, j->c, j->m, j->n, j->k);
+    free(aq);
+    return rc;
 }
 #endif
 
@@ -62,27 +72,18 @@ static int spec_linear(const float *x, const void *w, uint32_t w_type,
     if (w_type == GGML_T_Q8_0) {
 #if defined(QWEN4_HAVE_XE)
         const char *emin = getenv("QWEN4_XE_DENSE_MIN_ROWS");
-        long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 32;
+        long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 160;
         if (qwen4_xe_is_enabled() && min_r > 0 && M >= (size_t)(min_r * 4) &&
             (N & 3u) == 0 && (K & 63u) == 0) {
-            const size_t q8_row = (K / 32u) * 34u;
-            uint8_t *aq = malloc(M * q8_row);
-            if (aq) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && M >= 16u)
-#endif
-                for (size_t r = 0; r < M; r++) q8_0_quant_row(x + r * K, aq + r * q8_row, K);
-                size_t xe_m = ((M * 70u / 100u + 3u) / 4u) * 4u;
-                if (xe_m < 4u || xe_m > M) xe_m = M;
-                spec_xe_tail_job tail = {
-                    .a_q8 = aq + xe_m * q8_row, .w_q8 = (const uint8_t *) w,
-                    .c = y + xe_m * N, .m = M - xe_m, .n = N, .k = K
-                };
-                int rc = qwen4_xe_dense_q8_0_coop(aq, (const uint8_t *) w, y, xe_m, N, K,
-                                                  tail.m > 0 ? spec_xe_tail_cb : NULL, &tail);
-                if (rc != 0) rc = matmul_q8_0_prequant_cpu(aq, (const uint8_t *) w, y, M, N, K);
-                free(aq);
-                return rc;
+            size_t xe_m = ((M * 65u / 100u + 3u) / 4u) * 4u;
+            if (xe_m < 4u || xe_m > M) xe_m = M;
+            spec_xe_tail_job tail = {
+                .a_f32 = x + xe_m * K, .w_q8 = (const uint8_t *) w,
+                .c = y + xe_m * N, .m = M - xe_m, .n = N, .k = K
+            };
+            if (qwen4_xe_dense_q8_0_f32_coop(x, (const uint8_t *) w, y, xe_m, N, K,
+                                             tail.m > 0 ? spec_xe_tail_cb : NULL, &tail) == 0) {
+                return 0;
             }
         }
 #endif
@@ -596,16 +597,72 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
         if (use_q8)  q8_0_quant_row(x, x_q8, QWEN4_N_EMBD);
         if (use_q8k) q8k_quant_row(x, x_q8k, QWEN4_N_EMBD);
 
-        int expert_fail[QWEN4_TOP_K] = {0};
+        int any_m_fail = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+        const int nth_m = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+        const int nth_m = 1;
 #endif
-        for (int k = 0; k < QWEN4_TOP_K; k++) {
-            int eid = sel_ids[t * QWEN4_TOP_K + k];
-            expert_fail[k] = mtp_run_single_expert(mtp, x, x_q8, x_q8k, eid, exp_out[k]);
+        if (nth_m > 8 && mtp->gate_exp_type == GGML_T_Q4_K &&
+            mtp->up_exp_type == GGML_T_Q4_K && mtp->down_exp_type == GGML_T_Q4_K) {
+            float act_m[QWEN4_TOP_K][QWEN4_FFN_EXP];
+            uint8_t act_qm[QWEN4_TOP_K][(QWEN4_FFN_EXP / 256u) * 292u];
+            const size_t gu_rb = (QWEN4_N_EMBD / 256u) * 144u;
+            const size_t dn_rb = (QWEN4_FFN_EXP / 256u) * 144u;
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:any_m_fail)
+#endif
+            {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
+                    int k = kt / 4, s = kt % 4;
+                    int eid = sel_ids[t * QWEN4_TOP_K + k];
+                    size_t r0 = (size_t) s * 128u;
+                    const uint8_t *gw = mtp->gate_exps + (size_t) eid * mtp->gate_exp_stride + r0 * gu_rb;
+                    const uint8_t *uw = mtp->up_exps   + (size_t) eid * mtp->up_exp_stride   + r0 * gu_rb;
+                    float gs[128], us[128];
+                    if (matmul_q4k_q8k_prequant(x_q8k, gw, gs, 1, 128u, QWEN4_N_EMBD) != 0 ||
+                        matmul_q4k_q8k_prequant(x_q8k, uw, us, 1, 128u, QWEN4_N_EMBD) != 0) {
+                        any_m_fail = 1;
+                    } else {
+                        for (size_t i = 0; i < 128u; i++) act_m[k][r0 + i] = spec_silu(gs[i]) * us[i];
+                    }
+                }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int k = 0; k < QWEN4_TOP_K; k++) {
+                    if (!any_m_fail) q8k_quant_row(act_m[k], act_qm[k], QWEN4_FFN_EXP);
+                }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
+                    if (any_m_fail) continue;
+                    int k = kt / 4, s = kt % 4;
+                    int eid = sel_ids[t * QWEN4_TOP_K + k];
+                    size_t r0 = (size_t) s * 512u;
+                    const uint8_t *dw = mtp->down_exps + (size_t) eid * mtp->down_exp_stride + r0 * dn_rb;
+                    if (matmul_q4k_q8k_prequant(act_qm[k], dw, exp_out[k] + r0, 1, 512u, QWEN4_FFN_EXP) != 0) {
+                        any_m_fail = 1;
+                    }
+                }
+            }
+        } else {
+            int expert_fail[QWEN4_TOP_K] = {0};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+            for (int k = 0; k < QWEN4_TOP_K; k++) {
+                int eid = sel_ids[t * QWEN4_TOP_K + k];
+                expert_fail[k] = mtp_run_single_expert(mtp, x, x_q8, x_q8k, eid, exp_out[k]);
+            }
+            for (int k = 0; k < QWEN4_TOP_K; k++) any_m_fail |= (expert_fail[k] != 0);
         }
+        if (any_m_fail) goto cleanup;
         for (int k = 0; k < QWEN4_TOP_K; k++) {
-            if (expert_fail[k] != 0) goto cleanup;
             float w = sel_w[t * QWEN4_TOP_K + k];
             for (int d = 0; d < QWEN4_N_EMBD; d++) {
                 dst[d] += w * exp_out[k][d];
@@ -870,7 +927,11 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
     if (mtp_flush_deferred(mtp) != 0) return -1;
 
     const char *ep0 = getenv("QWEN4_MTP_PMIN");
-    if (ep0 && *ep0 && p_min <= 0.0f) p_min = strtof(ep0, NULL);
+    if (ep0 && *ep0) {
+        if (p_min <= 0.0f) p_min = strtof(ep0, NULL);
+    } else if (p_min <= 0.0f) {
+        p_min = 0.15f;
+    }
     float chain_pmin = 0.75f;
     const char *epc = getenv("QWEN4_MTP_CHAIN_PMIN");
     if (epc && *epc) chain_pmin = strtof(epc, NULL);
@@ -905,6 +966,7 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
     const int saved_pos = mtp->pos;
     float step_h[QWEN4_HC_DIM];
     int n_drafted = 0;
+    int step0_eval = 0;
     int rc = 0;
 
     for (int i = 0; i < n_max; i++) {
@@ -936,14 +998,16 @@ int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
                 break;
             }
         }
+        if (i == 0) step0_eval = 1;
         if (req_p > 0.0f && top_p < req_p) break;
         out_draft[n_drafted++] = best_id;
         /* Only spend compute chaining step `i + 1` when current step is highly confident! */
         if (i + 1 < n_max && top_p < chain_pmin) break;
     }
 
-    /* Retain step 0 (`id_last` at `saved_pos`) in `kv_cache` so catchup reuses it in 0.000 ms! */
-    if (rc == 0 && n_drafted >= 1) {
+    /* Retain step 0 (`id_last` at `saved_pos`) in `kv_cache` whenever step 0 ran
+     * (even when `n_drafted == 0` due to `p_min`) so catchup reuses it in 0.000 ms! */
+    if (rc == 0 && step0_eval) {
         if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) saved_pos + 1u) != 0) {
             rc = -1;
         } else {
@@ -1309,6 +1373,203 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     qwen4_ngram_config_default(&params->ngram);
 }
 
+static inline uint32_t ngram_hash_bigram(int t0, int t1) {
+    uint32_t h = ((uint32_t) t0 * 2654435761u) ^ ((uint32_t) t1 * 2246822519u);
+    return (h ^ (h >> 16)) & (QWEN4_NGRAM_HASH_BUCKETS - 1u);
+}
+
+static void session_reset_ngram_index(qwen4_session *sess) {
+    if (!sess) return;
+    sess->ngram_indexed = 0;
+    for (size_t i = 0; i < QWEN4_NGRAM_HASH_BUCKETS; i++) sess->ngram_head[i] = -1;
+}
+
+static void session_sync_ngram_index(qwen4_session *sess) {
+    if (!sess || !sess->ngram_prev) return;
+    if (sess->n_cached < 2u) {
+        if (sess->ngram_indexed > 0u) session_reset_ngram_index(sess);
+        return;
+    }
+    const size_t target = sess->n_cached - 1u;
+    if (target < sess->ngram_indexed) {
+        session_reset_ngram_index(sess);
+    }
+    for (size_t i = sess->ngram_indexed; i < target; i++) {
+        uint32_t h = ngram_hash_bigram(sess->tokens[i], sess->tokens[i + 1u]);
+        sess->ngram_prev[i] = sess->ngram_head[h];
+        sess->ngram_head[h] = (int32_t) i;
+    }
+    sess->ngram_indexed = target;
+}
+
+static size_t session_ngram_simple_indexed(const qwen4_session *sess,
+                                           uint16_t size_ngram, uint16_t size_mgram,
+                                           int sampled, int *out_draft,
+                                           int *out_matched, int rank) {
+    if (!sess || !sess->ngram_prev || size_ngram < 2u) {
+        return qwen4_ngram_simple_draft(size_ngram, size_mgram,
+                                        sess ? sess->tokens : NULL,
+                                        sess ? sess->n_cached : 0u,
+                                        sampled, out_draft, out_matched, rank);
+    }
+    if (out_matched) *out_matched = 0;
+    const int *tokens = sess->tokens;
+    const size_t cur_len = sess->n_cached;
+    if (!tokens || !out_draft || size_mgram < size_ngram) return 0;
+
+    const size_t n_draft_min = (size_t) size_ngram;
+    const size_t n_draft_max = (size_t) size_mgram;
+    const size_t min_guard = (out_matched && n_draft_max > 31u) ? n_draft_min : n_draft_max;
+    if (cur_len <= n_draft_min + min_guard + 1u || n_draft_min > 64u) return 0;
+
+    int pattern[64];
+    for (size_t k = 0; k + 1u < n_draft_min; k++) {
+        pattern[k] = tokens[cur_len - n_draft_min + 1u + k];
+    }
+    pattern[n_draft_min - 1u] = sampled;
+
+    const uint32_t h = ngram_hash_bigram(pattern[n_draft_min - 2u], sampled);
+    const size_t j_max = cur_len - n_draft_min - 1u;
+    const size_t bpos_max = j_max + n_draft_min - 2u;
+    const size_t bpos_min = n_draft_min - 1u;
+
+    size_t match_pos = 0, best_span = 0, first_match = 0;
+    int candidates = 0;
+
+    for (int32_t bp = sess->ngram_head[h]; bp >= (int32_t) bpos_min; bp = sess->ngram_prev[bp]) {
+        if ((size_t) bp > bpos_max) continue;
+        size_t j = (size_t) bp - (n_draft_min - 2u);
+        if (rank && first_match && (first_match - j) > 4096u) break;
+        if (tokens[j + n_draft_min - 1u] != sampled) continue;
+        if (memcmp(tokens + j, pattern, n_draft_min * sizeof(int)) != 0) continue;
+
+        if (!rank) { match_pos = j; break; }
+        if (!first_match) first_match = j;
+        if (cur_len - j - n_draft_min >= n_draft_min) {
+            size_t span = ngram_match_span(tokens, cur_len, n_draft_min, j);
+            if (span > best_span) { match_pos = j; best_span = span; }
+        }
+        if (++candidates == 16 || best_span >= 128u) break;
+    }
+
+    if (match_pos == 0) return 0;
+    size_t avail = cur_len - (match_pos + n_draft_min);
+    size_t copy_max = n_draft_max < avail ? n_draft_max : avail;
+    if (copy_max < n_draft_min) return 0;
+
+    if (out_matched) {
+        *out_matched = (int)(rank ? best_span : ngram_match_span(tokens, cur_len, n_draft_min, match_pos));
+    }
+    memcpy(out_draft, tokens + match_pos + n_draft_min, copy_max * sizeof(int));
+    return copy_max;
+}
+
+static size_t session_ngram_propose_indexed(const qwen4_session *sess,
+                                            const qwen4_ngram_config *cfg,
+                                            qwen4_ngram_adaptive_state *st,
+                                            int id_last, int max_draft, int *out_draft) {
+    if (!sess || !cfg || !sess->tokens || !out_draft || max_draft < (int) cfg->size_ngram) {
+        if (cfg && cfg->adaptive && st) ngram_adaptive_miss(st);
+        return 0;
+    }
+    uint16_t eff_mgram = cfg->size_mgram;
+    int ceiling = 0;
+    if (cfg->adaptive && st) {
+        int remaining = max_draft < (int) cfg->size_mgram ? max_draft : (int) cfg->size_mgram;
+        int max_rung = cfg->wide_alone ? k_adaptive_widths[4] : k_adaptive_normal_cap;
+        ceiling = min3_i((int) cfg->size_mgram, remaining, max_rung);
+        int width = ngram_adaptive_probe_limit(st, (int) cfg->size_mgram, remaining, cfg->wide_alone);
+        if (width < (int) cfg->size_ngram) {
+            ngram_adaptive_miss(st);
+            return 0;
+        }
+        eff_mgram = (uint16_t) width;
+    } else if ((int) eff_mgram > max_draft) {
+        eff_mgram = (uint16_t) max_draft;
+    }
+    int match = 0;
+    int wide_probe = (cfg->adaptive && st && (int) eff_mgram > k_adaptive_normal_cap);
+    int need_match = wide_probe || (cfg->adaptive && cfg->retry && st);
+    size_t got = session_ngram_simple_indexed(sess, cfg->size_ngram, eff_mgram,
+                                              id_last, out_draft, need_match ? &match : NULL, cfg->rank);
+    if (cfg->adaptive && st) {
+        st->last_match = match;
+        st->last_ceiling = ceiling;
+        if (wide_probe && got > 0) got = (size_t) ngram_adaptive_fit_wide((int) got, match);
+        if (got == 0) ngram_adaptive_miss(st);
+    }
+    return got;
+}
+
+/* Neural-anchored 4-gram suffix extension: when MTP step 0 predicts `mtp_tok0` from the
+ * true 40-layer hidden state (without self-chaining step 1), check in O(1) if the 4-gram
+ * `[hist[-2], hist[-1], id_last, mtp_tok0]` occurred earlier in context and append 1..2
+ * continuation tokens (`verify_batch <= 4`, zero extra `blk.40` draft cost!). */
+static int session_mtp_extend_draft(const qwen4_session *sess, int id_last,
+                                    int max_draft, int *draft) {
+    if (!sess || !sess->ngram_prev || sess->n_cached < 6u || max_draft < 2) return 0;
+    const int *tokens = sess->tokens;
+    const size_t cur_len = sess->n_cached;
+    const int mtp_tok0 = draft[0];
+    const int t_m1 = tokens[cur_len - 1u];
+    const int t_m2 = tokens[cur_len - 2u];
+    const uint32_t h = ngram_hash_bigram(id_last, mtp_tok0);
+
+    size_t best_bp = 0;
+    size_t best_span = 0;
+    size_t first_bp = 0;
+    int cands = 0;
+    int tri_next = -1;
+    int tri_unanimous = 0;
+
+    for (int32_t bp = sess->ngram_head[h]; bp >= 2; bp = sess->ngram_prev[bp]) {
+        if ((size_t) bp + 3u > cur_len) continue;
+        if (first_bp && (first_bp - (size_t) bp) > 8192u) break;
+        if (tokens[bp] != id_last || tokens[bp + 1] != mtp_tok0) continue;
+        if (tokens[bp - 1] != t_m1) continue;
+
+        /* Track unanimous 3-gram `[t_{-1}, id_last, mtp_tok0] -> next` fallback */
+        int cand_next = tokens[bp + 2];
+        if (tri_next < 0) {
+            tri_next = cand_next;
+            tri_unanimous = 1;
+        } else if (tri_next != cand_next) {
+            tri_unanimous = 0;
+        }
+
+        if (tokens[bp - 2] != t_m2) continue;
+
+        if (!first_bp) first_bp = (size_t) bp;
+        size_t span = 4u;
+        while (span < 32u && (size_t) bp >= span - 1u && cur_len >= span - 1u &&
+               tokens[(size_t) bp + 1u - span] == tokens[cur_len + 1u - span]) {
+            span++;
+        }
+        if (span > best_span) {
+            best_span = span;
+            best_bp = (size_t) bp;
+        }
+        if (++cands == 16 || best_span >= 32u) break;
+    }
+
+    if (best_bp == 0) {
+        if (tri_unanimous && tri_next >= 0 && max_draft >= 2) {
+            draft[1] = tri_next;
+            return 1;
+        }
+        return 0;
+    }
+    size_t avail = cur_len - (best_bp + 2u);
+    if (avail == 0) return 0;
+    size_t want_ext = (best_span >= 6u) ? 3u : 2u;
+    if (want_ext > avail) want_ext = avail;
+    if ((int)(1u + want_ext) > max_draft) want_ext = (size_t)(max_draft - 1);
+    if (want_ext == 0) return 0;
+
+    memcpy(draft + 1, tokens + best_bp + 2u, want_ext * sizeof(int));
+    return (int) want_ext;
+}
+
 int qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_ctx *mtp) {
     if (!sess || !engine) return -1;
     memset(sess, 0, sizeof(*sess));
@@ -1316,12 +1577,14 @@ int qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_
     sess->mtp = mtp;
     sess->capacity = engine->context_len > 0 ? engine->context_len : QWEN4_DEFAULT_CONTEXT;
     sess->tokens = malloc(sess->capacity * sizeof(int));
+    sess->ngram_prev = malloc(sess->capacity * sizeof(int32_t));
     sess->lineage_full_tokens = malloc(sess->capacity * sizeof(int));
     sess->step_ckpt = calloc(1, sizeof(qwen4_state_checkpoint));
-    if (!sess->tokens || !sess->lineage_full_tokens || !sess->step_ckpt) {
+    if (!sess->tokens || !sess->ngram_prev || !sess->lineage_full_tokens || !sess->step_ckpt) {
         qwen4_session_cleanup(sess);
         return -1;
     }
+    session_reset_ngram_index(sess);
     sess->end_think_id          = -1;
     sess->lineage_base_slot     = -1;
     sess->lineage_prev_out_slot = -1;
@@ -1333,6 +1596,7 @@ int qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_
 void qwen4_session_reset(qwen4_session *sess) {
     if (!sess) return;
     sess->n_cached = 0;
+    session_reset_ngram_index(sess);
     sess->ckpt_clock = 0;
     sess->lineage_base_slot     = -1;
     sess->lineage_prev_out_slot = -1;
@@ -1357,6 +1621,7 @@ void qwen4_session_cleanup(qwen4_session *sess) {
         free(sess->ckpts[i]);
     }
     free(sess->tokens);
+    free(sess->ngram_prev);
     free(sess->lineage_full_tokens);
     free(sess->step_ckpt);
     free(sess->logits_scratch);
@@ -1669,6 +1934,7 @@ static int session_restore_branched_checkpoint(qwen4_session *sess, int slot, in
     if (use_mtp && qwen4_mtp_truncate(sess->mtp, c->pos) != 0) return -1;
     if (c->pos > 0) memcpy(sess->tokens, c->tokens, (size_t) c->pos * sizeof(int));
     sess->n_cached = (size_t) c->pos;
+    session_reset_ngram_index(sess);
     sess->ckpt_stamp[slot] = ++sess->ckpt_clock;
     return 0;
 }
@@ -1754,6 +2020,7 @@ int qwen4_session_generate(qwen4_session *sess,
             /* Diverged at pos 0 -> preserve all existing checkpoints' KV tails before resetting live state! */
             session_preserve_divergent_kv_above(sess, 0);
             sess->n_cached = 0;
+            session_reset_ngram_index(sess);
             forward_pass_reset(sess->engine);
             if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
         }
@@ -1961,6 +2228,10 @@ int qwen4_session_generate(qwen4_session *sess,
     int verify_batch[1 + QWEN4_SPEC_MAX_DRAFT];
     int verify_argmax[1 + QWEN4_SPEC_MAX_DRAFT];
     int draft[QWEN4_SPEC_MAX_DRAFT];
+    const int allow_mtp_ext = use_ngram && use_mtp && !getenv("QWEN4_NO_MTP_EXTEND");
+    int mtp_ext_cooldown = 0;
+    int mtp_ext_miss_streak = 0;
+    if (use_ngram) session_sync_ngram_index(sess);
 
     while (!res.stopped_eos && !res.stopped_callback && ngenerated < params->max_tokens) {
         const int remaining_gen = params->max_tokens - ngenerated;
@@ -1973,6 +2244,7 @@ int qwen4_session_generate(qwen4_session *sess,
         if (max_draft < 0) max_draft = 0;
 
         int n_draft = 0;
+        int n_mtp_ext = 0;
         int used_ngram = 0;
         int used_mtp = 0;
         int forced_end_think = 0;
@@ -1981,10 +2253,11 @@ int qwen4_session_generate(qwen4_session *sess,
             forced_end_think = 1;
         }
 
+        if (use_ngram) session_sync_ngram_index(sess);
+
         if (!forced_end_think && max_draft > 0 && use_ngram) {
-            n_draft = (int) qwen4_ngram_propose(&params->ngram, &ngram_st,
-                                                sess->tokens, sess->n_cached,
-                                                id_last, max_draft, draft);
+            n_draft = (int) session_ngram_propose_indexed(sess, &params->ngram, &ngram_st,
+                                                          id_last, max_draft, draft);
             if (n_draft > 0) {
                 used_ngram = 1;
                 res.ngram_drafts++;
@@ -1998,6 +2271,14 @@ int qwen4_session_generate(qwen4_session *sess,
                 goto cleanup;
             }
             if (n_draft > 0) {
+                if (n_draft == 1 && allow_mtp_ext) {
+                    if (mtp_ext_cooldown > 0) {
+                        mtp_ext_cooldown--;
+                    } else {
+                        n_mtp_ext = session_mtp_extend_draft(sess, id_last, max_draft, draft);
+                        n_draft += n_mtp_ext;
+                    }
+                }
                 used_mtp = 1;
                 res.mtp_drafts++;
                 res.mtp_offered += (uint64_t) n_draft;
@@ -2086,6 +2367,16 @@ int qwen4_session_generate(qwen4_session *sess,
                                 verify_elapsed_us);
         } else if (used_mtp) {
             res.mtp_accepted += (uint64_t) (hit_stop ? (accepted + 1) : accepted);
+            if (n_mtp_ext > 0) {
+                if (accepted >= 2) {
+                    mtp_ext_miss_streak = 0;
+                } else if (accepted == 1) {
+                    if (++mtp_ext_miss_streak >= 2) {
+                        mtp_ext_cooldown = 4;
+                        mtp_ext_miss_streak = 0;
+                    }
+                }
+            }
         }
 
         /* Catch up MTP KV cache on the `1 + accepted` newly committed tokens
