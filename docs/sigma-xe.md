@@ -2,7 +2,7 @@
 
 Use the original CIX engine checkpoint: the three ggml-org `Q2_K` shards (882 tensors) and the separate Unsloth `Q8_0` MTP sidecar (32 tensors). On Sigma they are in `projects/models/Qwen4-35B-A3B-Q2_K-ggml-org/` relative to the workspace. Check the files with `sha256sum --check SHA256SUMS` from that directory. `SOURCES.txt` records the pinned URLs. GSQ-RCO is a different checkpoint and is not part of this verification.
 
-The [Sigma benchmark archive](benchmarks/sigma-xe/README.md) contains the tuned MoE reports, fixtures, end-to-end agentic logs, and checkpoint file checksums. When `--xe` is passed with `QWEN4_XE_REFLINK_DIR`, the engine dispatches batched MoE prefill chunks (`n_rows >= 128`, configurable via `QWEN4_XE_MOE_MIN_ROWS`) to Iris Xe and keeps single-row decode on the multi-row AVX-VNNI CPU path unless `QWEN4_XE_Q8_DECODE=1` is explicitly set.
+The [Sigma benchmark archive](benchmarks/sigma-xe/README.md) contains the tuned MoE reports, fixtures, end-to-end agentic logs, and checkpoint file checksums. When `--xe` is passed, `forward_pass_init` populates one persistent coherent unified-RAM MoE weight arena (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) per layer, drops the unmapped source GGUF page-cache spans (`madvise` + `posix_fadvise`), dispatches batched MoE prefill chunks (`n_rows >= 16`, configurable via `QWEN4_XE_MOE_MIN_ROWS`) directly to Iris Xe with zero `userptr` pins or dirty-page marks, and shares the same unified WB-cached pointers with the multi-row AVX-VNNI CPU decode path.
 
 ## CPU verification
 
@@ -30,7 +30,14 @@ This runs a separate foreground server at `http://127.0.0.1:9932/v1`; it does no
 
 On an isolated CPU-only tool loop with this speculation profile and low reasoning effort (`0,2,4,6` P-cores), the initial port (C07a) decoded at 3.86–4.27 tok/s (1.90 tok/s including prefill; 125.7 s total). After adding multi-row AVX-VNNI/AVX2/F16C `Q8_0`, `Q2_K`, `Q4_K`, `4x8` transposed `BF16`, VNNI `q2h` draft-head, GDN, and QSA kernels (C26–C27), the same three-turn CPU-only tool loop prefills at **20.4–24.8 tok/s** and decodes at **11.2–12.7 tok/s** (**38.3–39.0 s** total; **4.80–4.89 tok/s** end to end, 3.28× faster). Warm short-prompt decode on four P-cores reaches **10.75 tok/s** without MTP (`93.0 ms/tok`) and **10.87–10.94 tok/s** with MTP2 (`91.4 ms/tok`).
 
-For an opt-in Vulkan foreground instance (`>= 128`-row MoE prefill on Iris Xe, decode on AVX-VNNI CPU), build with `ENABLE_XE=1` and run `QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include serve-cix-xe`. On the warm three-turn tool loop, `--xe` completed 80/80 batched MoE dispatches with zero errors at **19.9 tok/s** prefill and **9.26–12.0 tok/s** decode (**48.7 s** total; **4.64 tok/s** end to end). Keep `--cpu-only` as the default Sigma serving profile: across 40 distinct layers (`12.5 GiB` of MoE weights), `i915_gem_userptr`'s writable page pins mark cloned `MAP_SHARED` Btrfs `O_TMPFILE` pages dirty on unpin (`set_page_dirty_lock`), incurring kernel dirty-page throttling that leaves `--cpu-only` ~3.5 s faster on a 337-token 40-layer prefill despite Iris Xe winning isolated 128-row MoE blocks (`57.7 ms` vs `108.8 ms`).
+For the fastest overall Sigma profile (`--xe`: batched `>= 16`-row MoE prefill on Iris Xe over persistent unified-RAM coherent arenas, single-row decode on 4-P-core AVX-VNNI CPU, no `QWEN4_XE_REFLINK_DIR` required), build with `ENABLE_XE=1` and run:
+
+```bash
+QWEN4_CPUSET=0,2,4,6 GOMP_SPINCOUNT=0 bash scripts/project-env.sh make \
+    ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include serve-cix-xe
+```
+
+Because `i915` rejects `I915_USERPTR_READ_ONLY` (`-ENODEV`) on Gen12 and marks writable `userptr` pages dirty on unpin (`set_page_dirty_lock`), C28 replaces per-layer `userptr` imports with persistent native `HOST_CACHED` Vulkan arenas set up once at model load. Isolated 128-row MoE block latency dropped from **57.7 ms** to **29.5–29.9 ms** (`20.2–22.0 ms` GPU device, **0.000 ms** import, **3.3×** faster than CPU), `/proc/meminfo` `Dirty:` stayed flat (`1–4.5 MiB` across 320 dispatches, `Writeback: 0 kB`), and the warm three-turn agentic tool loop reached **26.6 tok/s mean prefill (30.4 tok/s peak on 337 tokens)**, **10.6–12.5 tok/s decode**, and **5.92 tok/s end to end** (`40.0 s` for 237 output tokens; `320/320` arena hits, zero errors).
 
 ## Vulkan build and validation
 

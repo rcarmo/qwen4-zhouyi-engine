@@ -13,6 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -32,6 +37,30 @@ static double profile_now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
 }
+
+#if defined(QWEN4_HAVE_XE) && defined(__linux__)
+static void xe_drop_gguf_span(const gguf_model_set *set, const void *ptr, size_t len) {
+    long pg_l = sysconf(_SC_PAGESIZE);
+    if (!set || !ptr || !len || pg_l <= 0) return;
+    const size_t pg = (size_t) pg_l;
+    const uintptr_t p = (uintptr_t) ptr;
+    for (int s = 0; s < set->n_shards; s++) {
+        const gguf_file *sh = &set->shards[s];
+        const uintptr_t sb = (uintptr_t) sh->base;
+        if (!sh->base || p < sb || p - sb >= sh->file_size) continue;
+        uintptr_t beg = (p + pg - 1u) & ~(pg - 1u);
+        uintptr_t end = (p + len) & ~(pg - 1u);
+        if (end > beg) {
+            /* Unmap PTEs first so folio_mapped() == 0, then evict clean file page cache. */
+            (void) madvise((void *) beg, (size_t)(end - beg), MADV_DONTNEED);
+            if (sh->fd >= 0) {
+                (void) posix_fadvise(sh->fd, (off_t)(beg - sb), (off_t)(end - beg), POSIX_FADV_DONTNEED);
+            }
+        }
+        break;
+    }
+}
+#endif
 
 int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
                       size_t cache_slots, size_t cache_bytes) {
@@ -106,6 +135,27 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
         blk->gate_exps = (const uint8_t *) gd;
         blk->up_exps   = (const uint8_t *) ud;
         blk->down_exps = (const uint8_t *) dd;
+#if defined(QWEN4_HAVE_XE)
+        if (qwen4_xe_is_enabled() &&
+            blk->gate_exp_type == GGML_T_Q2_K &&
+            blk->up_exp_type   == GGML_T_Q2_K &&
+            blk->down_exp_type == GGML_T_Q4_K) {
+            const uint8_t *ag = NULL, *au = NULL, *ad = NULL;
+            if (qwen4_xe_setup_moe_arena((const uint8_t *) gd, gs,
+                                         (const uint8_t *) ud, us,
+                                         (const uint8_t *) dd, ds,
+                                         &ag, &au, &ad) == 0) {
+                blk->gate_exps = ag;
+                blk->up_exps   = au;
+                blk->down_exps = ad;
+#if defined(__linux__)
+                xe_drop_gguf_span(set, gd, gs);
+                xe_drop_gguf_span(set, ud, us);
+                xe_drop_gguf_span(set, dd, ds);
+#endif
+            }
+        }
+#endif
     }
 
     size_t ctx_cap = QWEN4_DEFAULT_CONTEXT;
@@ -325,6 +375,9 @@ void forward_pass_cleanup(forward_pass_ctx *ctx) {
         ctx->ssm_state[b] = NULL;
     }
     expert_cache_cleanup(&ctx->expert_cache);
+#if defined(QWEN4_HAVE_XE)
+    qwen4_xe_release_moe_arenas();
+#endif
 
     free(ctx->ws_streams);
     free(ctx->ws_mixed);
@@ -480,15 +533,20 @@ static int xe_shared_cb(void *opaque) {
 static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
                              const float *ffn_in, size_t n_rows,
                              const int *sel_ids, const float *sel_w, float *ffn_out) {
-    const size_t n_chunks = (n_rows + 255u) / 256u;
+    const size_t max_r = QWEN4_XE_MOE_MAX_ROWS;
+    const size_t n_chunks = (n_rows + max_r - 1u) / max_r;
     const size_t q8k_in_row = (QWEN4_N_EMBD / 256u) * 292u;
     const uint8_t *weights[3] = { blk->gate_exps, blk->up_exps, blk->down_exps };
+    qwen4_xe_route *route = malloc(max_r * QWEN4_TOP_K * sizeof(*route));
+    size_t         *slots = malloc(max_r * QWEN4_TOP_K * sizeof(*slots));
+    if (!route || !slots) { free(route); free(slots); return 1; }
+    int rc = 0;
     size_t r0 = 0;
     for (size_t ci = 0; ci < n_chunks; ci++) {
         const size_t rem_rows = n_rows - r0;
         const size_t rem_chunks = n_chunks - ci;
         const size_t chunk = (rem_rows + rem_chunks - 1u) / rem_chunks;
-        if (chunk < 2u || chunk > 256u) return 1;
+        if (chunk < 2u || chunk > max_r) { rc = 1; break; }
 
         const float *c_in  = ffn_in  + r0 * QWEN4_N_EMBD;
         float       *c_out = ffn_out + r0 * QWEN4_N_EMBD;
@@ -508,20 +566,20 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         memset(cnt_e, 0, sizeof(cnt_e));
         const size_t tot = chunk * QWEN4_TOP_K;
         unsigned max_e = 0;
+        int bad_id = 0;
         for (size_t i = 0; i < tot; i++) {
             unsigned e = (unsigned) c_ids[i];
-            if (e >= QWEN4_N_EXPERTS) return -1;
+            if (e >= QWEN4_N_EXPERTS) { bad_id = 1; break; }
             cnt_e[e]++;
             if (e > max_e) max_e = e;
         }
+        if (bad_id) { rc = -1; break; }
         size_t acc = 0;
         for (unsigned e = 0; e <= max_e; e++) {
             off_e[e] = acc;
             acc += cnt_e[e];
         }
 
-        qwen4_xe_route route[256 * QWEN4_TOP_K];
-        size_t slots[256 * QWEN4_TOP_K];
         for (size_t i = 0; i < tot; i++) {
             unsigned e = (unsigned) c_ids[i];
             size_t p = off_e[e]++;
@@ -532,11 +590,14 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         xe_shared_job job = { blk, c_in, chunk, c_out };
         if (qwen4_xe_moe_block(c_q8k, chunk, weights, max_e + 1u, route, tot,
                                slots, c_w, c_out, NULL, NULL, xe_shared_cb, &job) != 0) {
-            return 1;
+            rc = 1;
+            break;
         }
         r0 += chunk;
     }
-    return 0;
+    free(route);
+    free(slots);
+    return rc;
 }
 #endif
 
@@ -719,7 +780,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (qwen4_xe_is_enabled() && !ctx->npu_prefill &&
         blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 128u;
+        size_t xe_min_rows = 16u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);
