@@ -427,16 +427,24 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
 
 /* A device loss during submit does not prove that the queue never acquired
  * the command buffer. Treat it exactly like an unsuccessful wait. */
-static VkResult xe_submit(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_t count,
-                          const VkSubmitInfo *info, VkFence fence) {
+static VkResult xe_submit_work(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_t count,
+                          const VkSubmitInfo *info, VkFence fence, int (*work)(void *), void *arg, int *work_rc) {
     VkResult rc = vkQueueSubmit(ctx->queue, 1, info, fence);
-    if (rc == VK_SUCCESS) rc = vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, XE_FENCE_TIMEOUT_NS);
+    if (rc == VK_SUCCESS) {
+        if (work) *work_rc = work(arg);
+        rc = vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, XE_FENCE_TIMEOUT_NS);
+    }
     else if (rc != VK_ERROR_DEVICE_LOST) return rc;
     if (rc != VK_SUCCESS) {
         ctx->quarantined = ctx->unresolved = 1;
         for (size_t i = 0; i < count; ++i) maps[i]->retained = 1;
     }
     return rc;
+}
+
+static VkResult xe_submit(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_t count,
+                          const VkSubmitInfo *info, VkFence fence) {
+    return xe_submit_work(ctx, maps, count, info, fence, NULL, NULL, NULL);
 }
 
 static int xe_dispatch(qwen4_xe_ctx *ctx, const uint8_t *a, const uint8_t *b, float *c,
@@ -577,6 +585,8 @@ static qwen4_xe_ctx *xe_get_ctx(void) {
 int qwen4_xe_global_q8_0_prequant(const uint8_t *a, const uint8_t *b,
                                  float *c, size_t m, size_t n, size_t k) {
     if (!g_xe_enabled) return 1;
+    /* Batched CPU projections may run while the MoE owner holds g_xe_lock. */
+    if (m != 1) return 1;
     int rc = 1;
     pthread_mutex_lock(&g_xe_lock);
     if (!a || !b || !c || m != 1 || n < 256 || k < 512 || k % 32 ||
@@ -611,9 +621,9 @@ static double xe_now_ms(void) {
 
 /* One submit per contiguous group of experts. Keep pinning bounded: do not
  * import an entire layer, and release these weights as soon as the fence signals. */
-int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
+static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
                         size_t experts, const qwen4_xe_route *route, size_t count,
-                        float *out, qwen4_xe_moe_timing *timing) {
+                        float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
     if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > 256 ||
         experts < 1 || experts > QWEN4_XE_MOE_MAX_EXPERTS || count < 1 || count > rows * 8) return 1;
     for (size_t i = 0; i < count; ++i)
@@ -702,11 +712,11 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
         vkCmdResetQueryPool(ctx->cmd, ctx->moe_timestamps, 0, 2);
         vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->moe_timestamps, 0);
     }
-    const uint32_t work[] = {512, 2, 2048};
+    const uint32_t workgroups[] = {512, 2, 2048};
     for (uint32_t phase = 0; phase < 3; ++phase) {
         uint32_t params[] = { phase, (uint32_t)count };
         vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
-        vkCmdDispatch(ctx->cmd, work[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);
+        vkCmdDispatch(ctx->cmd, workgroups[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
             .dstAccessMask = phase == 2 ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT };
         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -718,7 +728,8 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
     if (status != VK_SUCCESS) goto done;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
     const double t = xe_now_ms();
-    status = xe_submit(ctx, maps, 3, &si, ctx->fence);
+    int work_rc = 0;
+    status = xe_submit_work(ctx, maps, 3, &si, ctx->fence, work, arg, &work_rc);
     if (timing) timing->submit_ms += xe_now_ms() - t;
     /* The command can still reference all three import objects and scratch. */
     if (ctx->unresolved) goto unlock;
@@ -731,6 +742,7 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
         uint64_t mask = UINT64_MAX >> (64u - ctx->timestamp_bits);
         timing->device_ms += (double)((ticks[1] - ticks[0]) & mask) * ctx->limits.timestampPeriod / 1e6;
     }
+    if (work_rc != 0) goto done;
     const float *result = (const float *)(host + off[7]);
     for (size_t i = 0; i < count*2048; ++i) if (!isfinite(result[i])) goto done;
     memcpy(out, result, spans[7]);
@@ -745,4 +757,29 @@ done:
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
     return rc;
+}
+
+int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
+                       const qwen4_xe_route *route, size_t count, float *out, qwen4_xe_moe_timing *timing) {
+    return xe_moe_group(input, rows, weights, experts, route, count, out, timing, NULL, NULL);
+}
+
+/* The supplied work must execute batched CPU-only projections; callbacks
+ * running single-row Xe operations or mutating mappings are not permitted. */
+int qwen4_xe_moe_block(const uint8_t *input, size_t rows, const uint8_t *const *weights, size_t experts,
+                       const qwen4_xe_route *route, size_t count, const size_t *slots, const float *mix,
+                       float *out, float *parts, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
+    if (rows < 2 || rows > 256 || count != rows*8 || !slots || !mix || !out || !parts || !work) return 1;
+    for (size_t j=0; j<count; ++j) if (slots[j]>=count) return 1;
+    int rc=xe_moe_group(input, rows, weights, experts, route, count, parts, timing, work, arg);
+    if (rc) return rc;
+    size_t index[256*8];
+    for (size_t j=0; j<count; ++j) index[j]=0;
+    for (size_t j=0; j<count; ++j) {
+        if (index[slots[j]]) return 1;
+        index[slots[j]]=j+1;
+    }
+    for (size_t j=0; j<count; ++j) for (size_t d=0; d<2048; ++d)
+        out[(j/8)*2048+d]+=mix[j]*parts[(index[j]-1)*2048+d];
+    return 0;
 }
