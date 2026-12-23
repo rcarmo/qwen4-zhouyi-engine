@@ -18,6 +18,35 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(__x86_64__)
+#include <immintrin.h>
+#include "quant_simd.h"
+#define ENGINE_AVX2 __attribute__((target("avx2")))
+static ENGINE_AVX2 inline int moe_madd_check_2048_x86(float *dst, const float *eo, float w) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i bad = _mm256_setzero_si256();
+    __m256 vw = _mm256_set1_ps(w);
+    for (int d = 0; d < QWEN4_N_EMBD; d += 16) {
+        __m256 y0 = _mm256_add_ps(_mm256_loadu_ps(dst + d + 0), _mm256_mul_ps(vw, _mm256_loadu_ps(eo + d + 0)));
+        __m256 y1 = _mm256_add_ps(_mm256_loadu_ps(dst + d + 8), _mm256_mul_ps(vw, _mm256_loadu_ps(eo + d + 8)));
+        _mm256_storeu_ps(dst + d + 0, y0);
+        _mm256_storeu_ps(dst + d + 8, y1);
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y0), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y1), exp_mask), exp_mask));
+    }
+    return _mm256_testz_si256(bad, bad) ? 0 : -1;
+}
+#endif
+static inline int moe_madd_check_2048(float *dst, const float *eo, float w) {
+#if defined(__x86_64__)
+    if (qwen4_x86_get_kernels()->has_avx2) return moe_madd_check_2048_x86(dst, eo, w);
+#endif
+    for (int d = 0; d < QWEN4_N_EMBD; d++) {
+        dst[d] += w * eo[d];
+        if (!isfinite(dst[d])) return -1;
+    }
+    return 0;
+}
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -153,6 +182,50 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
                 xe_drop_gguf_span(set, ud, us);
                 xe_drop_gguf_span(set, dd, ds);
 #endif
+            }
+        }
+        if (qwen4_xe_is_enabled()) {
+            const uint8_t *d_srcs[2];
+            size_t         d_lens[2];
+            const uint8_t *d_outs[2];
+            int            d_kinds[2];
+            size_t         nd = 0;
+
+            if (blk->is_qsa) {
+                if (blk->qsa.q_type == GGML_T_Q8_0 && blk->qsa.q_weight) {
+                    d_srcs[nd] = (const uint8_t *) blk->qsa.q_weight;
+                    d_lens[nd] = 8192u * (2048u / 32u) * 34u;
+                    d_kinds[nd++] = 0;
+                }
+                if (blk->qsa.output_type == GGML_T_Q8_0 && blk->qsa.output_weight) {
+                    d_srcs[nd] = (const uint8_t *) blk->qsa.output_weight;
+                    d_lens[nd] = 2048u * (4096u / 32u) * 34u;
+                    d_kinds[nd++] = 1;
+                }
+            } else {
+                if (blk->ssm.qkv_gate_type == GGML_T_Q8_0 && blk->ssm.qkv_gate_weight) {
+                    d_srcs[nd] = (const uint8_t *) blk->ssm.qkv_gate_weight;
+                    d_lens[nd] = 12288u * (2048u / 32u) * 34u;
+                    d_kinds[nd++] = 2;
+                }
+                if (blk->ssm.out_type == GGML_T_Q8_0 && blk->ssm.out_weight) {
+                    d_srcs[nd] = (const uint8_t *) blk->ssm.out_weight;
+                    d_lens[nd] = 2048u * (4096u / 32u) * 34u;
+                    d_kinds[nd++] = 3;
+                }
+            }
+            if (nd > 0 && qwen4_xe_setup_dense_spans(nd, d_srcs, d_lens, d_outs) == 0) {
+                for (size_t di = 0; di < nd; di++) {
+                    switch (d_kinds[di]) {
+                        case 0: blk->qsa.q_weight        = d_outs[di]; break;
+                        case 1: blk->qsa.output_weight   = d_outs[di]; break;
+                        case 2: blk->ssm.qkv_gate_weight = d_outs[di]; break;
+                        case 3: blk->ssm.out_weight      = d_outs[di]; break;
+                    }
+#if defined(__linux__)
+                    xe_drop_gguf_span(set, d_srcs[di], d_lens[di]);
+#endif
+                }
             }
         }
 #endif
@@ -486,12 +559,12 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
                                   const uint8_t *gw, uint32_t gw_type,
                                   const uint8_t *uw, uint32_t uw_type,
                                   const uint8_t *dw, uint32_t dw_type, float *out_rows) {
-    float gate_stack[8 * QWEN4_FFN_EXP];
-    float up_stack[8 * QWEN4_FFN_EXP];
-    float act_stack[8 * QWEN4_FFN_EXP];
-    float *gate_out = cnt <= 8 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
-    float *up_out   = cnt <= 8 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
-    float *act      = cnt <= 8 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float gate_stack[16 * QWEN4_FFN_EXP];
+    float up_stack[16 * QWEN4_FFN_EXP];
+    float act_stack[16 * QWEN4_FFN_EXP];
+    float *gate_out = cnt <= 16 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float *up_out   = cnt <= 16 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float *act      = cnt <= 16 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
     int rc = -1;
     if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
     if (matmul_q8k_any_prequant(x_q8k, gw, gw_type, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
@@ -664,19 +737,33 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             if (expert_fail[k] != 0) return -1;
-            float w = sel_w[k];
-            for (int d = 0; d < QWEN4_N_EMBD; d++) {
-                ffn_out[d] += w * exp_out[k][d];
-                if (!isfinite(ffn_out[d])) return -1;
-            }
+            if (moe_madd_check_2048(ffn_out, exp_out[k], sel_w[k]) != 0) return -1;
         }
         return 0;
     }
 
-    /* Small multi-row speculative verify fast path (T = 2..4): 1 OpenMP barrier per block,
-     * fusing gate + up + SwiGLU + q8k + down in L1 cache with 2x1 / 4x1 SVE2 kernels! */
+#if defined(QWEN4_HAVE_XE)
+    if (n_rows >= 5u && qwen4_xe_is_enabled() && !ctx->npu_prefill &&
+        blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
+        blk->down_exp_type == GGML_T_Q4_K) {
+        size_t xe_min_rows = 16u;
+        const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
+        if (emr && *emr) {
+            long v = strtol(emr, NULL, 10);
+            if (v <= 0) xe_min_rows = SIZE_MAX;
+            else if (v >= 2) xe_min_rows = (size_t) v;
+        }
+        if (n_rows >= xe_min_rows &&
+            xe_run_moe_chunks(ctx, blk, ffn_in, n_rows, sel_ids, sel_w, ffn_out) == 0) {
+            return 0;
+        }
+    }
+#endif
+
+    /* Small/medium multi-row speculative verify fast path (T = 2..15, including N-Gram 9 & 13):
+     * 1 OpenMP barrier per block, fusing gate + up + SwiGLU + q8k + down in L1 cache! */
     const size_t small_exp_bytes = blk->gate_exp_stride + blk->up_exp_stride + blk->down_exp_stride;
-    if (n_rows >= 2u && n_rows <= 4u &&
+    if (n_rows >= 2u && n_rows <= 15u &&
         n_rows * QWEN4_TOP_K * 3u <= ctx->expert_cache.max_entries &&
         n_rows * QWEN4_TOP_K <= ctx->expert_cache.max_bytes / small_exp_bytes) {
         if (shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out) != 0) return -1;
@@ -686,9 +773,9 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         const size_t tot_s = n_rows * QWEN4_TOP_K;
         for (size_t i = 0; i < tot_s; i++) counts_s[sel_ids[i]]++;
 
-        int act_eids[32];
+        int act_eids[128];
         int map_u[QWEN4_N_EXPERTS];
-        size_t offs_s[33];
+        size_t offs_s[129];
         size_t n_act = 0;
         offs_s[0] = 0;
         for (int e = 0; e < QWEN4_N_EXPERTS; e++) {
@@ -703,15 +790,16 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
 
         const size_t q8k_row = (QWEN4_N_EMBD / 256u) * 292u;
-        uint8_t in_q8k[4 * (QWEN4_N_EMBD / 256u) * 292u];
-        uint8_t grp_q8k[32 * (QWEN4_N_EMBD / 256u) * 292u];
-        size_t  slot_p[4][QWEN4_TOP_K];
-        float   exp_res[32 * QWEN4_N_EMBD];
+        uint8_t in_q8k[16 * (QWEN4_N_EMBD / 256u) * 292u];
+        uint8_t grp_q8k[120 * (QWEN4_N_EMBD / 256u) * 292u];
+        float   exp_res_stk[32 * QWEN4_N_EMBD];
+        float   *exp_res = n_rows <= 4u ? exp_res_stk : ctx->moe_all_exp_out;
+        size_t  slot_p[16][QWEN4_TOP_K];
         for (size_t t = 0; t < n_rows; t++) {
             q8k_quant_row(ffn_in + t * QWEN4_N_EMBD, in_q8k + t * q8k_row, QWEN4_N_EMBD);
         }
 
-        size_t cur_s[32];
+        size_t cur_s[128];
         memcpy(cur_s, offs_s, n_act * sizeof(size_t));
         for (size_t t = 0; t < n_rows; t++) {
             for (int k = 0; k < QWEN4_TOP_K; k++) {
@@ -722,10 +810,10 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             }
         }
 
-        const uint8_t *gw_s[32], *uw_s[32], *dw_s[32];
-        memset(gw_s, 0, sizeof(gw_s));
-        memset(uw_s, 0, sizeof(uw_s));
-        memset(dw_s, 0, sizeof(dw_s));
+        const uint8_t *gw_s[128], *uw_s[128], *dw_s[128];
+        memset(gw_s, 0, n_act * sizeof(gw_s[0]));
+        memset(uw_s, 0, n_act * sizeof(uw_s[0]));
+        memset(dw_s, 0, n_act * sizeof(dw_s[0]));
         int acq_ok = 1;
         for (size_t u = 0; u < n_act; u++) {
             int eid = act_eids[u];
@@ -767,10 +855,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 float w = sel_w[t * QWEN4_TOP_K + k];
                 const float *eo = exp_res + slot_p[t][k] * QWEN4_N_EMBD;
-                for (int d = 0; d < QWEN4_N_EMBD; d++) {
-                    dst[d] += w * eo[d];
-                    if (!isfinite(dst[d])) return -1;
-                }
+                if (moe_madd_check_2048(dst, eo, w) != 0) return -1;
             }
         }
         return 0;

@@ -1,14 +1,24 @@
 #version 450
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint PHASE = 0;
 
 layout(std430, binding = 0) readonly buffer InputQ8_0 { uint8_t data[]; } aq;
 layout(std430, binding = 1) readonly buffer WeightQ8_0 { uint8_t data[]; } bq;
 layout(std430, binding = 2) writeonly buffer OutputF32 { float data[]; } outc;
+layout(std430, binding = 3) readonly buffer BatchA { uint ax[]; };
+layout(std430, binding = 4) readonly buffer BatchB { uint bw[]; };
+layout(std430, binding = 5) writeonly buffer BatchC { vec4 outv[]; };
+
 layout(push_constant) uniform Params { uint rows; uint blocks; } pc;
+
+const uint TILE_M = 4;
 shared float reduce_sums[32];
+shared vec4 parts4[TILE_M][32];
 
 float fp16_to_f32(uint off, bool weight) {
     uint bits = uint(weight ? bq.data[off] : aq.data[off]) |
@@ -20,11 +30,183 @@ int qbyte(uint off, bool weight) {
     return weight ? int(int8_t(bq.data[off])) : int(int8_t(aq.data[off]));
 }
 
+int sdot16(ivec4 w, ivec4 a) {
+    return dotPacked4x8EXT(w.x, a.x) + dotPacked4x8EXT(w.y, a.y) +
+           dotPacked4x8EXT(w.z, a.z) + dotPacked4x8EXT(w.w, a.w);
+}
+
+ivec4 q8_pair_lo0(uint w) {
+    uint u0 = bw[w + 0], u1 = bw[w + 1], u2 = bw[w + 2], u3 = bw[w + 3], u4 = bw[w + 4];
+    return ivec4(int((u0 >> 16) | (u1 << 16)),
+                 int((u1 >> 16) | (u2 << 16)),
+                 int((u2 >> 16) | (u3 << 16)),
+                 int((u3 >> 16) | (u4 << 16)));
+}
+
+ivec4 q8_pair_hi0(uint w) {
+    uint u4 = bw[w + 4], u5 = bw[w + 5], u6 = bw[w + 6], u7 = bw[w + 7], u8 = bw[w + 8];
+    return ivec4(int((u4 >> 16) | (u5 << 16)),
+                 int((u5 >> 16) | (u6 << 16)),
+                 int((u6 >> 16) | (u7 << 16)),
+                 int((u7 >> 16) | (u8 << 16)));
+}
+
+ivec4 q8_pair_lo1(uint w) {
+    return ivec4(int(bw[w + 9]), int(bw[w + 10]), int(bw[w + 11]), int(bw[w + 12]));
+}
+
+ivec4 q8_pair_hi1(uint w) {
+    return ivec4(int(bw[w + 13]), int(bw[w + 14]), int(bw[w + 15]), int(bw[w + 16]));
+}
+
 void main() {
+    uint lane = gl_LocalInvocationID.x;
+
+    if (PHASE == 1) {
+        uint M = pc.rows;
+        uint N = pc.blocks & 0xffffu;
+        uint npairs = pc.blocks >> 16;
+        uint col4 = gl_WorkGroupID.x;
+        uint n0 = col4 * 4u;
+        if (n0 >= N) return;
+
+        uint rows_per_wg = (npairs == 32u) ? M : 32u;
+        uint m_beg = gl_WorkGroupID.y * rows_per_wg;
+        if (m_beg >= M) return;
+        uint m_end = min(M, m_beg + rows_per_wg);
+        uint row_words = npairs * 17u;
+        uint row_vec4s = N >> 2;
+
+        if (npairs == 32u) {
+            uint w0 = n0 * row_words + lane * 17u;
+            uint w1 = w0 + row_words;
+            uint w2 = w1 + row_words;
+            uint w3 = w2 + row_words;
+
+            vec4 wd0 = vec4(unpackHalf2x16(bw[w0]).x, unpackHalf2x16(bw[w1]).x,
+                            unpackHalf2x16(bw[w2]).x, unpackHalf2x16(bw[w3]).x);
+            vec4 wd1 = vec4(unpackHalf2x16(bw[w0 + 8u]).y, unpackHalf2x16(bw[w1 + 8u]).y,
+                            unpackHalf2x16(bw[w2 + 8u]).y, unpackHalf2x16(bw[w3 + 8u]).y);
+
+            ivec4 w0_0l = q8_pair_lo0(w0), w0_0h = q8_pair_hi0(w0);
+            ivec4 w1_0l = q8_pair_lo0(w1), w1_0h = q8_pair_hi0(w1);
+            ivec4 w2_0l = q8_pair_lo0(w2), w2_0h = q8_pair_hi0(w2);
+            ivec4 w3_0l = q8_pair_lo0(w3), w3_0h = q8_pair_hi0(w3);
+
+            ivec4 w0_1l = q8_pair_lo1(w0), w0_1h = q8_pair_hi1(w0);
+            ivec4 w1_1l = q8_pair_lo1(w1), w1_1h = q8_pair_hi1(w1);
+            ivec4 w2_1l = q8_pair_lo1(w2), w2_1h = q8_pair_hi1(w2);
+            ivec4 w3_1l = q8_pair_lo1(w3), w3_1h = q8_pair_hi1(w3);
+
+            for (uint m0 = m_beg; m0 < m_end; m0 += TILE_M) {
+                uint m_cnt = min(TILE_M, m_end - m0);
+                [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
+                    uint a = ((m0 + t) * 32u + lane) * 18u;
+                    float ad0 = uintBitsToFloat(ax[a + 0u]);
+                    float ad1 = uintBitsToFloat(ax[a + 1u]);
+                    ivec4 a0l = ivec4(int(ax[a +  2u]), int(ax[a +  3u]), int(ax[a +  4u]), int(ax[a +  5u]));
+                    ivec4 a0h = ivec4(int(ax[a +  6u]), int(ax[a +  7u]), int(ax[a +  8u]), int(ax[a +  9u]));
+                    ivec4 a1l = ivec4(int(ax[a + 10u]), int(ax[a + 11u]), int(ax[a + 12u]), int(ax[a + 13u]));
+                    ivec4 a1h = ivec4(int(ax[a + 14u]), int(ax[a + 15u]), int(ax[a + 16u]), int(ax[a + 17u]));
+
+                    vec4 d0 = vec4(float(sdot16(w0_0l, a0l) + sdot16(w0_0h, a0h)),
+                                   float(sdot16(w1_0l, a0l) + sdot16(w1_0h, a0h)),
+                                   float(sdot16(w2_0l, a0l) + sdot16(w2_0h, a0h)),
+                                   float(sdot16(w3_0l, a0l) + sdot16(w3_0h, a0h)));
+                    vec4 d1 = vec4(float(sdot16(w0_1l, a1l) + sdot16(w0_1h, a1h)),
+                                   float(sdot16(w1_1l, a1l) + sdot16(w1_1h, a1h)),
+                                   float(sdot16(w2_1l, a1l) + sdot16(w2_1h, a1h)),
+                                   float(sdot16(w3_1l, a1l) + sdot16(w3_1h, a1h)));
+                    parts4[t][lane] = ad0 * wd0 * d0 + ad1 * wd1 * d1;
+                }
+                barrier();
+                for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+                    if (lane < stride) {
+                        [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
+                            parts4[t][lane] += parts4[t][lane + stride];
+                        }
+                    }
+                    barrier();
+                }
+                if (lane == 0u) {
+                    [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
+                        outv[(m0 + t) * row_vec4s + col4] = parts4[t][0];
+                    }
+                }
+                if (m0 + TILE_M < m_end) barrier();
+            }
+            return;
+        }
+
+        for (uint m0 = m_beg; m0 < m_end; m0 += TILE_M) {
+            uint m_cnt = min(TILE_M, m_end - m0);
+            vec4 acc[TILE_M];
+            [[unroll]] for (uint t = 0; t < TILE_M; ++t) acc[t] = vec4(0.0);
+
+            for (uint p = lane; p < npairs; p += 32u) {
+                uint w0 = n0 * row_words + p * 17u;
+                uint w1 = w0 + row_words;
+                uint w2 = w1 + row_words;
+                uint w3 = w2 + row_words;
+
+                vec4 wd0 = vec4(unpackHalf2x16(bw[w0]).x, unpackHalf2x16(bw[w1]).x,
+                                unpackHalf2x16(bw[w2]).x, unpackHalf2x16(bw[w3]).x);
+                vec4 wd1 = vec4(unpackHalf2x16(bw[w0 + 8u]).y, unpackHalf2x16(bw[w1 + 8u]).y,
+                                unpackHalf2x16(bw[w2 + 8u]).y, unpackHalf2x16(bw[w3 + 8u]).y);
+
+                ivec4 w0_0l = q8_pair_lo0(w0), w0_0h = q8_pair_hi0(w0);
+                ivec4 w1_0l = q8_pair_lo0(w1), w1_0h = q8_pair_hi0(w1);
+                ivec4 w2_0l = q8_pair_lo0(w2), w2_0h = q8_pair_hi0(w2);
+                ivec4 w3_0l = q8_pair_lo0(w3), w3_0h = q8_pair_hi0(w3);
+
+                ivec4 w0_1l = q8_pair_lo1(w0), w0_1h = q8_pair_hi1(w0);
+                ivec4 w1_1l = q8_pair_lo1(w1), w1_1h = q8_pair_hi1(w1);
+                ivec4 w2_1l = q8_pair_lo1(w2), w2_1h = q8_pair_hi1(w2);
+                ivec4 w3_1l = q8_pair_lo1(w3), w3_1h = q8_pair_hi1(w3);
+
+                [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
+                    uint a = ((m0 + t) * npairs + p) * 18u;
+                    float ad0 = uintBitsToFloat(ax[a + 0u]);
+                    float ad1 = uintBitsToFloat(ax[a + 1u]);
+                    ivec4 a0l = ivec4(int(ax[a +  2u]), int(ax[a +  3u]), int(ax[a +  4u]), int(ax[a +  5u]));
+                    ivec4 a0h = ivec4(int(ax[a +  6u]), int(ax[a +  7u]), int(ax[a +  8u]), int(ax[a +  9u]));
+                    ivec4 a1l = ivec4(int(ax[a + 10u]), int(ax[a + 11u]), int(ax[a + 12u]), int(ax[a + 13u]));
+                    ivec4 a1h = ivec4(int(ax[a + 14u]), int(ax[a + 15u]), int(ax[a + 16u]), int(ax[a + 17u]));
+
+                    vec4 d0 = vec4(float(sdot16(w0_0l, a0l) + sdot16(w0_0h, a0h)),
+                                   float(sdot16(w1_0l, a0l) + sdot16(w1_0h, a0h)),
+                                   float(sdot16(w2_0l, a0l) + sdot16(w2_0h, a0h)),
+                                   float(sdot16(w3_0l, a0l) + sdot16(w3_0h, a0h)));
+                    vec4 d1 = vec4(float(sdot16(w0_1l, a1l) + sdot16(w0_1h, a1h)),
+                                   float(sdot16(w1_1l, a1l) + sdot16(w1_1h, a1h)),
+                                   float(sdot16(w2_1l, a1l) + sdot16(w2_1h, a1h)),
+                                   float(sdot16(w3_1l, a1l) + sdot16(w3_1h, a1h)));
+                    acc[t] += ad0 * wd0 * d0 + ad1 * wd1 * d1;
+                }
+            }
+            [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) parts4[t][lane] = acc[t];
+            barrier();
+            for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+                if (lane < stride) {
+                    [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
+                        parts4[t][lane] += parts4[t][lane + stride];
+                    }
+                }
+                barrier();
+            }
+            if (lane == 0u) {
+                [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
+                    outv[(m0 + t) * row_vec4s + col4] = parts4[t][0];
+                }
+            }
+            if (m0 + TILE_M < m_end) barrier();
+        }
+        return;
+    }
+
     uint row = gl_WorkGroupID.x;
     if (row >= pc.rows) return;
 
-    uint lane = gl_LocalInvocationID.x;
     uint nb = pc.blocks;
     uint row_stride = nb * 34u;
     float partial = 0.0;

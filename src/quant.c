@@ -1888,7 +1888,13 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
     }
 
     int nonfinite = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:nonfinite) if (!omp_in_parallel() && n_cands >= 32)
+#endif
     for (int c = 0; c < n_cands; c++) {
+        if (c + 3 < n_cands) {
+            __builtin_prefetch(B_q8 + (size_t) cand_ids[c + 3] * q8_stride, 0, 0);
+        }
         int id = cand_ids[c];
         float ex;
 #ifdef __ARM_FEATURE_SVE
@@ -1915,7 +1921,7 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
                 ex += f16_to_f32_fast(raw_ad) * f16_to_f32_fast(raw_bd) * (float) s;
             }
         }
-        if (!isfinite(ex)) { nonfinite = 1; break; }
+        if (!isfinite(ex)) nonfinite = 1;
         cand_exact[c] = ex;
     }
 

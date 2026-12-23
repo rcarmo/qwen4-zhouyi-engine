@@ -62,7 +62,7 @@ struct qwen4_xe_ctx {
     VkCommandPool command_pool;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline, moe_pipeline[3];
+    VkPipeline pipeline, q8_batch_pipeline, moe_pipeline[3];
     VkDescriptorPool descriptor_pool;
     VkDescriptorSet set;
     VkCommandBuffer cmd;
@@ -93,6 +93,7 @@ static xe_mapping *g_mappings;
 static qwen4_xe_ctx *g_xe;
 static int g_xe_enabled, g_xe_init_attempted;
 static size_t g_attempts, g_successes, g_shape_skips, g_map_skips, g_unavailable, g_failures, g_quarantined;
+static size_t g_q8b_attempts, g_q8b_successes, g_q8b_arena_hits, g_q8b_map_skips, g_q8b_failures;
 static size_t g_moe_attempts, g_moe_successes, g_moe_arena_hits, g_moe_map_skips, g_moe_failures;
 
 static size_t g_hits, g_imports, g_evictions, g_peak_cache;
@@ -345,7 +346,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     ctx->limits = p.properties.limits;
     if (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX ||
         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
-        ctx->limits.maxComputeSharedMemorySize < XE_MOE_TILE * 128 * sizeof(float) ||
+        ctx->limits.maxComputeSharedMemorySize < (8u * 32u * 4u + 32u) * sizeof(float) ||
         ctx->limits.maxPerStageDescriptorStorageBuffers < 8 || ctx->limits.maxDescriptorSetStorageBuffers < 8 || !ctx->limits.minStorageBufferOffsetAlignment) return -1;
     ctx->alignment = host.minImportedHostPointerAlignment > page ? host.minImportedHostPointerAlignment : page;
     ctx->max_buffer = m4.maxBufferSize;
@@ -426,7 +427,7 @@ static qwen4_xe_ctx *xe_create(void) {
     };
     VkPhysicalDeviceFeatures2 enabled = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s8 };
     vkGetPhysicalDeviceFeatures2(ctx->physical, &enabled);
-    if (!s8.storageBuffer8BitAccess || !f16i8.shaderInt8) goto fail;
+    if (!s8.storageBuffer8BitAccess || !f16i8.shaderInt8 || !dot.shaderIntegerDotProduct) goto fail;
     ctx->packed_dot = dot.shaderIntegerDotProduct;
     enabled.features = (VkPhysicalDeviceFeatures){0};
     s8.uniformAndStorageBuffer8BitAccess = s8.storagePushConstant8 = VK_FALSE;
@@ -505,6 +506,7 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         else free(ctx->moe_host);
         xe_release_import(ctx, &ctx->moe_scratch);
         for (unsigned p = 0; p < 3; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
+        if (ctx->q8_batch_pipeline) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline, NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
         if (ctx->pipeline_layout) vkDestroyPipelineLayout(ctx->device, ctx->pipeline_layout, NULL);
@@ -645,6 +647,10 @@ static void xe_report(void) {
             g_unavailable, g_failures, g_quarantined);
     fprintf(stderr, "xe: weight_imports=%zu cache_hits=%zu evictions=%zu peak_import_bytes=%zu\n",
             g_imports, g_hits, g_evictions, g_peak_cache);
+    if (g_q8b_attempts || g_q8b_map_skips || g_q8b_failures) {
+        fprintf(stderr, "xe: q8_batch_attempts=%zu q8_batch_successes=%zu q8_batch_arena_hits=%zu q8_batch_skip_mapping=%zu q8_batch_failures=%zu\n",
+                g_q8b_attempts, g_q8b_successes, g_q8b_arena_hits, g_q8b_map_skips, g_q8b_failures);
+    }
     if (g_moe_attempts || g_moe_map_skips || g_moe_failures) {
         fprintf(stderr, "xe: moe_attempts=%zu moe_successes=%zu moe_arena_hits=%zu moe_skip_mapping=%zu moe_failures=%zu\n",
                 g_moe_attempts, g_moe_successes, g_moe_arena_hits, g_moe_map_skips, g_moe_failures);
@@ -779,6 +785,237 @@ int qwen4_xe_setup_moe_arena(const uint8_t *src_gate, size_t gate_bytes,
     *out_up   = a->mapped + g_aln;
     *out_down = a->mapped + g_aln + u_aln;
     rc = 0;
+unlock:
+    pthread_mutex_unlock(&g_xe_lock);
+    return rc;
+}
+
+int qwen4_xe_setup_dense_spans(size_t count, const uint8_t *const *srcs,
+                               const size_t *span_bytes, const uint8_t **outs) {
+    if (!g_xe_enabled || count == 0 || count > 16u || !srcs || !span_bytes || !outs) return 1;
+    const char *no_arena = getenv("QWEN4_XE_NO_ARENA");
+    if (no_arena && strcmp(no_arena, "1") == 0) return 1;
+    for (size_t i = 0; i < count; i++) {
+        if (!srcs[i] || !span_bytes[i]) return 1;
+    }
+
+    int rc = 1;
+    pthread_mutex_lock(&g_xe_lock);
+    qwen4_xe_ctx *ctx = xe_get_ctx();
+    if (!ctx || !ctx->packed_dot || ctx->quarantined) goto unlock;
+
+    size_t align = ctx->limits.minStorageBufferOffsetAlignment;
+    if (align < 64u) align = 64u;
+    size_t offs[16];
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t aln = 0;
+        if (round_aligned(span_bytes[i], align, &aln) != 0 || total > SIZE_MAX - aln) goto unlock;
+        offs[i] = total;
+        total += aln;
+    }
+    if (total == 0 || total > ctx->limits.maxStorageBufferRange || total > ctx->max_buffer) goto unlock;
+
+    xe_arena *a = calloc(1, sizeof(*a));
+    if (!a) { rc = -1; goto unlock; }
+    void *ptr = NULL;
+    if (xe_alloc_coherent(ctx, total, &a->buffer, &a->memory, &ptr) != 0) {
+        free(a);
+        goto unlock;
+    }
+    a->mapped = (uint8_t *) ptr;
+    a->bytes  = total;
+
+    for (size_t i = 0; i < count; i++) {
+        memcpy(a->mapped + offs[i], srcs[i], span_bytes[i]);
+        outs[i] = a->mapped + offs[i];
+    }
+    a->next = ctx->arenas;
+    ctx->arenas = a;
+    ctx->arena_bytes += total;
+    ctx->arena_count++;
+    rc = 0;
+unlock:
+    pthread_mutex_unlock(&g_xe_lock);
+    return rc;
+}
+
+static inline uint32_t xe_f16_to_f32_bits(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x03ffu;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+        exp++;
+        mant &= ~0x0400u;
+    } else if (exp == 31u) {
+        return sign | 0x7f800000u | (mant << 13);
+    }
+    return sign | ((exp + 112u) << 23) | (mant << 13);
+}
+
+int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
+                             size_t m, size_t n, size_t k,
+                             int (*work)(void *), void *arg) {
+    if (!g_xe_enabled || !a_q8 || !b_q8 || !c) return 1;
+    if (m < 2u || m > 4096u || n < 64u || (n & 3u) != 0 || k < 64u || (k & 63u) != 0) return 1;
+    const size_t npairs = k / 64u;
+    if (npairs > 4096u) return 1;
+    const size_t w_row_bytes = npairs * 68u;
+    if (n > SIZE_MAX / w_row_bytes || m > SIZE_MAX / (npairs * 72u) || m > SIZE_MAX / (n * sizeof(float)))
+        return 1;
+    const size_t w_bytes = n * w_row_bytes;
+    const size_t a_bytes = m * npairs * 72u;
+    const size_t c_bytes = m * n * sizeof(float);
+
+    xe_mapping *map = NULL;
+    xe_import w_imp = {0};
+    int in_arena = 0;
+    int rc = 1;
+    VkResult status = VK_SUCCESS;
+
+    pthread_mutex_lock(&g_xe_lock);
+    qwen4_xe_ctx *ctx = xe_get_ctx();
+    if (!ctx || !ctx->packed_dot || ctx->quarantined) goto unlock;
+    const uint32_t wg_y = (npairs == 32u) ? 1u : (uint32_t)((m + 31u) / 32u);
+    if ((n / 4u) > ctx->limits.maxComputeWorkGroupCount[0] ||
+        wg_y > ctx->limits.maxComputeWorkGroupCount[1] ||
+        n > 65535u || npairs > 65535u ||
+        w_bytes > ctx->limits.maxStorageBufferRange ||
+        a_bytes > ctx->limits.maxStorageBufferRange ||
+        c_bytes > ctx->limits.maxStorageBufferRange) goto unlock;
+
+    if (xe_find_arena(ctx, b_q8, w_bytes, &w_imp)) {
+        in_arena = 1;
+    } else {
+        map = xe_find_mapping(b_q8, w_bytes);
+        if (!map || (ctx->requires_shared_reflink && !map->shared_reflink)) {
+            g_q8b_map_skips++;
+            goto unlock;
+        }
+    }
+
+    g_q8b_attempts++;
+    if (in_arena) g_q8b_arena_hits++;
+
+    if (!ctx->q8_batch_pipeline) {
+        uint32_t phase = 1u;
+        VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(phase) };
+        VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
+                                      .dataSize = sizeof(phase), .pData = &phase };
+        status = xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv),
+                             &ctx->q8_batch_pipeline, &spec);
+        if (status != VK_SUCCESS) goto done;
+    }
+
+    size_t a_aln = 0, c_aln = 0;
+    if (round_aligned(a_bytes, ctx->limits.minStorageBufferOffsetAlignment, &a_aln) != 0 ||
+        round_aligned(c_bytes, ctx->limits.minStorageBufferOffsetAlignment, &c_aln) != 0 ||
+        a_aln > SIZE_MAX - c_aln) goto done;
+    rc = xe_moe_scratch_ensure(ctx, a_aln + c_aln);
+    if (rc) goto done;
+
+    if (!in_arena) {
+        rc = xe_import_host(ctx, b_q8, w_bytes, map->base, map->mapped_bytes, &w_imp);
+        if (rc) goto done;
+    }
+    rc = -1;
+
+    /* Pack m rows of standard 34-byte Q8_0 blocks into 72-byte (18-word) block pairs. */
+    uint32_t *ax = (uint32_t *) ctx->moe_host;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && m >= 16u)
+#endif
+    for (size_t r = 0; r < m; r++) {
+        const uint8_t *src_r = a_q8 + r * w_row_bytes;
+        uint32_t *dst_r = ax + r * npairs * 18u;
+        for (size_t p = 0; p < npairs; p++) {
+            const uint8_t *b0 = src_r + p * 68u;
+            const uint8_t *b1 = b0 + 34u;
+            uint16_t hd0, hd1;
+            memcpy(&hd0, b0, 2u);
+            memcpy(&hd1, b1, 2u);
+            uint32_t *dp = dst_r + p * 18u;
+            dp[0] = xe_f16_to_f32_bits(hd0);
+            dp[1] = xe_f16_to_f32_bits(hd1);
+            memcpy(dp +  2u, b0 + 2u, 32u);
+            memcpy(dp + 10u, b1 + 2u, 32u);
+        }
+    }
+
+    status = vkResetCommandBuffer(ctx->cmd, 0);
+    if (status != VK_SUCCESS) goto done;
+    status = vkResetFences(ctx->device, 1, &ctx->fence);
+    if (status != VK_SUCCESS) goto done;
+
+    VkDescriptorBufferInfo bis[6] = {
+        { ctx->moe_scratch.buffer, 0,     4u      },
+        { ctx->moe_scratch.buffer, 0,     4u      },
+        { ctx->moe_scratch.buffer, 0,     4u      },
+        { ctx->moe_scratch.buffer, 0,     a_bytes },
+        { w_imp.buffer,            w_imp.offset, w_bytes },
+        { ctx->moe_scratch.buffer, a_aln, c_bytes },
+    };
+    VkWriteDescriptorSet writes[6];
+    for (unsigned i = 0; i < 6u; i++) {
+        writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ctx->set, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bis[i],
+        };
+    }
+    vkUpdateDescriptorSets(ctx->device, 6u, writes, 0, NULL);
+
+    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    status = vkBeginCommandBuffer(ctx->cmd, &begin);
+    if (status != VK_SUCCESS) goto done;
+    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->q8_batch_pipeline);
+    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout,
+                            0, 1, &ctx->set, 0, NULL);
+    uint32_t pc[2] = { (uint32_t) m, (uint32_t) n | ((uint32_t) npairs << 16) };
+    vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(ctx->cmd, (uint32_t)(n / 4u), wg_y, 1u);
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+    vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    status = vkEndCommandBuffer(ctx->cmd);
+    if (status != VK_SUCCESS) goto done;
+
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
+    int work_rc = 0;
+    status = xe_submit_work(ctx, map ? &map : NULL, map ? 1u : 0u, &si, ctx->fence, work, arg, &work_rc);
+    if (ctx->unresolved) goto unlock;
+    if (status != VK_SUCCESS || work_rc != 0) goto done;
+
+    const float *res = (const float *)((const uint8_t *) ctx->moe_host + a_aln);
+    const size_t total_f = m * n;
+    int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && m >= 16u)
+#endif
+    for (size_t r = 0; r < m; r++) {
+        const float *sr = res + r * n;
+        for (size_t j = 0; j < n; j++) {
+            if (!isfinite(sr[j])) { bad = 1; break; }
+        }
+        if (!bad) memcpy(c + r * n, sr, n * sizeof(float));
+    }
+    if (bad) goto done;
+    (void) total_f;
+    g_q8b_successes++;
+    rc = 0;
+
+done:
+    if (status != VK_SUCCESS || rc < 0) {
+        if (status == VK_ERROR_DEVICE_LOST) ctx->quarantined = 1;
+        if (status != VK_SUCCESS) fprintf(stderr, "xe: batched Q8_0 dispatch failed (%d)\n", status);
+        g_q8b_failures++;
+        rc = -1;
+    }
+    if (!in_arena) xe_release_import(ctx, &w_imp);
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
     return rc;

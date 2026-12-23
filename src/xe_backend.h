@@ -22,7 +22,14 @@ int qwen4_xe_setup_moe_arena(const uint8_t *src_gate, size_t gate_bytes,
                              const uint8_t *src_up,   size_t up_bytes,
                              const uint8_t *src_down, size_t down_bytes,
                              const uint8_t **out_gate, const uint8_t **out_up, const uint8_t **out_down);
+int qwen4_xe_setup_dense_spans(size_t count, const uint8_t *const *srcs,
+                               const size_t *span_bytes, const uint8_t **outs);
 void qwen4_xe_release_moe_arenas(void);
+
+/* Batched Q8_0 GEMM [m, n, k] on Iris Xe with optional overlapped CPU callback. */
+int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
+                             size_t m, size_t n, size_t k,
+                             int (*work)(void *), void *arg);
 
 /* Grouped CIX MoE prefill with overlapped CPU shared-expert callback. */
 #define QWEN4_XE_MOE_MAX_EXPERTS 256u
