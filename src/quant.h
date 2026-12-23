@@ -68,6 +68,7 @@ int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
  * Note: GGML weight tensor with dims [K, N] has N rows of K contiguous elements! */
 int matmul_f32(const float *A, const float *B, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant(const uint8_t *A_q8, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
+int matmul_q8_0_prequant_cpu(const uint8_t *A, const uint8_t *B, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_argmax_rows(const float *A, const uint8_t *B_q8,
                             size_t M, size_t N, size_t K, int *out_argmax);
@@ -89,11 +90,30 @@ int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
 int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
 
-/* Compact 2-bit coarse + exact-Q8_0 top-K rescored speculative draft head (`10 B` per 32 weights) */
+/* Compact 2-bit coarse + exact-Q8_0/Q6_K top-K rescored speculative draft head (`10 B` per 32 weights) */
 size_t q2h_row_bytes(size_t K);
 int    q2h_pack_from_q8_0(const uint8_t *B_q8, uint8_t *B_q2h, size_t N, size_t K);
+int    q2h_pack_from_any(const void *B_w, uint32_t w_type, uint8_t *B_q2h, size_t N, size_t K);
 int    matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
                                size_t N, size_t K, int *out_best_id, float *out_top1_prob);
+int    matmul_q2h_rescore_any(const float *arow, const uint8_t *B_q2h,
+                              const void *B_w, uint32_t w_type,
+                              size_t N, size_t K, int *out_best_id, float *out_top1_prob);
+
+/*Polymorphic GGML linear & expert kernels (supports Q8_0, BF16, F32, Q2_K..Q6_K, IQ1..IQ4_XS) */
+int    ggml_is_supported_linear_type(uint32_t w_type);
+int    ggml_is_q8k_type(uint32_t w_type);
+size_t ggml_weight_row_bytes(uint32_t w_type, size_t K);
+int    ggml_dequant_row_f32(uint32_t w_type, const void *src, float *dst, size_t K);
+int    matmul_any_f32(const float *A, const void *B, uint32_t w_type,
+                      float *C, size_t M, size_t N, size_t K);
+int    matmul_any_argmax_rows(const float *A, const void *B, uint32_t w_type,
+                              size_t M, size_t N, size_t K, int *out_argmax);
+int    matmul_q8k_any_prequant(const uint8_t *A_q8k, const void *B, uint32_t w_type,
+                               float *C, size_t M, size_t N, size_t K);
+int    matmul_q8k_any_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
+                              const void *B, uint32_t w_type,
+                              float *C, size_t M, size_t N, size_t K);
 
 /* Column-equilibrated BF16 -> Q8_0 quantizer (eliminates channel/singular-value outliers!) */
 int    bf16_SmoothQuant_to_q8_0(const uint16_t *B_bf16, uint8_t *B_q8, float *out_col_scale,

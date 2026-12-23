@@ -14,8 +14,16 @@
 #include <omp.h>
 #endif
 
-#define GATE_UP_EXPERT_BYTES ((QWEN4_N_EMBD * QWEN4_FFN_EXP / 256u) * 84u)   /* 344064 B */
-#define DOWN_EXPERT_BYTES    ((QWEN4_FFN_EXP * QWEN4_N_EMBD / 256u) * 144u)  /* 589824 B */
+static const void *engine_require_matrix(const gguf_model_set *set, const char *name,
+                                         uint32_t ndim, const uint64_t *dims,
+                                         uint32_t *out_type) {
+    const gguf_file *shard = NULL;
+    const gguf_tensor_info *t = gguf_set_find_tensor(set, name, &shard);
+    if (!t || !shard || t->ndim != ndim || !ggml_is_supported_linear_type(t->type)) return NULL;
+    for (uint32_t d = 0; d < ndim; d++) if (t->dims[d] != dims[d]) return NULL;
+    if (out_type) *out_type = t->type;
+    return gguf_tensor_ptr(shard, t);
+}
 
 static double profile_now_ms(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -45,10 +53,10 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
     }
 
     const uint64_t embd_dims[2] = {QWEN4_N_EMBD, QWEN4_VOCAB_SIZE};
-    ctx->token_embd_weight = gguf_set_require_tensor(set, "token_embd.weight",
-                                                     GGML_T_Q8_0, 2, embd_dims, NULL);
-    ctx->output_weight = gguf_set_require_tensor(set, "output.weight",
-                                                 GGML_T_Q8_0, 2, embd_dims, NULL);
+    ctx->token_embd_weight = (const uint8_t *) engine_require_matrix(set, "token_embd.weight",
+                                                                      2, embd_dims, &ctx->token_embd_type);
+    ctx->output_weight = (const uint8_t *) engine_require_matrix(set, "output.weight",
+                                                                 2, embd_dims, &ctx->output_type);
     if (!ctx->token_embd_weight || !ctx->output_weight) goto fail;
 
     if (hc_bind_head(&ctx->output_hc, set, ctx->rms_eps) != 0) goto fail;
@@ -81,12 +89,17 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
 
         size_t gs = 0, us = 0, ds = 0;
         const void *gd = NULL, *ud = NULL, *dd = NULL;
-        if (layer_load_experts_set(set, b, &gd, &gs, &ud, &us, &dd, &ds) != 0) goto fail;
-        if (gs != QWEN4_N_EXPERTS * GATE_UP_EXPERT_BYTES ||
-            us != QWEN4_N_EXPERTS * GATE_UP_EXPERT_BYTES ||
-            ds != QWEN4_N_EXPERTS * DOWN_EXPERT_BYTES) {
-            goto fail;
-        }
+        if (layer_load_experts_set_ex(set, b,
+                                       &gd, &gs, &blk->gate_exp_type,
+                                       &ud, &us, &blk->up_exp_type,
+                                       &dd, &ds, &blk->down_exp_type) != 0) goto fail;
+        blk->gate_exp_stride = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD * QWEN4_FFN_EXP);
+        blk->up_exp_stride = ggml_weight_row_bytes(blk->up_exp_type, QWEN4_N_EMBD * QWEN4_FFN_EXP);
+        blk->down_exp_stride = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP * QWEN4_N_EMBD);
+        if (!blk->gate_exp_stride || !blk->up_exp_stride || !blk->down_exp_stride ||
+            gs != QWEN4_N_EXPERTS * blk->gate_exp_stride ||
+            us != QWEN4_N_EXPERTS * blk->up_exp_stride ||
+            ds != QWEN4_N_EXPERTS * blk->down_exp_stride) goto fail;
         blk->gate_exps = (const uint8_t *) gd;
         blk->up_exps   = (const uint8_t *) ud;
         blk->down_exps = (const uint8_t *) dd;
@@ -406,16 +419,17 @@ int engine_embed_token(const forward_pass_ctx *ctx, int token_id, float *out_emb
     if (!ctx || !ctx->token_embd_weight || !out_embd_2048) return -1;
     if (token_id < 0 || token_id >= ctx->vocab_size) return -1;
 
-    /* Q8_0 row stride is 2048 / 32 * 34 = 2176 bytes (NOT 2048 bytes!). */
-    size_t row_bytes = q8_size((size_t) ctx->hidden_dim);
+    size_t row_bytes = ggml_weight_row_bytes(ctx->token_embd_type, (size_t) ctx->hidden_dim);
     if (row_bytes == 0) return -1;
     const uint8_t *row_ptr = ctx->token_embd_weight + (size_t) token_id * row_bytes;
-    return q8_dequant(row_ptr, out_embd_2048, (size_t) ctx->hidden_dim);
+    return ggml_dequant_row_f32(ctx->token_embd_type, row_ptr, out_embd_2048,
+                                (size_t) ctx->hidden_dim);
 }
 
 static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
-                                  const uint8_t *gw, const uint8_t *uw,
-                                  const uint8_t *dw, float *out_rows) {
+                                  const uint8_t *gw, uint32_t gw_type,
+                                  const uint8_t *uw, uint32_t uw_type,
+                                  const uint8_t *dw, uint32_t dw_type, float *out_rows) {
     float gate_stack[8 * QWEN4_FFN_EXP];
     float up_stack[8 * QWEN4_FFN_EXP];
     float act_stack[8 * QWEN4_FFN_EXP];
@@ -424,13 +438,13 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
     float *act      = cnt <= 8 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
     int rc = -1;
     if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
-    if (matmul_q2k_q8k_prequant(x_q8k, gw, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
-        matmul_q2k_q8k_prequant(x_q8k, uw, up_out,   cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
+    if (matmul_q8k_any_prequant(x_q8k, gw, gw_type, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
+        matmul_q8k_any_prequant(x_q8k, uw, uw_type, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
     for (size_t i = 0; i < cnt * QWEN4_FFN_EXP; i++) {
         float g = gate_out[i];
         act[i] = (g / (1.0f + expf(-g))) * up_out[i];
     }
-    if (matmul_q4k_q8k(act, dw, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
+    if (matmul_any_f32(act, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
     for (size_t d = 0; d < cnt * QWEN4_N_EMBD; d++) if (!isfinite(out_rows[d])) goto out;
     rc = 0;
 out:
@@ -441,9 +455,10 @@ out:
 }
 
 static int run_packed_expert(const uint8_t *x_q8k,
-                             const uint8_t *gw, const uint8_t *uw,
-                             const uint8_t *dw, float *out_2048) {
-    return run_packed_expert_rows(x_q8k, 1, gw, uw, dw, out_2048);
+                             const uint8_t *gw, uint32_t gw_type,
+                             const uint8_t *uw, uint32_t uw_type,
+                             const uint8_t *dw, uint32_t dw_type, float *out_2048) {
+    return run_packed_expert_rows(x_q8k, 1, gw, gw_type, uw, uw_type, dw, dw_type, out_2048);
 }
 
 int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
@@ -471,18 +486,26 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (n_rows == 1) {
         if (shared_expert_run_rows(&blk->shared_expert, ffn_in, 1, sh_out) != 0) return -1;
         float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
-        const uint8_t *gw[QWEN4_TOP_K], *uw[QWEN4_TOP_K], *dw[QWEN4_TOP_K];
+        const uint8_t *gw[QWEN4_TOP_K] = {0}, *uw[QWEN4_TOP_K] = {0}, *dw[QWEN4_TOP_K] = {0};
         memcpy(ffn_out, sh_out, QWEN4_N_EMBD * sizeof(float));
 
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[k];
             gw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
-                blk->gate_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
             uw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
-                blk->up_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
             dw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
-                blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
-            if (!gw[k] || !uw[k] || !dw[k]) return -1;
+                blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
+            if (!gw[k] || !uw[k] || !dw[k]) {
+                for (int j = 0; j <= k; j++) {
+                    int e = sel_ids[j];
+                    if (gw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_GATE);
+                    if (uw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_UP);
+                    if (dw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_DOWN);
+                }
+                return -1;
+            }
         }
         uint8_t x_q8k[(QWEN4_N_EMBD / 256) * 292];
         q8k_quant_row(ffn_in, x_q8k, QWEN4_N_EMBD);
@@ -491,13 +514,15 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 #pragma omp parallel for schedule(static)
 #endif
         for (int k = 0; k < QWEN4_TOP_K; k++) {
-            expert_fail[k] = run_packed_expert(x_q8k, gw[k], uw[k], dw[k], exp_out[k]);
+            expert_fail[k] = run_packed_expert(x_q8k, gw[k], blk->gate_exp_type, uw[k], blk->up_exp_type, dw[k], blk->down_exp_type, exp_out[k]);
         }
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[k];
             expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN);
             expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
             expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
+        }
+        for (int k = 0; k < QWEN4_TOP_K; k++) {
             if (expert_fail[k] != 0) return -1;
             float w = sel_w[k];
             for (int d = 0; d < QWEN4_N_EMBD; d++) {
@@ -510,7 +535,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 
     /* Small multi-row speculative verify fast path (T = 2..4): 1 OpenMP barrier per block,
      * fusing gate + up + SwiGLU + q8k + down in L1 cache with 2x1 / 4x1 SVE2 kernels! */
-    const size_t small_exp_bytes = 2u * GATE_UP_EXPERT_BYTES + DOWN_EXPERT_BYTES;
+    const size_t small_exp_bytes = blk->gate_exp_stride + blk->up_exp_stride + blk->down_exp_stride;
     if (n_rows >= 2u && n_rows <= 4u &&
         n_rows * QWEN4_TOP_K * 3u <= ctx->expert_cache.max_entries &&
         n_rows * QWEN4_TOP_K <= ctx->expert_cache.max_bytes / small_exp_bytes) {
@@ -565,11 +590,11 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         for (size_t u = 0; u < n_act; u++) {
             int eid = act_eids[u];
             gw_s[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
-                blk->gate_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
             uw_s[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
-                blk->up_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
             dw_s[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
-                blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
+                blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
             if (!gw_s[u] || !uw_s[u] || !dw_s[u]) { acq_ok = 0; break; }
         }
 
@@ -582,7 +607,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 size_t off = offs_s[u];
                 size_t cnt = offs_s[u + 1] - off;
                 if (run_packed_expert_rows(grp_q8k + off * q8k_row, cnt,
-                                           gw_s[u], uw_s[u], dw_s[u],
+                                           gw_s[u], blk->gate_exp_type, uw_s[u], blk->up_exp_type, dw_s[u], blk->down_exp_type,
                                            exp_res + off * QWEN4_N_EMBD) != 0) {
                     fail_s = 1;
                 }
@@ -652,7 +677,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     size_t n_npu_tiles = 0;
     int npu_submitted = 0;
 
-    if (n_rows >= NPU_MOE_MIN_BATCH_ROWS && ctx->npu_prefill && ctx->npu_prefill->ready &&
+    if (blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
+        blk->down_exp_type == GGML_T_Q4_K && n_rows >= NPU_MOE_MIN_BATCH_ROWS && ctx->npu_prefill && ctx->npu_prefill->ready &&
         !ctx->npu_prefill->dev->quarantined && ctx->npu_prefill->dev->unknown_jobs == 0) {
         /* Order candidate experts by descending row count so the fullest 24-row experts
          * claim the layer's zero-copy ASID0 resident slots and NPU launches first! */
@@ -736,14 +762,14 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         return -1;
     }
 
-    const size_t per_exp_bytes = 2u * GATE_UP_EXPERT_BYTES + DOWN_EXPERT_BYTES;
+    const size_t per_exp_bytes = blk->gate_exp_stride + blk->up_exp_stride + blk->down_exp_stride;
     const int cache_fits_all = (n_active * 3u <= ctx->expert_cache.max_entries &&
                                 n_active <= ctx->expert_cache.max_bytes / per_exp_bytes);
 
     if (!cache_fits_all) {
         if (npu_submitted) (void) npu_wait_async(ctx->npu_prefill);
         float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
-        const uint8_t *gw[QWEN4_TOP_K], *uw[QWEN4_TOP_K], *dw[QWEN4_TOP_K];
+        const uint8_t *gw[QWEN4_TOP_K] = {0}, *uw[QWEN4_TOP_K] = {0}, *dw[QWEN4_TOP_K] = {0};
         for (size_t t = 0; t < n_rows; t++) {
             const float *x = ffn_in + t * QWEN4_N_EMBD;
             float *dst = ffn_out + t * QWEN4_N_EMBD;
@@ -751,12 +777,20 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 int eid = sel_ids[t * QWEN4_TOP_K + k];
                 gw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
-                    blk->gate_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                    blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
                 uw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
-                    blk->up_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                    blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
                 dw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
-                    blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
-                if (!gw[k] || !uw[k] || !dw[k]) return -1;
+                    blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
+                if (!gw[k] || !uw[k] || !dw[k]) {
+                    for (int j = 0; j <= k; j++) {
+                        int e = sel_ids[t * QWEN4_TOP_K + j];
+                        if (gw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_GATE);
+                        if (uw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_UP);
+                        if (dw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_DOWN);
+                    }
+                    return -1;
+                }
             }
             uint8_t x_q8k[(QWEN4_N_EMBD / 256) * 292];
             q8k_quant_row(x, x_q8k, QWEN4_N_EMBD);
@@ -765,13 +799,15 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 #pragma omp parallel for schedule(static)
 #endif
             for (int k = 0; k < QWEN4_TOP_K; k++) {
-                expert_fail[k] = run_packed_expert(x_q8k, gw[k], uw[k], dw[k], exp_out[k]);
+                expert_fail[k] = run_packed_expert(x_q8k, gw[k], blk->gate_exp_type, uw[k], blk->up_exp_type, dw[k], blk->down_exp_type, exp_out[k]);
             }
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 int eid = sel_ids[t * QWEN4_TOP_K + k];
                 expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN);
                 expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
                 expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
+            }
+            for (int k = 0; k < QWEN4_TOP_K; k++) {
                 if (expert_fail[k] != 0) return -1;
                 float w = sel_w[t * QWEN4_TOP_K + k];
                 for (int d = 0; d < QWEN4_N_EMBD; d++) {
@@ -823,17 +859,18 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 size_t u = cpu_active_u[ci];
                 int eid = active_eids[u];
                 agw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
-                    blk->gate_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                    blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
                 auw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
-                    blk->up_exps + (size_t) eid * GATE_UP_EXPERT_BYTES, GATE_UP_EXPERT_BYTES, GGML_T_Q2_K);
+                    blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
                 adw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
-                    blk->down_exps + (size_t) eid * DOWN_EXPERT_BYTES, DOWN_EXPERT_BYTES, GGML_T_Q4_K);
+                    blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
                 if (!agw[u] || !auw[u] || !adw[u]) { acq_ok = 0; break; }
             }
             int any_fail = !acq_ok;
             if (acq_ok) {
                 const size_t n_sub = 8u; /* 8 sub-tiles/expert -> 96+ tiles at T=2, zero Wave-2 idle cores! */
                 const size_t n_tiles = n_cpu_u * n_sub;
+                int gate_fail = 0;
 #ifdef _OPENMP
 #pragma omp parallel reduction(|:any_fail)
 #endif
@@ -848,23 +885,32 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         size_t cnt = cpu_cnt[u];
                         const size_t slice_n = QWEN4_FFN_EXP / n_sub; /* 64 */
                         const size_t r0 = s * slice_n;
-                        const size_t q2_row_bytes = (QWEN4_N_EMBD / 256u) * 84u;
+                        const size_t gate_bytes = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
+                        const size_t up_bytes = ggml_weight_row_bytes(blk->up_exp_type, QWEN4_N_EMBD);
                         float gs_stack[8 * 64], us_stack[8 * 64];
                         float *gs = cnt <= 8 ? gs_stack : malloc(cnt * slice_n * sizeof(float));
                         float *us = cnt <= 8 ? us_stack : malloc(cnt * slice_n * sizeof(float));
                         if (!gs || !us) {
                             if (gs != gs_stack) free(gs);
                             if (us != us_stack) free(us);
-                            any_fail = 1;
+
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                            gate_fail = 1;
                             continue;
                         }
-                        if (matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
-                                                   agw[u] + r0 * q2_row_bytes,
+                        if (matmul_q8k_any_indexed(all_q8k, assign_tok + off,
+                                                   agw[u] + r0 * gate_bytes, blk->gate_exp_type,
                                                    gs, cnt, slice_n, QWEN4_N_EMBD) != 0 ||
-                            matmul_q2k_q8k_indexed(all_q8k, assign_tok + off,
-                                                   auw[u] + r0 * q2_row_bytes,
+                            matmul_q8k_any_indexed(all_q8k, assign_tok + off,
+                                                   auw[u] + r0 * up_bytes, blk->up_exp_type,
                                                    us, cnt, slice_n, QWEN4_N_EMBD) != 0) {
-                            any_fail = 1;
+
+#ifdef _OPENMP
+#pragma omp atomic write
+#endif
+                            gate_fail = 1;
                         } else {
                             for (size_t r = 0; r < cnt; r++) {
                                 float *dst_act = act_all + (off + r) * QWEN4_FFN_EXP + r0;
@@ -878,7 +924,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         if (us != us_stack) free(us);
                     }
 
-                    if (!any_fail) {
+                    if (!gate_fail) {
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
@@ -899,15 +945,15 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                             size_t cnt = cpu_cnt[u];
                             const size_t slice_n = QWEN4_N_EMBD / n_sub; /* 256 */
                             const size_t r0 = s * slice_n;
-                            const size_t q4_row_bytes = (QWEN4_FFN_EXP / 256u) * 144u;
+                            const size_t down_bytes = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP);
                             float ds_stack[8 * 256];
                             float *ds = cnt <= 8 ? ds_stack : malloc(cnt * slice_n * sizeof(float));
                             if (!ds) {
                                 any_fail = 1;
                                 continue;
                             }
-                            if (matmul_q4k_q8k_prequant(act_q8k + off * q8k_act_row,
-                                                        adw[u] + r0 * q4_row_bytes,
+                            if (matmul_q8k_any_prequant(act_q8k + off * q8k_act_row,
+                                                        adw[u] + r0 * down_bytes, blk->down_exp_type,
                                                         ds, cnt, slice_n, QWEN4_FFN_EXP) != 0) {
                                 any_fail = 1;
                             } else {
@@ -922,6 +968,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         }
                     }
                 }
+                any_fail |= gate_fail;
             }
             for (size_t ci = 0; ci < n_cpu_u; ci++) {
                 size_t u = cpu_active_u[ci];
@@ -1005,6 +1052,8 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     int valid_snaps = 0;
     int eff_indices[QWEN4_MAX_INLINE_SNAPS];
     qwen4_state_checkpoint *eff_ckpts[QWEN4_MAX_INLINE_SNAPS];
+    memset(eff_indices, 0, sizeof(eff_indices));
+    memset(eff_ckpts, 0, sizeof(eff_ckpts));
     for (int s = 0; s < n_snaps; s++) {
         if (out_ckpts[s] && snap_indices[s] >= 0 && snap_indices[s] < seq_len) {
             if (valid_snaps > 0 && snap_indices[s] <= eff_indices[valid_snaps - 1]) return -1;
@@ -1109,8 +1158,9 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         const float *head_streams = head_all ? streams : (streams + (T - 1) * QWEN4_HC_DIM);
         if (hc_mix(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL) != 0) goto cleanup;
         if (output_logits) {
-            if (matmul_q8_0_f32(last_norm, ctx->output_weight, output_logits,
-                                logit_rows, (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
+            if (matmul_any_f32(last_norm, ctx->output_weight, ctx->output_type,
+                               output_logits, logit_rows,
+                               (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
                 goto cleanup;
             }
             for (size_t v = 0; v < logit_rows * (size_t) ctx->vocab_size; v++) {
@@ -1127,9 +1177,9 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                 }
             }
         } else if (out_argmax_ids) {
-            if (matmul_q8_0_argmax_rows(last_norm, ctx->output_weight, logit_rows,
-                                        (size_t) ctx->vocab_size, QWEN4_N_EMBD,
-                                        out_argmax_ids) != 0) {
+            if (matmul_any_argmax_rows(last_norm, ctx->output_weight, ctx->output_type,
+                                       logit_rows, (size_t) ctx->vocab_size,
+                                       QWEN4_N_EMBD, out_argmax_ids) != 0) {
                 goto cleanup;
             }
         }

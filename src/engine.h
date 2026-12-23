@@ -36,9 +36,15 @@ typedef struct {
     expert_router_ctx router;
     shared_expert_ctx shared_expert;
 
-    const uint8_t *gate_exps;  /* [2048, 512, 256] Q2_K (344064 B / expert) */
-    const uint8_t *up_exps;    /* [2048, 512, 256] Q2_K (344064 B / expert) */
-    const uint8_t *down_exps;  /* [512, 2048, 256] Q4_K (589824 B / expert) */
+    const uint8_t *gate_exps;
+    const uint8_t *up_exps;
+    const uint8_t *down_exps;
+    uint32_t       gate_exp_type;
+    uint32_t       up_exp_type;
+    uint32_t       down_exp_type;
+    size_t         gate_exp_stride;
+    size_t         up_exp_stride;
+    size_t         down_exp_stride;
 } qwen4_block_ctx;
 
 typedef struct {
@@ -52,8 +58,10 @@ typedef struct {
     int   pos;               /* Current sequence position for stateful decode */
     size_t context_len;      /* Configured KV/session context window (default 32768) */
 
-    const uint8_t *token_embd_weight; /* [2048, 248320] Q8_0 (2176 B / row) */
-    const uint8_t *output_weight;     /* [2048, 248320] Q8_0 */
+    const uint8_t *token_embd_weight; /* [2048, 248320], quantized polymorphically */
+    const uint8_t *output_weight;     /* [2048, 248320], quantized polymorphically */
+    uint32_t       token_embd_type;
+    uint32_t       output_type;
     hc_ctx         output_hc;
 
     qwen4_block_ctx blocks[QWEN4_N_BLOCKS];

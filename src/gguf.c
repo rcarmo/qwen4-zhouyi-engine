@@ -1,4 +1,10 @@
+#define _GNU_SOURCE
 #include "gguf.h"
+#if defined(QWEN4_HAVE_XE)
+#include "xe_backend.h"
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -67,12 +73,19 @@ int ggml_type_block_info(uint32_t type, uint64_t *blck_size, uint64_t *type_size
     case GGML_T_Q3_K:   *blck_size = 256; *type_size = 110; return 0;
     case GGML_T_Q4_K:   *blck_size = 256; *type_size = 144; return 0;
     case GGML_T_Q5_K:   *blck_size = 256; *type_size = 176; return 0;
-    case GGML_T_Q6_K:   *blck_size = 256; *type_size = 210; return 0;
-    case GGML_T_Q8_K:   *blck_size = 256; *type_size = 292; return 0;
-    case GGML_T_IQ4_NL: *blck_size = 32;  *type_size = 18;  return 0;
-    case GGML_T_IQ4_XS: *blck_size = 256; *type_size = 136; return 0;
-    case GGML_T_TQ1_0:  *blck_size = 256; *type_size = 54;  return 0;
-    case GGML_T_TQ2_0:  *blck_size = 256; *type_size = 66;  return 0;
+    case GGML_T_Q6_K:    *blck_size = 256; *type_size = 210; return 0;
+    case GGML_T_Q8_K:    *blck_size = 256; *type_size = 292; return 0;
+    case GGML_T_IQ2_XXS: *blck_size = 256; *type_size = 66;  return 0;
+    case GGML_T_IQ2_XS:  *blck_size = 256; *type_size = 74;  return 0;
+    case GGML_T_IQ3_XXS: *blck_size = 256; *type_size = 98;  return 0;
+    case GGML_T_IQ1_S:   *blck_size = 256; *type_size = 50;  return 0;
+    case GGML_T_IQ4_NL:  *blck_size = 32;  *type_size = 18;  return 0;
+    case GGML_T_IQ3_S:   *blck_size = 256; *type_size = 110; return 0;
+    case GGML_T_IQ2_S:   *blck_size = 256; *type_size = 82;  return 0;
+    case GGML_T_IQ4_XS:  *blck_size = 256; *type_size = 136; return 0;
+    case GGML_T_IQ1_M:   *blck_size = 256; *type_size = 56;  return 0;
+    case GGML_T_TQ1_0:   *blck_size = 256; *type_size = 54;  return 0;
+    case GGML_T_TQ2_0:   *blck_size = 256; *type_size = 66;  return 0;
     default: return -1;
     }
 }
@@ -157,6 +170,30 @@ void gguf_file_init_empty(gguf_file *f) {
     f->fd = -1;
 }
 
+#if defined(QWEN4_HAVE_XE)
+/* i915 needs writable pins. An unlinked reflink permits a shared writable
+ * mapping without granting write access to the source GGUF. Never copy bytes
+ * or fall back to a private writable mapping if reflinking is unavailable. */
+static int gguf_try_shared_reflink(gguf_file *f) {
+    const char *dir = qwen4_xe_shared_gguf_dir();
+    if (!dir) return 0;
+    int fd = open(dir, O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) goto fail;
+    void *base = MAP_FAILED;
+    struct stat st;
+    if (ioctl(fd, FICLONE, f->fd) == 0 && fstat(fd, &st) == 0 && (uint64_t)st.st_size == f->file_size)
+        base = mmap(NULL, f->file_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) goto fail;
+    munmap(f->base, f->file_size);
+    f->base = base;
+    return 1;
+fail:
+    fprintf(stderr, "xe: anonymous GGUF reflink unavailable in %s; retaining read-only mapping\n", dir);
+    return 0;
+}
+#endif
+
 int gguf_open(gguf_file *f, const char *path) {
     if (!f || !path) {
         errno = EINVAL;
@@ -177,6 +214,10 @@ int gguf_open(gguf_file *f, const char *path) {
         goto fail;
     }
 
+#if defined(QWEN4_HAVE_XE)
+    /* Parse and validate the same snapshot that inference will read. */
+    int shared = gguf_try_shared_reflink(f);
+#endif
     const uint8_t *base = (const uint8_t *) f->base;
     const uint8_t *p = base;
     const uint8_t *end = base + f->file_size;
@@ -274,6 +315,9 @@ int gguf_open(gguf_file *f, const char *path) {
     for (uint64_t i = 0; i < f->n_tensors; i++) {
         if (gguf_validate_tensor_span(f, &f->tensors[i]) != 0) goto fail;
     }
+#if defined(QWEN4_HAVE_XE)
+    qwen4_xe_track_mapping(f->base, f->file_size, shared);
+#endif
     return 0;
 
 fail:
@@ -289,7 +333,10 @@ void gguf_close(gguf_file *f) {
         f->tensors = NULL;
     }
     if (f->base && f->base != MAP_FAILED) {
-        munmap(f->base, f->file_size);
+#if defined(QWEN4_HAVE_XE)
+        if (!qwen4_xe_untrack_mapping(f->base))
+#endif
+            munmap(f->base, f->file_size);
     }
     if (f->fd >= 0) {
         close(f->fd);
@@ -564,11 +611,33 @@ int gguf_set_find_kv_array(const gguf_model_set *set, const char *key, const ggu
     return -1;
 }
 
-int layer_load_experts_set(const gguf_model_set *set, int layer_idx,
-                           const void **gate_data, size_t *gate_size,
-                           const void **up_data, size_t *up_size,
-                           const void **down_data, size_t *down_size) {
-    if (!set || layer_idx < 0 || layer_idx >= 40 ||
+static int is_supported_routed_expert_type(uint32_t t) {
+    switch (t) {
+    case GGML_T_Q8_0:
+    case GGML_T_Q2_K:
+    case GGML_T_Q3_K:
+    case GGML_T_Q4_K:
+    case GGML_T_Q5_K:
+    case GGML_T_Q6_K:
+    case GGML_T_IQ2_XXS:
+    case GGML_T_IQ2_XS:
+    case GGML_T_IQ2_S:
+    case GGML_T_IQ3_XXS:
+    case GGML_T_IQ3_S:
+    case GGML_T_IQ1_S:
+    case GGML_T_IQ1_M:
+    case GGML_T_IQ4_XS:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int layer_load_experts_set_ex(const gguf_model_set *set, int layer_idx,
+                              const void **gate_data, size_t *gate_size, uint32_t *gate_type,
+                              const void **up_data, size_t *up_size, uint32_t *up_type,
+                              const void **down_data, size_t *down_size, uint32_t *down_type) {
+    if (!set || layer_idx < 0 || layer_idx > 40 ||
         !gate_data || !gate_size || !up_data || !up_size || !down_data || !down_size) {
         return -1;
     }
@@ -579,9 +648,44 @@ int layer_load_experts_set(const gguf_model_set *set, int layer_idx,
     snprintf(uname, sizeof(uname), "blk.%d.ffn_up_exps.weight", layer_idx);
     snprintf(dname, sizeof(dname), "blk.%d.ffn_down_exps.weight", layer_idx);
 
-    *gate_data = gguf_set_require_tensor(set, gname, GGML_T_Q2_K, 3, gu_dims, gate_size);
-    *up_data   = gguf_set_require_tensor(set, uname, GGML_T_Q2_K, 3, gu_dims, up_size);
-    *down_data = gguf_set_require_tensor(set, dname, GGML_T_Q4_K, 3, dn_dims, down_size);
+    const gguf_file *gs = NULL, *us = NULL, *ds = NULL;
+    const gguf_tensor_info *gt = gguf_set_find_tensor(set, gname, &gs);
+    const gguf_tensor_info *ut = gguf_set_find_tensor(set, uname, &us);
+    const gguf_tensor_info *dt = gguf_set_find_tensor(set, dname, &ds);
+    if (!gt || !ut || !dt || !gs || !us || !ds) return -1;
+    if (gt->ndim != 3 || gt->dims[0] != gu_dims[0] || gt->dims[1] != gu_dims[1] || gt->dims[2] != gu_dims[2]) return -1;
+    if (ut->ndim != 3 || ut->dims[0] != gu_dims[0] || ut->dims[1] != gu_dims[1] || ut->dims[2] != gu_dims[2]) return -1;
+    if (dt->ndim != 3 || dt->dims[0] != dn_dims[0] || dt->dims[1] != dn_dims[1] || dt->dims[2] != dn_dims[2]) return -1;
+    if (!is_supported_routed_expert_type(gt->type) ||
+        !is_supported_routed_expert_type(ut->type) ||
+        !is_supported_routed_expert_type(dt->type)) {
+        return -1;
+    }
+
+    uint64_t gb = 0, ub = 0, db = 0;
+    if (gguf_tensor_nbytes(gt, &gb) != 0 || gguf_tensor_nbytes(ut, &ub) != 0 || gguf_tensor_nbytes(dt, &db) != 0) {
+        return -1;
+    }
+    *gate_data = gguf_tensor_ptr(gs, gt);
+    *up_data   = gguf_tensor_ptr(us, ut);
+    *down_data = gguf_tensor_ptr(ds, dt);
     if (!*gate_data || !*up_data || !*down_data) return -1;
+    *gate_size = (size_t) gb;
+    *up_size   = (size_t) ub;
+    *down_size = (size_t) db;
+    if (gate_type) *gate_type = gt->type;
+    if (up_type)   *up_type   = ut->type;
+    if (down_type) *down_type = dt->type;
     return 0;
+}
+
+int layer_load_experts_set(const gguf_model_set *set, int layer_idx,
+                           const void **gate_data, size_t *gate_size,
+                           const void **up_data, size_t *up_size,
+                           const void **down_data, size_t *down_size) {
+    if (layer_idx < 0 || layer_idx >= 40) return -1;
+    return layer_load_experts_set_ex(set, layer_idx,
+                                     gate_data, gate_size, NULL,
+                                     up_data, up_size, NULL,
+                                     down_data, down_size, NULL);
 }

@@ -48,6 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "xe_backend.h"
 #include "engine.h"
 #include "gguf.h"
 #include "hw_caps.h"
@@ -3214,7 +3215,7 @@ int main(int argc, char **argv) {
     const char *webui_arg = NULL;
     int enable_webui = 1;
     int ui_agent = 1;
-    int use_npu = (getenv("QWEN4_NO_NPU") == NULL);
+    int use_npu = 0, use_xe = 0, cpu_only = 0;
     int ngram_n = 6;
     int ngram_m = 127;
     int ngram_adaptive = 1;
@@ -3265,8 +3266,12 @@ int main(int argc, char **argv) {
             setenv("QWEN4_CTX_SIZE", argv[++i], 1);
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
-        } else if (strcmp(argv[i], "--no-npu") == 0 || strcmp(argv[i], "--cpu-only") == 0) {
+        } else if (strcmp(argv[i], "--xe") == 0) {
+            use_xe = 1;
+        } else if (strcmp(argv[i], "--no-npu") == 0) {
             use_npu = 0;
+        } else if (strcmp(argv[i], "--cpu-only") == 0) {
+            cpu_only = 1;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "engine_server: unknown option '%s'\n", argv[i]);
             return 2;
@@ -3282,12 +3287,16 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
                 "          [--webui-dir <dir>] [--no-webui] [--mtp-model <mtp.gguf>]\n"
-                "          [--spec-type ngram-simple,draft-mtp] [--reasoning-effort off|low|high|xhigh] [--npu]\n"
+                "          [--spec-type ngram-simple,draft-mtp] [--reasoning-effort off|low|high|xhigh] [--npu | --xe | --cpu-only]\n"
                 "          <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
                 argv[0]);
         return 2;
     }
 
+    if (cpu_only) use_npu = use_xe = 0;
+    if (getenv("QWEN4_NO_NPU")) use_npu = 0;
+    if (use_xe && qwen4_xe_enable() != 0)
+        fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
     server_ctx *srv = calloc(1, sizeof(*srv));
     if (!srv) return 1;
     pthread_mutex_init(&srv->infer_lock, NULL);

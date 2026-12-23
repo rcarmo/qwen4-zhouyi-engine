@@ -147,6 +147,10 @@ static int test_a1_ownership(void) {
     zhouyi_buf tcbs, data_buf;
     zhouyi_job job;
 
+#ifndef QWEN4_REAL_AIPU_UAPI
+    ASSERT_TRUE(zhouyi_open(&dev, "/dev/null") != 0 && errno == ENOSYS && dev.fd == -1,
+                "placeholder UAPI must never open real devices");
+#endif
     /* 1. Missing device fails cleanly */
     memset(&g_mock, 0, sizeof(g_mock));
     ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) != 0, "missing dev must fail");
@@ -533,6 +537,41 @@ static int test_shards(const char *const *paths) {
     ASSERT_TRUE(memcmp(moe_cold, moe_warm, sizeof(moe_cold)) == 0, "cold vs warm MoE bit-exact");
     ASSERT_TRUE(hc_combine(moe_warm, inject, 1, streams) == 0, "blk.0 hc_combine");
     ASSERT_TRUE(hc_mix(&ctx.output_hc, streams, 1, mixed, NULL) == 0, "output_hc head mix");
+
+    /* Compare grouped (4 rows), tiled (7 rows) and constrained-cache (7 rows)
+     * paths against independent single-row calls with the same activations. */
+    {
+        enum { ROWS = 7 };
+        float input[ROWS * QWEN4_N_EMBD], ref[ROWS * QWEN4_N_EMBD], out[ROWS * QWEN4_N_EMBD];
+        expert_cache_t tiny = ctx.expert_cache;
+        memset(&ctx.expert_cache, 0, sizeof(ctx.expert_cache));
+        ASSERT_TRUE(expert_cache_init(&ctx.expert_cache, 3 * ROWS * QWEN4_TOP_K, 96u << 20) == 0,
+                    "allocate grouped/tiled MoE cache");
+        for (size_t r = 0; r < ROWS; r++) {
+            ASSERT_TRUE(engine_embed_token(&ctx, 42 + (int)r, input + r*QWEN4_N_EMBD) == 0,
+                        "embed MoE batch fixture");
+            ASSERT_TRUE(engine_run_block_moe(&ctx, 36, input + r*QWEN4_N_EMBD, 1, ref + r*QWEN4_N_EMBD) == 0,
+                        "split-layer MoE single-row reference");
+        }
+        for (size_t rows = 4; rows <= ROWS; rows += 3) {
+            ASSERT_TRUE(engine_run_block_moe(&ctx, 36, input, rows, out) == 0, "split-layer MoE batch");
+            for (size_t i = 0; i < rows * QWEN4_N_EMBD; i++)
+                ASSERT_TRUE(fabsf(out[i] - ref[i]) < 3e-5f, "grouped/tiled MoE parity");
+        }
+        expert_cache_cleanup(&ctx.expert_cache);
+        ctx.expert_cache = tiny;
+        ASSERT_TRUE(engine_run_block_moe(&ctx, 36, input, ROWS, out) == 0, "split-layer MoE constrained cache");
+        for (size_t i = 0; i < ROWS * QWEN4_N_EMBD; i++)
+            ASSERT_TRUE(fabsf(out[i] - ref[i]) < 3e-5f, "constrained-cache MoE parity");
+        /* Force a partial acquisition; every successful acquire must be released. */
+        size_t saved = ctx.expert_cache.max_bytes;
+        ctx.expert_cache.max_bytes = ctx.blocks[36].gate_exp_stride;
+        ASSERT_TRUE(engine_run_block_moe(&ctx, 36, input, 1, out) != 0, "partial acquisition failure");
+        for (size_t i = 0; i < ctx.expert_cache.num_cached; i++)
+            ASSERT_TRUE(ctx.expert_cache.entries[i].pin_count == 0, "no leaked MoE pins");
+        ctx.expert_cache.max_bytes = saved;
+        printf("  PASS [CIX] split-layer grouped, tiled and constrained-cache MoE\n");
+    }
 
     /* Fixed llama.cpp tensor fixtures for the canonical token 12675 (tokenizes `Hi`). */
     const float ref_embed[8] = {-0.00922679901f, 0.0207602978f, -0.0170695782f, 0.00945746899f,

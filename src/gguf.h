@@ -120,10 +120,14 @@ int gguf_set_get_f32(const gguf_model_set *set, const char *key, float *out);
 int gguf_set_find_kv_array(const gguf_model_set *set, const char *key, const gguf_file **out_shard,
                            uint32_t *out_type, uint64_t *out_count, const uint8_t **out_data);
 
-/* Checked routed-expert loader across shards (supports split blocks such as blk.36). */
+/* Checked routed-expert loader across shards (supports split blocks and mixed K/IQ quants). */
 int layer_load_experts_set(const gguf_model_set *set, int layer_idx,
                            const void **gate_data, size_t *gate_size,
                            const void **up_data, size_t *up_size,
                            const void **down_data, size_t *down_size);
+int layer_load_experts_set_ex(const gguf_model_set *set, int layer_idx,
+                              const void **gate_data, size_t *gate_size, uint32_t *gate_type,
+                              const void **up_data, size_t *up_size, uint32_t *up_type,
+                              const void **down_data, size_t *down_size, uint32_t *down_type);
 
 #endif /* ZHOUYI_GGUF_H */

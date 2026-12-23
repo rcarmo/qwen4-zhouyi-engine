@@ -114,11 +114,15 @@ typedef struct {
 typedef struct {
     int enabled;
     int block_idx;
-    const void  *table_iq4nl; /* per_layer_token_embd.weight [ple_head_dim, n_rows] IQ4_NL */
+    const void  *table_iq4nl; /* per_layer_token_embd.weight [ple_head_dim, n_rows] */
     const void  *table_iq4nl_scale;
+    uint32_t     table_type;
+    size_t       table_row_bytes;
     size_t       table_rows;
-    const void  *ple_key;     /* blk.1.ple_key.weight   [2048, 8192] Q8_0 */
-    const void  *ple_value;   /* blk.1.ple_value.weight [2048, 2048] Q8_0 */
+    const void  *ple_key;     /* blk.1.ple_key.weight   [2048, 8192] */
+    const void  *ple_value;   /* blk.1.ple_value.weight [2048, 2048] */
+    uint32_t     ple_key_type;
+    uint32_t     ple_value_type;
     const float *norm_key;    /* blk.1.ple_norm_key.weight   [2048, 4] F32 */
     const float *norm_query;  /* blk.1.ple_norm_query.weight [2048, 4] F32 */
     const float *norm_conv;   /* blk.1.ple_norm_conv.weight  [2048, 4] F32 */
@@ -158,13 +162,15 @@ void ple_cleanup(ple_ctx *ctx);
  * ============================================================================ */
 typedef struct {
     int block_idx;
-    const void  *qkv_gate_weight;   /* blk.N.attn_qkv_gate.weight  [2048, 12288] Q8_0 */
+    const void  *qkv_gate_weight;   /* blk.N.attn_qkv_gate.weight  [2048, 12288] */
+    uint32_t     qkv_gate_type;
     const float *conv1d_weight;     /* blk.N.ssm_conv1d.weight     [4, 8192] F32 */
     const float *ssm_a;             /* blk.N.ssm_a                 [32] F32 */
     const void  *beta_alpha_weight; /* blk.N.ssm_beta_alpha.weight [2048, 64] BF16 */
     const float *dt_bias;           /* blk.N.ssm_dt.bias           [32] F32 */
     const float *norm_weight;       /* blk.N.ssm_norm.weight       [128] F32 */
-    const void  *out_weight;        /* blk.N.ssm_out.weight        [4096, 2048] Q8_0 */
+    const void  *out_weight;        /* blk.N.ssm_out.weight        [4096, 2048] */
+    uint32_t     out_type;
     float        rms_eps;
     size_t       verify_cap;
     size_t       verify_len;
@@ -207,12 +213,16 @@ void ssm_cleanup(ssm_ctx *ctx);
  * ============================================================================ */
 typedef struct {
     int block_idx;
-    const void  *q_weight;      /* blk.N.attn_q.weight      [2048, 8192] Q8_0 (interleaved q|gate) */
-    const void  *k_weight;      /* blk.N.attn_k.weight      [2048, 512]  Q8_0 */
-    const void  *v_weight;      /* blk.N.attn_v.weight      [2048, 512]  Q8_0 */
+    const void  *q_weight;      /* blk.N.attn_q.weight      [2048, 8192] (interleaved q|gate) */
+    const void  *k_weight;      /* blk.N.attn_k.weight      [2048, 512] */
+    const void  *v_weight;      /* blk.N.attn_v.weight      [2048, 512] */
+    uint32_t     q_type;
+    uint32_t     k_type;
+    uint32_t     v_type;
     const float *q_norm;        /* blk.N.attn_q_norm.weight [256] F32 */
     const float *k_norm;        /* blk.N.attn_k_norm.weight [256] F32 */
-    const void  *output_weight; /* blk.N.attn_output.weight [4096, 2048] Q8_0 */
+    const void  *output_weight; /* blk.N.attn_output.weight [4096, 2048] */
+    uint32_t     output_type;
     const void  *idx_q_proj;    /* blk.N.indexer.q_proj.weight */
     const void  *idx_k_proj;    /* blk.N.indexer.k_proj.weight */
     const float *idx_q_norm;    /* blk.N.indexer.q_norm.weight */
