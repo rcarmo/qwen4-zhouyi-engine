@@ -1,0 +1,8 @@
+{
+  "id": 10,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T14:14:30.127Z",
+  "hypothesis": "Check the only positive fixed-fixture variant, aligned Q8_K down panels, on fresh routes.",
+  "prediction": "Determine whether aligned down panels deliver at least 5 ms paired gain without regressions across both blocks. The sub-threshold primary comparison rules out promotion in this round.",
+  "falsifier": "Failure of any parity or timing guardrail or paired gain below 5 ms."
+}

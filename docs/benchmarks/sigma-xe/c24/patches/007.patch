@@ -1,0 +1,60 @@
+From 1a22a53d6ce4bae1674ab57aaf2a1b25a728c92e Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:23:19 +0000
+Subject: [PATCH] Cap per-tile token batch at 16 in expert order and
+ parallelize post-fence reduction
+
+---
+ src/xe_backend.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index ee44198..280af73 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -18,6 +18,7 @@
+ #define XE_CACHE_BYTES (UINT64_C(64) << 20)
+ #define XE_CACHE_ENTRIES 64u
+ #define XE_MOE_TILE 4u /* Must match the shader. */
++#define XE_MOE_MAX_BATCH 16u
+ 
+ typedef struct {
+     VkBuffer buffer;
+@@ -635,7 +636,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+     size_t tile_count = 0;
+     for (size_t i = 0; i < count;) {
+         size_t j = i + 1;
+-        while (j < count && route[j].expert == route[i].expert) ++j;
++        while (j < count && j - i < XE_MOE_MAX_BATCH && route[j].expert == route[i].expert) ++j;
+         tiles[tile_count++] = (qwen4_xe_route){(uint32_t)i, (uint32_t)(j-i)};
+         i = j;
+     }
+@@ -752,6 +753,10 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+     if (index) {
+         /* The fence makes the coherent output visible. Consume it before
+          * unlocking/reusing scratch. Preserve CPU top-k accumulation order. */
++        int bad = 0;
++#ifdef _OPENMP
++#pragma omp parallel for schedule(static) reduction(|:bad) if (rows >= 16)
++#endif
+         for (size_t t=0; t<rows; ++t) {
+             float *y=out+t*2048;
+             const size_t j=t*8;
+@@ -760,10 +765,11 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+                 const float scale=mix[j+k];
+                 for (size_t d=0; d<2048; ++d) y[d]+=scale*x[d];
+             }
++            /* Without finite-math-only, a nonfinite routed contribution cannot
++             * produce a finite sum (even a zero scale leaves NaN). */
++            for (size_t d=0; d<2048; ++d) if (!isfinite(y[d])) bad = 1;
+         }
+-        /* Without finite-math-only, a nonfinite routed contribution cannot
+-         * produce a finite sum (even a zero scale leaves NaN). */
+-        for (size_t i=0; i<rows*2048; ++i) if (!isfinite(out[i])) goto done;
++        if (bad) goto done;
+     } else {
+         for (size_t i=0; i<count*2048; ++i) if (!isfinite(result[i])) goto done;
+         memcpy(out, result, spans[7]);
+-- 
+2.56.1
+

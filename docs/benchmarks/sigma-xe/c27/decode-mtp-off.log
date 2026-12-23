@@ -1,0 +1,16 @@
+timing: begins after GGUF/tokenizer/model/state initialization
+prompt tokens: 28; generating up to 16 token(s) (ngram=0[n=6,m=127,adaptive=1,rank=1], mtp=0[max=2])
+output: 
+
+The core issue is memory duplication during buffer import. When an integrated GPU (
+token_ids: 271 760 6007 4125 369 4779 64285 2261 4011 1120 13 3095 449 17708 21966 318
+metrics: prompt=28 tokens (cached=0, eval=28) prefill=1837.820 ms [cpu=4917.749 ms] (15.235 tok/s), decoded=16 tokens (post_prefill=15), decode_mean=130.858 ms/token [cpu=5665.482 ms] (7.642 tok/s), eos=248046
+speculative: target_passes=15 ngram=0/0 (drafts=0) mtp=0/0 (drafts=0) zero_replay=0 tail_replays=0 engram_hits=1/43 npu_dense=0 npu_moe=0 npu_rows=0/0
+timing: begins after GGUF/tokenizer/model/state initialization
+prompt tokens: 28; generating up to 16 token(s) (ngram=0[n=6,m=127,adaptive=1,rank=1], mtp=0[max=2])
+output: 
+
+The core issue is memory duplication during buffer import. When an integrated GPU (
+token_ids: 271 760 6007 4125 369 4779 64285 2261 4011 1120 13 3095 449 17708 21966 318
+metrics: prompt=28 tokens (cached=27, eval=1) prefill=96.577 ms [cpu=362.858 ms] (10.354 tok/s), decoded=16 tokens (post_prefill=15), decode_mean=93.004 ms/token [cpu=5239.540 ms] (10.752 tok/s), eos=248046
+speculative: target_passes=15 ngram=0/0 (drafts=0) mtp=0/0 (drafts=0) zero_replay=0 tail_replays=0 engram_hits=16/16 npu_dense=0 npu_moe=0 npu_rows=0/0

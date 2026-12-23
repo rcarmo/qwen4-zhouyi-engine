@@ -1,0 +1,8 @@
+{
+  "id": 5,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T15:13:16.606Z",
+  "hypothesis": "Combine per-expert workgroup token looping with 2D multi-row output tiling (2 rows/WG in Q2_K gate+up, 4 rows/WG in Q4_K down) and phase-specialized pipelines. This cuts Phase 2 workgroups/barriers by >8x, cuts down weight reads by 43-52%, cuts activation reads by 2-4x, and stores aligned vec4 outputs.",
+  "prediction": "Reduce 128-row paired MoE wall latency by >=5 ms across blocks 0 and 36 while preserving CPU parity and small-batch guardrails.",
+  "falsifier": "Paired improvement <5 ms or any parity/latency guardrail fails."
+}

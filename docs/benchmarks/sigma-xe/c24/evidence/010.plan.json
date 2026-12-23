@@ -1,0 +1,8 @@
+{
+  "id": 10,
+  "parent": "67f2cf483c4e70957ce680181d847232c18c826f",
+  "startedAt": "2026-12-23T15:33:53.455Z",
+  "hypothesis": "Per-expert token looping, 2x/4x multi-row output tiling, and phase-specialized pipelines (67f2cf483c4e70957ce680181d847232c18c826f) retain a >=5 ms advantage over 48d5ae721dd8bcd751f18143fece0a98cddf1b4f on unseen routes.",
+  "prediction": "Incumbent 67f2cf483c4e70957ce680181d847232c18c826f saves >=5 ms paired versus 48d5ae721dd8bcd751f18143fece0a98cddf1b4f with CPU parity and no small-batch regressions, and beats matched CPU across 128-row blocks.",
+  "falsifier": "Any parity, safety, or latency guardrail fails. The recorder compares 48d5ae721dd8bcd751f18143fece0a98cddf1b4f as candidate and incumbent as control with retain=false."
+}

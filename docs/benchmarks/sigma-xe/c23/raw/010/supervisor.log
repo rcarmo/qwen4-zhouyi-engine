@@ -1,0 +1,21 @@
+Running as unit: qwen4-moe-packing-heldout-010.service
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-packing-20261223T140720Z-48d5ae721dd8/heldout/bench.c: OK
+Previous HEAD position was 48d5ae7 Reduce directly from coherent Xe output after the fence
+HEAD is now at ab2a432 Write and consume aligned Q8_K down activation panels
+Warning: you are leaving 1 commit behind, not connected to
+any of your branches:
+
+  ab2a432 Write and consume aligned Q8_K down activation panels
+
+If you want to keep it by creating a new branch, this may be a good time
+to do so with:
+
+ git branch <new-branch-name> ab2a432
+
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 34.381s
+             CPU time consumed: 1min 22.010s
+                   Memory peak: 1.5G (swap: 0B)

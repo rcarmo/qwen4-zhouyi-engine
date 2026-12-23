@@ -1,0 +1,36 @@
+{
+  "id": 10,
+  "candidate": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "outcome": "measured",
+  "verdict": "discard",
+  "elapsedMs": 33827,
+  "peakBytes": 2263265280,
+  "measurements": {
+    "samples": [
+      72.2325,
+      74.3655,
+      75.344
+    ],
+    "control": [
+      56.164500000000004,
+      57.684,
+      60.1815
+    ],
+    "medianPairedImprovement": -16.067999999999998
+  },
+  "evidence": [
+    "raw/010/ok",
+    "raw/010/checks.log",
+    "raw/010/parity.log",
+    "raw/010/supervisor.log",
+    "raw/010/memory.events",
+    "heldout/SHA256SUMS",
+    "heldout/fixture.patch",
+    "raw/010/heldout-summary.json",
+    "raw/010/parity-base.log",
+    "raw/010/parity-best.log"
+  ],
+  "reason": "Held-out comparison, prior Xe (48d5ae7) as candidate and new best (67f2cf4) as control. Median gain of 67f2cf4 over 48d5ae7: 16.068 ms; C24 gate passed.",
+  "checksPassed": true,
+  "finishedAt": "2026-12-23T15:34:27.429Z"
+}

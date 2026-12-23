@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T15:01:14.127Z",
+  "hypothesis": "Unmodified 48d5ae7 checkpoint provides the comparison baseline for C24.",
+  "prediction": "All offline, fallback, and 24 CPU parity checks pass and establish baseline 128-row paired latency.",
+  "falsifier": "Any correctness, safety, or timing check fails."
+}

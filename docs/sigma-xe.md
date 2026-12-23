@@ -2,7 +2,7 @@
 
 Use the original CIX engine checkpoint: the three ggml-org `Q2_K` shards (882 tensors) and the separate Unsloth `Q8_0` MTP sidecar (32 tensors). On Sigma they are in `projects/models/Qwen4-35B-A3B-Q2_K-ggml-org/` relative to the workspace. Check the files with `sha256sum --check SHA256SUMS` from that directory. `SOURCES.txt` records the pinned URLs. GSQ-RCO is a different checkpoint and is not part of this verification.
 
-The [Sigma benchmark archive](benchmarks/sigma-xe/README.md) contains the tuned MoE reports, fixtures, and checkpoint file checksums. The best isolated MoE kernel is not enabled for inference.
+The [Sigma benchmark archive](benchmarks/sigma-xe/README.md) contains the tuned MoE reports, fixtures, end-to-end agentic logs, and checkpoint file checksums. When `--xe` is passed with `QWEN4_XE_REFLINK_DIR`, the engine dispatches batched MoE prefill chunks (`n_rows >= 128`, configurable via `QWEN4_XE_MOE_MIN_ROWS`) to Iris Xe and keeps single-row decode on the multi-row AVX-VNNI CPU path unless `QWEN4_XE_Q8_DECODE=1` is explicitly set.
 
 ## CPU verification
 
@@ -28,7 +28,9 @@ QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make serve-cix-cpu
 
 This runs a separate foreground server at `http://127.0.0.1:9932/v1`; it does not install a service or change the live llama.cpp configuration. It uses the original CIX three-shard checkpoint and Q8_0 MTP sidecar, MTP depth 2, the default compact `q2h` head and Q4_K draft experts, and ranked adaptive n-gram speculation (`6/127`). Both accelerators are disabled. Override `CIX_CPU_PORT`, `CIX_CPU_CTX`, `MODEL_DIR` or `MTP_MODEL` if needed.
 
-On an isolated CPU-only tool loop with this speculation profile and low reasoning effort, Sigma decoded at **3.86–4.27 tokens/s** across two native tool calls and a capped final answer. It produced 239 tokens in 125.7 seconds of request time (**1.90 tokens/s** including prefill). Prompt lengths were 337, 525 and 626 tokens; the latter two turns reused 417 and 554 tokens. This run did not compare against MTP-off on the same workload.
+On an isolated CPU-only tool loop with this speculation profile and low reasoning effort (`0,2,4,6` P-cores), the initial port (C07a) decoded at 3.86–4.27 tok/s (1.90 tok/s including prefill; 125.7 s total). After adding multi-row AVX-VNNI/AVX2/F16C `Q8_0`, `Q2_K`, `Q4_K`, `4x8` transposed `BF16`, VNNI `q2h` draft-head, GDN, and QSA kernels (C26–C27), the same three-turn CPU-only tool loop prefills at **20.4–24.8 tok/s** and decodes at **11.2–12.7 tok/s** (**38.3–39.0 s** total; **4.80–4.89 tok/s** end to end, 3.28× faster). Warm short-prompt decode on four P-cores reaches **10.75 tok/s** without MTP (`93.0 ms/tok`) and **10.87–10.94 tok/s** with MTP2 (`91.4 ms/tok`).
+
+For an opt-in Vulkan foreground instance (`>= 128`-row MoE prefill on Iris Xe, decode on AVX-VNNI CPU), build with `ENABLE_XE=1` and run `QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include serve-cix-xe`. On the warm three-turn tool loop, `--xe` completed 80/80 batched MoE dispatches with zero errors at **19.9 tok/s** prefill and **9.26–12.0 tok/s** decode (**48.7 s** total; **4.64 tok/s** end to end). Keep `--cpu-only` as the default Sigma serving profile: across 40 distinct layers (`12.5 GiB` of MoE weights), `i915_gem_userptr`'s writable page pins mark cloned `MAP_SHARED` Btrfs `O_TMPFILE` pages dirty on unpin (`set_page_dirty_lock`), incurring kernel dirty-page throttling that leaves `--cpu-only` ~3.5 s faster on a 337-token 40-layer prefill despite Iris Xe winning isolated 128-row MoE blocks (`57.7 ms` vs `108.8 ms`).
 
 ## Vulkan build and validation
 

@@ -1,0 +1,31 @@
+{
+  "id": 8,
+  "candidate": "ab2a43289c573fad52c4a98ba26359b5511b5b04",
+  "outcome": "measured",
+  "verdict": "discard",
+  "elapsedMs": 27338,
+  "peakBytes": 1348575232,
+  "measurements": {
+    "samples": [
+      72.7415,
+      73.65899999999999,
+      62.332499999999996
+    ],
+    "control": [
+      74.8185,
+      77.306,
+      59.088
+    ],
+    "medianPairedImprovement": 2.076999999999998
+  },
+  "evidence": [
+    "raw/008/ok",
+    "raw/008/checks.log",
+    "raw/008/parity.log",
+    "raw/008/supervisor.log",
+    "raw/008/memory.events"
+  ],
+  "reason": "Fixed tests and parity passed; see paired measurements. Gain below 5 ms.",
+  "checksPassed": true,
+  "finishedAt": "2026-12-23T14:13:28.890Z"
+}

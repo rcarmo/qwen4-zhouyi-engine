@@ -1,0 +1,8 @@
+{
+  "id": 8,
+  "parent": "67f2cf483c4e70957ce680181d847232c18c826f",
+  "startedAt": "2026-12-23T15:26:59.137Z",
+  "hypothesis": "Extend Q4_K down to 8 output rows per workgroup by bit-packing row pairs of 4-bit nibbles into single uvec4 registers (keeping SLM at 2 KiB and GRFs <=106), combined with the 16-token ascending expert batch cap and OpenMP post-fence reduction. Halves Phase 2 workgroups and q[] activation global loads again.",
+  "prediction": "Reduce 128-row paired MoE wall latency by >=5 ms over 67f2cf4 while preserving CPU parity and small-batch guardrails.",
+  "falsifier": "Paired improvement <5 ms over 67f2cf4 or any parity/latency guardrail fails."
+}

@@ -1,0 +1,8 @@
+{
+  "id": 4,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T15:09:04.642Z",
+  "hypothesis": "At 128 rows, TILE=4 splits multi-token experts into 341 tiles (193 unique) on block 0 and 327 tiles (157 unique) on block 36, re-reading 43-52% of expert weights from DRAM. Dispatching one workgroup per active expert-row and looping over its routed tokens in 4-token chunks loads Q4_K down weights once into registers and keeps Q2_K row weights hot in L3.",
+  "prediction": "Reduce 128-row paired MoE wall latency by >=5 ms (especially on block 36) while preserving exact CPU parity and small-batch guardrails.",
+  "falsifier": "Paired improvement <5 ms or any parity/latency guardrail fails."
+}

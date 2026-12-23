@@ -4,6 +4,9 @@
 #include "engine.h"
 #include "hw_caps.h"
 #include "quant.h"
+#if defined(QWEN4_HAVE_XE)
+#include "xe_backend.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -461,6 +464,82 @@ static int run_packed_expert(const uint8_t *x_q8k,
     return run_packed_expert_rows(x_q8k, 1, gw, gw_type, uw, uw_type, dw, dw_type, out_2048);
 }
 
+#if defined(QWEN4_HAVE_XE)
+typedef struct {
+    const qwen4_block_ctx *blk;
+    const float           *in;
+    size_t                 rows;
+    float                 *out;
+} xe_shared_job;
+
+static int xe_shared_cb(void *opaque) {
+    xe_shared_job *s = (xe_shared_job *) opaque;
+    return shared_expert_run_rows(&s->blk->shared_expert, s->in, s->rows, s->out);
+}
+
+static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
+                             const float *ffn_in, size_t n_rows,
+                             const int *sel_ids, const float *sel_w, float *ffn_out) {
+    const size_t n_chunks = (n_rows + 255u) / 256u;
+    const size_t q8k_in_row = (QWEN4_N_EMBD / 256u) * 292u;
+    const uint8_t *weights[3] = { blk->gate_exps, blk->up_exps, blk->down_exps };
+    size_t r0 = 0;
+    for (size_t ci = 0; ci < n_chunks; ci++) {
+        const size_t rem_rows = n_rows - r0;
+        const size_t rem_chunks = n_chunks - ci;
+        const size_t chunk = (rem_rows + rem_chunks - 1u) / rem_chunks;
+        if (chunk < 2u || chunk > 256u) return 1;
+
+        const float *c_in  = ffn_in  + r0 * QWEN4_N_EMBD;
+        float       *c_out = ffn_out + r0 * QWEN4_N_EMBD;
+        const int   *c_ids = sel_ids + r0 * QWEN4_TOP_K;
+        const float *c_w   = sel_w   + r0 * QWEN4_TOP_K;
+        uint8_t     *c_q8k = ctx->moe_all_q8k + r0 * q8k_in_row;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && chunk >= 8u)
+#endif
+        for (size_t t = 0; t < chunk; t++) {
+            q8k_quant_row(c_in + t * QWEN4_N_EMBD, c_q8k + t * q8k_in_row, QWEN4_N_EMBD);
+        }
+
+        size_t cnt_e[QWEN4_N_EXPERTS];
+        size_t off_e[QWEN4_N_EXPERTS];
+        memset(cnt_e, 0, sizeof(cnt_e));
+        const size_t tot = chunk * QWEN4_TOP_K;
+        unsigned max_e = 0;
+        for (size_t i = 0; i < tot; i++) {
+            unsigned e = (unsigned) c_ids[i];
+            if (e >= QWEN4_N_EXPERTS) return -1;
+            cnt_e[e]++;
+            if (e > max_e) max_e = e;
+        }
+        size_t acc = 0;
+        for (unsigned e = 0; e <= max_e; e++) {
+            off_e[e] = acc;
+            acc += cnt_e[e];
+        }
+
+        qwen4_xe_route route[256 * QWEN4_TOP_K];
+        size_t slots[256 * QWEN4_TOP_K];
+        for (size_t i = 0; i < tot; i++) {
+            unsigned e = (unsigned) c_ids[i];
+            size_t p = off_e[e]++;
+            route[p] = (qwen4_xe_route){ (uint32_t)(i / QWEN4_TOP_K), e };
+            slots[p] = i;
+        }
+
+        xe_shared_job job = { blk, c_in, chunk, c_out };
+        if (qwen4_xe_moe_block(c_q8k, chunk, weights, max_e + 1u, route, tot,
+                               slots, c_w, c_out, NULL, NULL, xe_shared_cb, &job) != 0) {
+            return 1;
+        }
+        r0 += chunk;
+    }
+    return 0;
+}
+#endif
+
 int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                          const float *ffn_in, size_t n_rows, float *ffn_out) {
     if (!ctx || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS || !ffn_in || !ffn_out || n_rows == 0)
@@ -635,6 +714,24 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         return 0;
     }
+
+#if defined(QWEN4_HAVE_XE)
+    if (qwen4_xe_is_enabled() && !ctx->npu_prefill &&
+        blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
+        blk->down_exp_type == GGML_T_Q4_K) {
+        size_t xe_min_rows = 128u;
+        const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
+        if (emr && *emr) {
+            long v = strtol(emr, NULL, 10);
+            if (v <= 0) xe_min_rows = SIZE_MAX;
+            else if (v >= 2) xe_min_rows = (size_t) v;
+        }
+        if (n_rows >= xe_min_rows &&
+            xe_run_moe_chunks(ctx, blk, ffn_in, n_rows, sel_ids, sel_w, ffn_out) == 0) {
+            return 0;
+        }
+    }
+#endif
 
     /* Multi-row MUL_MAT_ID expert grouping + heterogeneous Zhouyi NPU / CPU overlap */
     size_t counts[QWEN4_N_EXPERTS];

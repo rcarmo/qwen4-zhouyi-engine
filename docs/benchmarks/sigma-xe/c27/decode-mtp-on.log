@@ -1,0 +1,16 @@
+timing: begins after GGUF/tokenizer/model/state initialization
+prompt tokens: 28; generating up to 32 token(s) (ngram=1[n=6,m=127,adaptive=1,rank=1], mtp=1[max=2])
+output: 
+
+The core issue is memory duplication during buffer import. When an integrated GPU (iGPU) shares physical RAM with the CPU, importing a storage buffer (like
+token_ids: 271 760 6007 4125 369 4779 64285 2261 4011 1120 13 3095 449 17708 21966 318 72 48213 8 12863 6745 21360 440 279 13540 11 48217 264 5638 4011 318 4650
+metrics: prompt=28 tokens (cached=0, eval=28) prefill=1177.166 ms [cpu=4338.570 ms] (23.786 tok/s), decoded=32 tokens (post_prefill=31), decode_mean=118.152 ms/token [cpu=10649.093 ms] (8.464 tok/s), eos=248046
+speculative: target_passes=19 ngram=0/0 (drafts=0) mtp=12/21 (drafts=19) zero_replay=9 tail_replays=0 engram_hits=1/68 npu_dense=0 npu_moe=0 npu_rows=0/0
+timing: begins after GGUF/tokenizer/model/state initialization
+prompt tokens: 28; generating up to 32 token(s) (ngram=1[n=6,m=127,adaptive=1,rank=1], mtp=1[max=2])
+output: 
+
+The core issue is memory duplication during buffer import. When an integrated GPU (iGPU) shares physical RAM with the CPU, importing a storage buffer (like
+token_ids: 271 760 6007 4125 369 4779 64285 2261 4011 1120 13 3095 449 17708 21966 318 72 48213 8 12863 6745 21360 440 279 13540 11 48217 264 5638 4011 318 4650
+metrics: prompt=28 tokens (cached=27, eval=1) prefill=105.721 ms [cpu=367.988 ms] (9.459 tok/s), decoded=32 tokens (post_prefill=31), decode_mean=92.000 ms/token [cpu=10024.860 ms] (10.870 tok/s), eos=248046
+speculative: target_passes=19 ngram=0/0 (drafts=0) mtp=12/21 (drafts=19) zero_replay=9 tail_replays=0 engram_hits=41/41 npu_dense=0 npu_moe=0 npu_rows=0/0

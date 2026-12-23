@@ -1,0 +1,8 @@
+{
+  "id": 7,
+  "parent": "67f2cf483c4e70957ce680181d847232c18c826f",
+  "startedAt": "2026-12-23T15:23:19.311Z",
+  "hypothesis": "On block 36 at 128 rows, top experts receive 71, 64, 57, and 51 tokens (up to 18 sequential 4-token chunks in one workgroup), creating tail stragglers while keeping only 256/512 WGs active. Capping each ascending-order expert tile at 16 tokens preserves sequential PPGTT TLB locality and L3 expert sharing while bounding tail loop length by 4.5x; OpenMP-parallelizing post-fence reduction and L1-hot finiteness checks removes ~1.5 ms host tail.",
+  "prediction": "Reduce 128-row paired MoE wall latency by >=5 ms over 67f2cf4 while preserving CPU parity and small-batch guardrails.",
+  "falsifier": "Paired improvement <5 ms over 67f2cf4 or any parity/latency guardrail fails."
+}

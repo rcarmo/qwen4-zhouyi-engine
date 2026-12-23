@@ -1,0 +1,21 @@
+Running as unit: qwen4-moe-kernels-heldout-010.service
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-kernels-20261223T150113Z-48d5ae721dd8/heldout/bench.c: OK
+Warning: you are leaving 1 commit behind, not connected to
+any of your branches:
+
+  67f2cf4 Combine per-expert token looping with 2x/4x multi-row tiling and specialized pipelines
+
+If you want to keep it by creating a new branch, this may be a good time
+to do so with:
+
+ git branch <new-branch-name> 67f2cf4
+
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+Previous HEAD position was 48d5ae7 Reduce directly from coherent Xe output after the fence
+HEAD is now at 67f2cf4 Combine per-expert token looping with 2x/4x multi-row tiling and specialized pipelines
+HEAD is now at 67f2cf4 Combine per-expert token looping with 2x/4x multi-row tiling and specialized pipelines
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 33.905s
+             CPU time consumed: 1min 21.128s
+                   Memory peak: 2.1G (swap: 0B)

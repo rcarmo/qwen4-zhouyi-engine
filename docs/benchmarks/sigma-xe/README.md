@@ -1,16 +1,31 @@
-# Sigma Iris Xe benchmark archive
+# Sigma Iris Xe & x86_64 benchmark archive
 
-The fastest verified MoE checkpoint is `48d5ae721dd8bcd751f18143fece0a98cddf1b4f`. It is an ancestor of this `xe` branch. The engine does not dispatch the tuned MoE kernel during inference; the measurements below are for isolated MoE blocks, not full-model prefill or decode.
+This directory archives the bounded Iris Xe MoE kernel tuning campaigns (`C17`–`C20`, `C23`–`C24`) and the end-to-end CPU and `--xe` agentic inference benchmarks (`C07a`, `C27`) on Sigma (Intel Core i5-1340P, 4 P-cores `0,2,4,6`, Iris Xe RPL-P `8086:a7a0`, Mesa 26.2.7 / `i915`).
 
-| Round | Change | Held-out Xe at 128 rows | Matched CPU |
+## Isolated 128-row MoE block campaigns
+
+| Round | Retained / tested change | Held-out Xe at 128 rows | Matched CPU |
 |---|---|---:|---:|
-| [C17](c17/report.md) | Packed dots and four-token tiling | 131.4 ms | 122.8 ms |
-| [C18](c18/report.md) | One weight window and submission per block | 99.8 ms | 115.9 ms |
-| [C19](c19/report.md) | CPU shared expert overlaps Xe; direct reduction | 67.9 ms | 108.9 ms |
-| [C20](c20/report.md) | New route fixture; no geometry change retained | 70.7 ms | 110.6 ms |
+| [C17](c17/report.md) | Packed 4×8-bit integer dots and four-token expert tiling | 131.4 ms | 122.8 ms |
+| [C18](c18/report.md) | One transient 256-expert weight window and submission per block | 99.8 ms | 115.9 ms |
+| [C19](c19/report.md) | CPU shared expert overlaps routed Xe; direct reduction | 67.9 ms | 108.9 ms |
+| [C20](c20/report.md) | Workgroup geometry sweep; retained `48d5ae7` | 70.7 ms | 110.6 ms |
+| [C23](c23/report.md) | P1-inspired panel alignment and phase sweep; retained `48d5ae7` | 66.2 ms | 110.8 ms |
+| [C24](c24/report.md) | Per-expert token loop + 2×/4× multi-row output tiling + phase-specialised pipelines (`67f2cf4`) | **57.7 ms** | 108.8 ms |
 
-Use the reports for within-round comparisons. The route fixtures differ across rounds. Each round includes its trial receipts, logs, candidate patches and held-out benchmark source. The C19 and C20 timed fixtures use the batch API when present; `tools/xe_moe_bench.c` is the earlier standalone harness and does not exercise the same overlap path.
+Use each round's report for paired within-round comparisons; held-out route seeds differ across rounds. Each campaign subdirectory contains all ten trial receipts (`evidence/`), logs (`raw/`), candidate patches (`patches/`), and the frozen held-out benchmark source (`heldout/`).
 
-- [Checkpoint sources](checkpoint/SOURCES.txt) and [SHA-256 checksums](checkpoint/SHA256SUMS) identify the original CIX shards and separate MTP sidecar. The weights are not stored in Git.
-- The [CPU agentic run log](agentic-cpu/results.log) records the three-turn CIX MTP2 and ranked adaptive n-gram test.
-- See [Sigma verification](../../sigma-xe.md) for build and CPU test commands. Run hardware checks only by request. No service changes are needed for offline checks.
+## End-to-end 3-turn agentic MTP2 + n-gram benchmarks
+
+All runs used the original CIX three-shard `Q2_K` checkpoint and separate `Q8_0` MTP sidecar, `--mtp-draft-max 2 --ngram-n 6 --ngram-m 127 --spec-type ngram-simple,draft-mtp`, `reasoning_effort="low"`, and logical P-cores `0,2,4,6`.
+
+| Run | Mode | Prefill throughput | Decode throughput | Total 3-turn wall | Log |
+|---|---|---:|---:|---:|---|
+| C07a baseline | `--cpu-only` (1×1 SIMD, scalar BF16/GDN/QSA/`q2h`) | 6.36–8.59 tok/s | 3.86–4.27 tok/s | 125.7 s (239 out tok; 1.90 tok/s e2e) | [agentic-cpu/results.log](agentic-cpu/results.log) |
+| C27 CPU | `--cpu-only` (multi-row AVX-VNNI/AVX2/F16C, 4×8 BF16, VNNI `q2h`) | **20.4–24.8 tok/s** | **11.2–12.7 tok/s** | **38.3–39.0 s** (187 out tok; **4.80–4.89 tok/s** e2e) | [c27/agentic-cpu.log](c27/agentic-cpu.log) |
+| C27 Xe (warm) | `--xe` (`>= 128`-row `67f2cf4` MoE prefill, CPU decode) | 19.6–20.6 tok/s | 9.26–12.0 tok/s | 48.7 s (226 out tok; 4.64 tok/s e2e; 80/80 Xe MoE dispatches) | [c27/agentic-xe.log](c27/agentic-xe.log) |
+
+Warm short-prompt decode logs (`--repeat-warm 1`, 4 P-cores): [MTP-off 10.75 tok/s](c27/decode-mtp-off.log) and [MTP2 10.87 tok/s](c27/decode-mtp-on.log).
+
+- [Checkpoint sources](checkpoint/SOURCES.txt) and [SHA-256 checksums](checkpoint/SHA256SUMS) identify the original CIX shards and separate MTP sidecar. Weight files are not stored in Git.
+- See [Sigma verification](../../sigma-xe.md) for build, CPU, and opt-in hardware check commands.
