@@ -1,0 +1,8 @@
+{
+  "id": 3,
+  "parent": "a17fb7630ae5db697277bd3bb30881cb1fa9a1e4",
+  "startedAt": "2026-12-23T13:14:41.801Z",
+  "hypothesis": "Overlap CPU shared expert and routed Xe after eliminating the compile-time dispatch name collision from trial 2.",
+  "prediction": "At least 5 ms paired gain at 128 rows and no parity/small-batch regressions.",
+  "falsifier": "Build failure, parity failure, or paired latency gate miss."
+}

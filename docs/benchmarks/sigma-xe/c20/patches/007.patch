@@ -1,0 +1,92 @@
+From af74a3f37be7512a2318156211c49db08f9dabcc Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:31:57 +0000
+Subject: [PATCH] Use two-token tiles for Q2_K gate and up only
+
+---
+ src/xe_backend.c    |  15 ++++++++++++---
+ src/xe_moe.comp     |   2 +-
+ src/xe_moe.comp.spv | Bin 23808 -> 23808 bytes
+ src/xe_moe_spv.h    |   2 +-
+ 4 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index 0633536..6b024c1 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -638,8 +638,16 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+         tiles[tile_count++] = (qwen4_xe_route){(uint32_t)i, (uint32_t)(j-i)};
+         i = j;
+     }
++    qwen4_xe_route gate_tiles[256 * 8];
++    size_t gate_count=0;
++    for (size_t i=0; i<count;) {
++        size_t j=i+1;
++        if (j<count && route[j].expert==route[i].expert) ++j;
++        gate_tiles[gate_count++]=(qwen4_xe_route){(uint32_t)i,(uint32_t)(j-i)};
++        i=j;
++    }
+     const size_t spans[8] = {rows * 8 * 292, experts * 512 * 8 * 84, experts * 512 * 8 * 84,
+-                             experts * 2048 * 2 * 144, (count + tile_count) * sizeof(*route),
++                             experts * 2048 * 2 * 144, (count + tile_count + gate_count) * sizeof(*route),
+                              count * 512 * sizeof(float), count * 2 * 292, count * 2048 * sizeof(float)};
+     xe_mapping *maps[3];
+     xe_import w[3] = {0};
+@@ -689,6 +697,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+     memcpy(host, input, spans[0]);
+     memcpy(host + off[4], route, count * sizeof(*route));
+     memcpy(host + off[4] + count * sizeof(*route), tiles, tile_count * sizeof(*tiles));
++    memcpy(host + off[4] + (count+tile_count)*sizeof(*route), gate_tiles, gate_count*sizeof(*gate_tiles));
+     status = vkResetCommandBuffer(ctx->cmd, 0);
+     if (status != VK_SUCCESS) goto done;
+     status = vkResetFences(ctx->device, 1, &ctx->fence);
+@@ -715,9 +724,9 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const
+     }
+     const uint32_t workgroups[] = {512, 2, 2048};
+     for (uint32_t phase = 0; phase < 3; ++phase) {
+-        uint32_t params[] = { phase, (uint32_t)count };
++        uint32_t params[] = { phase, (uint32_t)(phase==0 ? count+tile_count : count) };
+         vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+-        vkCmdDispatch(ctx->cmd, workgroups[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);
++        vkCmdDispatch(ctx->cmd, workgroups[phase], (uint32_t)(phase == 1 ? count : phase == 0 ? gate_count : tile_count), 1);
+         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+             .dstAccessMask = phase == 2 ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT };
+         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+diff --git a/src/xe_moe.comp b/src/xe_moe.comp
+index d362c6c..244ae8e 100644
+--- a/src/xe_moe.comp
++++ b/src/xe_moe.comp
+@@ -82,7 +82,7 @@ void main() {
+             uint w=(expert*512+row)*672+block*84;
+             uvec4 gw=q2_words(w,grp,false), uw=q2_words(w,grp,true);
+             vec2 gs=q2_scales(w,grp,false), us=q2_scales(w,grp,true);
+-            [[unroll]] for (uint t=0; t<TILE; ++t) if (t<batch.y) {
++            [[unroll]] for (uint t=0; t<2; ++t) if (t<batch.y) {
+                 uint a=route[batch.x+t].x*584+block*73, o=a+1+grp*4;
+                 ivec4 words=ivec4(x[o],x[o+1],x[o+2],x[o+3]);
+                 float bsum=float(bitfieldExtract(int(x[a+65+grp/2]),int((grp%2)*16),16));
+diff --git a/src/xe_moe.comp.spv b/src/xe_moe.comp.spv
+index e4ce7fbccaf512dbbae2ee7ea1aa87b56882da6c..3c4418672116e495e9d12b5130445bbc87621c3f 100644
+GIT binary patch
+delta 16
+YcmZqJ#n`Zmal-)x#yOi0D%jfq06a4Wvj6}9
+
+delta 16
+XcmZqJ#n`Zmal-)xMvu)073^&QIy(km
+
+diff --git a/src/xe_moe_spv.h b/src/xe_moe_spv.h
+index 44b0ecc..442e55f 100644
+--- a/src/xe_moe_spv.h
++++ b/src/xe_moe_spv.h
+@@ -262,7 +262,7 @@ static const uint32_t qwen4_xe_moe_spv[] = {
+     0x00000294, 0x0003003e, 0x00000295, 0x00000142, 0x000200f9, 0x00000296, 0x000200f8, 0x00000296,
+     0x000400f6, 0x00000298, 0x00000299, 0x00000001, 0x000200f9, 0x0000029a, 0x000200f8, 0x0000029a,
+     0x0004003d, 0x00000006, 0x0000029b, 0x00000295, 0x000500b0, 0x00000008, 0x0000029c, 0x0000029b,
+-    0x00000048, 0x000400fa, 0x0000029c, 0x00000297, 0x00000298, 0x000200f8, 0x00000297, 0x0004003d,
++    0x0000009c, 0x000400fa, 0x0000029c, 0x00000297, 0x00000298, 0x000200f8, 0x00000297, 0x0004003d,
+     0x00000006, 0x0000029d, 0x00000295, 0x00050041, 0x00000007, 0x0000029e, 0x00000235, 0x0000012a,
+     0x0004003d, 0x00000006, 0x0000029f, 0x0000029e, 0x000500b0, 0x00000008, 0x000002a0, 0x0000029d,
+     0x0000029f, 0x000300f7, 0x000002a2, 0x00000000, 0x000400fa, 0x000002a0, 0x000002a1, 0x000002a2,
+-- 
+2.56.1
+

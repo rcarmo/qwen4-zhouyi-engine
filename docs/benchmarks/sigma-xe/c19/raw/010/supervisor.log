@@ -1,0 +1,22 @@
+Running as unit: qwen4-moe-overlap-heldout-010.service
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-overlap-20261223T131320Z-a17fb7630ae5/heldout/bench.c: OK
+Warning: you are leaving 2 commits behind, not connected to
+any of your branches:
+
+  48d5ae7 Reduce directly from coherent Xe output after the fence
+  730b752 Run the shared CPU expert while routed Xe work executes
+
+If you want to keep them by creating a new branch, this may be a good time
+to do so with:
+
+ git branch <new-branch-name> 48d5ae7
+
+HEAD is now at a17fb76 Unroll the four-token tile with guarded constant indices
+Previous HEAD position was a17fb76 Unroll the four-token tile with guarded constant indices
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 35.380s
+             CPU time consumed: 1min 20.384s
+                   Memory peak: 1.9G (swap: 0B)

@@ -1,0 +1,8 @@
+{
+  "id": 9,
+  "parent": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "startedAt": "2026-12-23T12:09:05.521Z",
+  "hypothesis": "Two adjacent output rows sharing a 64-lane workgroup should improve co-scheduling and activation locality without changing per-output reduction order.",
+  "prediction": "Save >= 5 ms paired at 128 rows and preserve smaller batches.",
+  "falsifier": "Parity or 128-row/small-batch latency gate fails."
+}

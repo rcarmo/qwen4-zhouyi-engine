@@ -1,0 +1,8 @@
+{
+  "id": 3,
+  "parent": "01b28dbbbcfd646bcc61fd855f0aa616ed4aabde",
+  "startedAt": "2026-12-23T12:02:55.583Z",
+  "hypothesis": "The shared-memory tree pays six workgroup barriers for a 32-lane dot; subgroup add can reduce in registers.",
+  "prediction": "Save >= 5 ms at 128 rows, preserving all shapes.",
+  "falsifier": "A non-32 subgroup is rejected before use; 5 ms paired gain or parity gate not met."
+}

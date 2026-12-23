@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "parent": "a17fb7630ae5db697277bd3bb30881cb1fa9a1e4",
+  "startedAt": "2026-12-23T13:13:21.153Z",
+  "hypothesis": "Requalify a17fb76 with the frozen harness and no experimental ABI implementation.",
+  "prediction": "All shapes and parity pass with the established four-P-core warm benchmark.",
+  "falsifier": "Incomplete measurements or any parity, safety or resource failure."
+}

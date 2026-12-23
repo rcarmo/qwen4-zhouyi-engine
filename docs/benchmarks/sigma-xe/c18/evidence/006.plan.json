@@ -1,0 +1,8 @@
+{
+  "id": 6,
+  "parent": "30b88b329bd1c1b0ec0d2fcbd75e334644a90140",
+  "startedAt": "2026-12-23T12:47:49.857Z",
+  "hypothesis": "Q8_K activation quantization uses four scalar conversions per packed word and reads back partial sums. Vectorize packing and use a packed dot for the signed byte sum, retaining the max scan and rounding.",
+  "prediction": "Save >=5 ms paired at 128 rows, preserving all parity and small-batch limits.",
+  "falsifier": "Paired gate or parity fails."
+}

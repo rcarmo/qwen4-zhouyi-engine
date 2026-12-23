@@ -1,0 +1,8 @@
+{
+  "id": 4,
+  "parent": "87811179c3351d92f58d644ea08d7d24a4a6f2d6",
+  "startedAt": "2026-12-23T12:45:00.359Z",
+  "hypothesis": "One bounded layer window removes the last inter-window wait. With 256 experts the three weight buffers total 312 MiB, below the prior unsafe multi-GiB import cache.",
+  "prediction": "Save >=5 ms paired without i915 retry stalls or small-batch regressions.",
+  "falsifier": "Timeout, parity failure or wall latency gate miss."
+}

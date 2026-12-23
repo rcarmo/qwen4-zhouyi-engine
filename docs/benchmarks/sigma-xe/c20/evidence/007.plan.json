@@ -1,0 +1,8 @@
+{
+  "id": 7,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:31:57.392Z",
+  "hypothesis": "Actual expert runs have varying occupancy. Pair two tokens in the register-heavier Q2_K gate/up stage while keeping four-token Q4_K down tiles and the current submission/overlap.",
+  "prediction": "Reduce 128-row paired wall time by at least 5 ms without a small-batch or parity regression.",
+  "falsifier": "Reject on parity failure, guardrail regression, or less than 5 ms median paired improvement."
+}

@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "parent": "44ad2f7cb7284b0739bd5a53d70e664f05db4ab7",
+  "startedAt": "2026-12-23T11:59:52.231Z",
+  "hypothesis": "Measure the unmodified zero-copy shader and calibrate variance on the fixed workload",
+  "prediction": "All 24 comparisons pass in each run and the primary wall metric is reproducible",
+  "falsifier": "Parity, bounded execution, or complete timing evidence fails"
+}

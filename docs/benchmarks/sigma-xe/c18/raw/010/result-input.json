@@ -1,0 +1,33 @@
+{
+  "id": 10,
+  "startedAt": "2026-12-23T12:52:14.921Z",
+  "candidate": "d1dffe0ca6b3cba992b6241d3fc6e848dc43e9e6",
+  "outcome": "measured",
+  "checksPassed": true,
+  "elapsedMs": 42350,
+  "peakBytes": 2041466880,
+  "samples": [
+    128.947,
+    131.9085,
+    120.785
+  ],
+  "retain": false,
+  "evidence": [
+    "raw/010/ok",
+    "raw/010/checks.log",
+    "raw/010/parity.log",
+    "raw/010/supervisor.log",
+    "raw/010/memory.events",
+    "heldout/SHA256SUMS",
+    "heldout/fixture.patch",
+    "raw/010/heldout-summary.json",
+    "raw/010/parity-base.log",
+    "raw/010/parity-best.log"
+  ],
+  "reason": "Held-out comparison, prior Xe as candidate and incumbent as control. Median incumbent gain over CPU: 13.840 ms; C18 gate passed.",
+  "control": [
+    99.7515,
+    102.0115,
+    95.3935
+  ]
+}

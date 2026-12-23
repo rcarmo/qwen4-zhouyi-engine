@@ -1,0 +1,6 @@
+Running as unit: qwen4-moe-overlap-a17fb7630ae5-008.service
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 27.623s
+             CPU time consumed: 1min 7.899s
+                   Memory peak: 1.2G (swap: 0B)

@@ -1,0 +1,6 @@
+Running as unit: qwen4-moe-overlap-a17fb7630ae5-002.service
+          Finished with result: exit-code
+Main processes terminated with: code=exited, status=2/INVALIDARGUMENT
+               Service runtime: 479ms
+             CPU time consumed: 539ms
+                   Memory peak: 66.3M (swap: 0B)

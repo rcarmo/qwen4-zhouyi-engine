@@ -1,0 +1,31 @@
+{
+  "id": 8,
+  "candidate": "95673a00ee3dfda42d5061c576b6ba86157eaf3d",
+  "outcome": "measured",
+  "verdict": "discard",
+  "elapsedMs": 27727,
+  "peakBytes": 1361719296,
+  "measurements": {
+    "samples": [
+      77.18199999999999,
+      71.726,
+      69.6375
+    ],
+    "control": [
+      79.465,
+      59.327,
+      69.17999999999999
+    ],
+    "medianPairedImprovement": -0.45750000000001023
+  },
+  "evidence": [
+    "raw/008/ok",
+    "raw/008/checks.log",
+    "raw/008/parity.log",
+    "raw/008/supervisor.log",
+    "raw/008/memory.events"
+  ],
+  "reason": "Fixed tests and parity passed; see paired measurements. Guardrail regressed at (0, 32). Guardrail regressed at (36, 128). Gain below 5 ms.",
+  "checksPassed": true,
+  "finishedAt": "2026-12-23T13:33:36.196Z"
+}

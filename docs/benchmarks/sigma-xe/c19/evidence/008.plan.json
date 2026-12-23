@@ -1,0 +1,8 @@
+{
+  "id": 8,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T13:20:36.610Z",
+  "hypothesis": "Limit only the overlapping shared CPU expert to two workers to reduce CPU/iGPU package and memory contention; the CPU oracle and CPU affinity remain unchanged.",
+  "prediction": "At least 5 ms paired gain with all correctness and small-batch limits preserved.",
+  "falsifier": "No gain above 5 ms or correctness/latency violation."
+}

@@ -1,0 +1,8 @@
+{
+  "id": 2,
+  "parent": "a17fb7630ae5db697277bd3bb30881cb1fa9a1e4",
+  "startedAt": "2026-12-23T13:14:27.098Z",
+  "hypothesis": "Submit routed experts before shared CPU work, then wait. Overlap the two paths without additional GPU memory or reducing CPU threads.",
+  "prediction": "Save >=5 ms paired on 128-row total, with every correctness and small-batch gate unchanged.",
+  "falsifier": "Parity failure, unexpected re-entry, timeout, or <5 ms gain."
+}

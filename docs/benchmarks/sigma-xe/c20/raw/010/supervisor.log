@@ -1,0 +1,21 @@
+Running as unit: qwen4-moe-geometry-heldout-010.service
+/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/runs/moe-geometry-20261223T132541Z-48d5ae721dd8/heldout/bench.c: OK
+Previous HEAD position was 48d5ae7 Reduce directly from coherent Xe output after the fence
+HEAD is now at 126808d Use native SIMD16 subgroup reductions for routed experts
+Warning: you are leaving 1 commit behind, not connected to
+any of your branches:
+
+  126808d Use native SIMD16 subgroup reductions for routed experts
+
+If you want to keep it by creating a new branch, this may be a good time
+to do so with:
+
+ git branch <new-branch-name> 126808d
+
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+HEAD is now at 48d5ae7 Reduce directly from coherent Xe output after the fence
+          Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+               Service runtime: 33.722s
+             CPU time consumed: 1min 21.370s
+                   Memory peak: 2G (swap: 0B)
