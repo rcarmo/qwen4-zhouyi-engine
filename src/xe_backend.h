@@ -33,6 +33,20 @@ int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
 int qwen4_xe_dense_q8_0_f32_coop(const float *a_f32, const uint8_t *b_q8, float *c,
                                  size_t m, size_t n, size_t k,
                                  int (*work)(void *), void *arg);
+/* N-column split cooperative Q8_0 GEMM: Xe computes cols [0..xe_n) into c[r * ldc + 0..xe_n)
+ * while CPU callback computes cols [xe_n..ldc) — reads each weight byte ONCE across LPDDR5! */
+int qwen4_xe_dense_q8_0_ncol_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
+                                  size_t m, size_t xe_n, size_t ldc, size_t k,
+                                  int (*work)(void *), void *arg);
+int qwen4_xe_dense_q8_0_f32_ncol_coop(const float *a_f32, const uint8_t *b_q8, float *c,
+                                      size_t m, size_t xe_n, size_t ldc, size_t k,
+                                      int (*work)(void *), void *arg);
+/* N-column split cooperative Q8_0 argmax: Xe computes cols [0..xe_n) into scratch and reduces
+ * (best_val, best_id) per row while CPU callback scores [xe_n..N) in parallel. */
+int qwen4_xe_argmax_q8_0_f32_coop(const float *a_f32, const uint8_t *b_q8,
+                                  size_t m, size_t xe_n, size_t k,
+                                  float *out_vals, int *out_ids,
+                                  int (*work)(void *), void *arg);
 
 /* Grouped CIX MoE prefill with overlapped CPU shared-expert callback. */
 #define QWEN4_XE_MOE_MAX_EXPERTS 256u

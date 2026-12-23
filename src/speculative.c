@@ -1,4 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "speculative.h"
+#include "hw_caps.h"
 #include "quant.h"
 #if defined(QWEN4_HAVE_XE)
 #include "xe_backend.h"
@@ -48,22 +52,13 @@ typedef struct {
     const float   *a_f32;
     const uint8_t *w_q8;
     float         *c;
-    size_t         m, n, k;
-} spec_xe_tail_job;
+    size_t         m, n, k, col_beg;
+} spec_xe_ncol_job;
 
-static int spec_xe_tail_cb(void *opaque) {
-    spec_xe_tail_job *j = (spec_xe_tail_job *) opaque;
-    if (j->m == 0) return 0;
-    const size_t rb = (j->k / 32u) * 34u;
-    uint8_t *aq = malloc(j->m * rb);
-    if (!aq) return -1;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (!omp_in_parallel() && j->m >= 16u)
-#endif
-    for (size_t r = 0; r < j->m; r++) q8_0_quant_row(j->a_f32 + r * j->k, aq + r * rb, j->k);
-    int rc = matmul_q8_0_prequant_cpu(aq, j->w_q8, j->c, j->m, j->n, j->k);
-    free(aq);
-    return rc;
+static int spec_xe_ncol_cb(void *opaque) {
+    spec_xe_ncol_job *j = (spec_xe_ncol_job *) opaque;
+    if (j->col_beg >= j->n) return 0;
+    return matmul_q8_0_f32_cols_cpu(j->a_f32, j->w_q8, j->c, j->m, j->n, j->k, j->col_beg, j->n);
 }
 #endif
 
@@ -72,18 +67,31 @@ static int spec_linear(const float *x, const void *w, uint32_t w_type,
     if (w_type == GGML_T_Q8_0) {
 #if defined(QWEN4_HAVE_XE)
         const char *emin = getenv("QWEN4_XE_DENSE_MIN_ROWS");
-        long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 160;
+        long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 384;
         if (qwen4_xe_is_enabled() && min_r > 0 && M >= (size_t)(min_r * 4) &&
-            (N & 3u) == 0 && (K & 63u) == 0) {
-            size_t xe_m = ((M * 65u / 100u + 3u) / 4u) * 4u;
-            if (xe_m < 4u || xe_m > M) xe_m = M;
-            spec_xe_tail_job tail = {
-                .a_f32 = x + xe_m * K, .w_q8 = (const uint8_t *) w,
-                .c = y + xe_m * N, .m = M - xe_m, .n = N, .k = K
-            };
-            if (qwen4_xe_dense_q8_0_f32_coop(x, (const uint8_t *) w, y, xe_m, N, K,
-                                             tail.m > 0 ? spec_xe_tail_cb : NULL, &tail) == 0) {
-                return 0;
+            N >= 512u && (N & 3u) == 0 && (K & 63u) == 0) {
+            if (M <= 192u) {
+                size_t xe_n = ((N * 65u / 100u + 3u) / 4u) * 4u;
+                if (xe_n < 64u || xe_n > N) xe_n = N;
+                spec_xe_ncol_job tail = {
+                    .a_f32 = x, .w_q8 = (const uint8_t *) w,
+                    .c = y, .m = M, .n = N, .k = K, .col_beg = xe_n
+                };
+                if (qwen4_xe_dense_q8_0_f32_ncol_coop(x, (const uint8_t *) w, y, M, xe_n, N, K,
+                                                      xe_n < N ? spec_xe_ncol_cb : NULL, &tail) == 0) {
+                    return 0;
+                }
+            } else {
+                size_t xe_m = ((M * 65u / 100u + 3u) / 4u) * 4u;
+                if (xe_m < 4u || xe_m > M) xe_m = M;
+                spec_xe_ncol_job rtail = {
+                    .a_f32 = x + xe_m * K, .w_q8 = (const uint8_t *) w,
+                    .c = y + xe_m * N, .m = M - xe_m, .n = N, .k = K, .col_beg = 0u
+                };
+                if (qwen4_xe_dense_q8_0_f32_coop(x, (const uint8_t *) w, y, xe_m, N, K,
+                                                 rtail.m > 0 ? spec_xe_ncol_cb : NULL, &rtail) == 0) {
+                    return 0;
+                }
             }
         }
 #endif
@@ -276,9 +284,9 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
         const size_t gu_stride   = ((size_t) QWEN4_FFN_EXP * QWEN4_N_EMBD / 256u) *
                                    (use_q2k_gu ? 84u : 144u);
         const size_t down_q4_stride = ((size_t) QWEN4_N_EMBD * QWEN4_FFN_EXP / 256u) * 144u;
-        uint8_t *gq = malloc((size_t) QWEN4_N_EXPERTS * gu_stride);
-        uint8_t *uq = malloc((size_t) QWEN4_N_EXPERTS * gu_stride);
-        uint8_t *dq4 = malloc((size_t) QWEN4_N_EXPERTS * down_q4_stride);
+        uint8_t *gq  = qwen4_alloc_huge((size_t) QWEN4_N_EXPERTS * gu_stride);
+        uint8_t *uq  = qwen4_alloc_huge((size_t) QWEN4_N_EXPERTS * gu_stride);
+        uint8_t *dq4 = qwen4_alloc_huge((size_t) QWEN4_N_EXPERTS * down_q4_stride);
         int ok_gu = 0;
         if (gq && uq && dq4) {
             if (use_q2k_gu) {
@@ -329,7 +337,7 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
      * for 3.6x faster MTP draft argmax with exact Q8_0 top-256 rescoring! */
     if (!getenv("QWEN4_MTP_FULL_Q8_HEAD")) {
         size_t q2h_bytes = (size_t) QWEN4_VOCAB_SIZE * q2h_row_bytes(QWEN4_N_EMBD);
-        mtp->output_q2h = malloc(q2h_bytes);
+        mtp->output_q2h = qwen4_alloc_huge(q2h_bytes);
         if (mtp->output_q2h) {
             if (q2h_pack_from_q8_0(mtp->output_weight, mtp->output_q2h,
                                    QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0) {

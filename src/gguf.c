@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "gguf.h"
+#include "hw_caps.h"
 #if defined(QWEN4_HAVE_XE)
 #include "xe_backend.h"
 #include <linux/fs.h>
@@ -223,6 +224,7 @@ int gguf_open(gguf_file *f, const char *path) {
         f->base = NULL;
         goto fail;
     }
+    qwen4_advise_huge((void *) f->base, f->file_size);
 
 #if defined(QWEN4_HAVE_XE)
     /* Parse and validate the same snapshot that inference will read. */

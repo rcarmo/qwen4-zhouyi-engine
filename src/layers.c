@@ -1,4 +1,8 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "layers.h"
+#include "hw_caps.h"
 #include "npu_prefill.h"
 #include "quant.h"
 #if defined(QWEN4_HAVE_XE)
@@ -446,7 +450,7 @@ static inline float gdn_mad_dot_128(float *row, const float *other, float scale,
 #if defined(QWEN4_HAVE_XE)
 static size_t xe_dense_min_rows(void) {
     const char *s = getenv("QWEN4_XE_DENSE_MIN_ROWS");
-    if (!s || !*s) return 160u;
+    if (!s || !*s) return 384u;
     long v = strtol(s, NULL, 10);
     if (v <= 0) return SIZE_MAX;
     return v < 4 ? 4u : (size_t) v;
@@ -465,29 +469,13 @@ typedef struct {
     const float   *a_f32;
     const uint8_t *w_q8;
     float         *c;
-    size_t         m, n, k;
-} xe_q8_tail_job;
+    size_t         m, n, k, col_beg;
+} xe_q8_ncol_job;
 
-static int matmul_q8_0_f32_cpu_only(const float *A, const uint8_t *B_q8, float *C,
-                                    size_t M, size_t N, size_t K) {
-    if (M == 0) return 0;
-    const size_t row_bytes = (K / 32u) * 34u;
-    const size_t total = M * row_bytes;
-    uint8_t stk[16384];
-    uint8_t *aq = total <= sizeof(stk) ? stk : malloc(total);
-    if (!aq) return -1;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) if (!omp_in_parallel() && M >= 16u)
-#endif
-    for (size_t r = 0; r < M; r++) q8_0_quant_row(A + r * K, aq + r * row_bytes, K);
-    int rc = matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
-    if (aq != stk) free(aq);
-    return rc;
-}
-
-static int xe_q8_tail_cb(void *opaque) {
-    xe_q8_tail_job *j = (xe_q8_tail_job *) opaque;
-    return matmul_q8_0_f32_cpu_only(j->a_f32, j->w_q8, j->c, j->m, j->n, j->k);
+static int xe_q8_ncol_cb(void *opaque) {
+    xe_q8_ncol_job *j = (xe_q8_ncol_job *) opaque;
+    if (j->col_beg >= j->n) return 0;
+    return matmul_q8_0_f32_cols_cpu(j->a_f32, j->w_q8, j->c, j->m, j->n, j->k, j->col_beg, j->n);
 }
 
 static int run_xe_coop_q8_0_f32(const float *in_mat, const uint8_t *w_q8, float *out_mat,
@@ -498,39 +486,55 @@ static int run_xe_coop_q8_0_f32(const float *in_mat, const uint8_t *w_q8, float 
     const size_t pct = xe_dense_pct(pct_env, def_pct);
     if (pct == 0u) return 1;
 
+    /* Hybrid L3-aware split:
+     *   - M <= 192: split along output columns N so each weight byte is read ONCE across LPDDR5.
+     *   - M >  192: split along rows M (`xe_m <= 668`) so BatchA (`<= 3.07 MiB` at K=4096) stays
+     *     100% resident inside Iris Xe's 3.84 MiB GT L3 cache across workgroup waves! */
+    if (M <= 192u) {
+        size_t xe_n = (pct >= 100u) ? N : (((N * pct / 100u + 3u) / 4u) * 4u);
+        if (xe_n < 64u || xe_n > N) xe_n = N;
+        xe_q8_ncol_job tail = {
+            .a_f32 = in_mat, .w_q8 = w_q8, .c = out_mat,
+            .m = M, .n = N, .k = K, .col_beg = xe_n,
+        };
+        return qwen4_xe_dense_q8_0_f32_ncol_coop(in_mat, w_q8, out_mat, M, xe_n, N, K,
+                                                 xe_n < N ? xe_q8_ncol_cb : NULL, &tail);
+    }
     size_t xe_m = (pct >= 100u) ? M : (((M * pct / 100u + 3u) / 4u) * 4u);
     if (xe_m < 4u || xe_m > M) xe_m = M;
-    xe_q8_tail_job tail = {
-        .a_f32 = in_mat + xe_m * K,
-        .w_q8  = w_q8,
-        .c     = out_mat + xe_m * N,
-        .m     = M - xe_m,
-        .n     = N,
-        .k     = K,
+    xe_q8_ncol_job rtail = {
+        .a_f32 = in_mat + xe_m * K, .w_q8 = w_q8, .c = out_mat + xe_m * N,
+        .m = M - xe_m, .n = N, .k = K, .col_beg = 0u,
     };
     return qwen4_xe_dense_q8_0_f32_coop(in_mat, w_q8, out_mat, xe_m, N, K,
-                                        tail.m > 0 ? xe_q8_tail_cb : NULL, &tail);
+                                        rtail.m > 0 ? xe_q8_ncol_cb : NULL, &rtail);
 }
 
 typedef struct {
     const float    *input;
-    const float    *tail_in;
     const uint16_t *ba_weight;
     const uint8_t  *qkv_weight;
     float          *ba_out;
-    float          *qkv_tail_out;
+    float          *qkv_out;
     size_t          seq_len;
-    size_t          tail_m;
+    size_t          xe_m;
+    size_t          xe_n;
 } xe_ssm_qkv_job;
 
 static int xe_ssm_qkv_cb(void *opaque) {
     xe_ssm_qkv_job *j = (xe_ssm_qkv_job *) opaque;
     if (matmul_bf16_f32(j->input, j->ba_weight, j->ba_out, j->seq_len, 64u, 2048u) != 0)
         return -1;
-    if (j->tail_m > 0 &&
-        matmul_q8_0_f32_cpu_only(j->tail_in, j->qkv_weight, j->qkv_tail_out,
-                                 j->tail_m, 12288u, 2048u) != 0) {
-        return -1;
+    if (j->xe_m > 0u) {
+        if (j->xe_m < j->seq_len &&
+            matmul_q8_0_f32_cols_cpu(j->input + j->xe_m * 2048u, j->qkv_weight,
+                                     j->qkv_out + j->xe_m * 12288u,
+                                     j->seq_len - j->xe_m, 12288u, 2048u, 0u, 12288u) != 0)
+            return -1;
+    } else if (j->xe_n < 12288u) {
+        if (matmul_q8_0_f32_cols_cpu(j->input, j->qkv_weight, j->qkv_out,
+                                     j->seq_len, 12288u, 2048u, j->xe_n, 12288u) != 0)
+            return -1;
     }
     return 0;
 }
@@ -547,10 +551,11 @@ typedef struct {
     float          *vnew;
     float          *iq;
     float          *ik;
-    float          *q_tail_out;
+    float          *qfull;
     size_t          seq_len;
+    size_t          qn;
     size_t          xe_m;
-    size_t          tail_m;
+    size_t          xe_n;
 } xe_qsa_proj_job;
 
 static int xe_qsa_proj_cb(void *opaque) {
@@ -562,10 +567,17 @@ static int xe_qsa_proj_cb(void *opaque) {
         matmul_bf16_f32(j->input, j->idx_k_proj, j->ik, j->seq_len, QWEN4_INDEXER_DIM, 2048u) != 0) {
         return -1;
     }
-    if (j->tail_m > 0 &&
-        matmul_q8_0_prequant_cpu(j->in_q8 + j->xe_m * q8_row, j->q_weight,
-                                 j->q_tail_out, j->tail_m, 8192u, 2048u) != 0) {
-        return -1;
+    if (j->xe_m > 0u) {
+        if (j->xe_m < j->seq_len &&
+            matmul_q8_0_prequant_cpu(j->in_q8 + j->xe_m * q8_row, j->q_weight,
+                                     j->qfull + j->xe_m * j->qn,
+                                     j->seq_len - j->xe_m, j->qn, 2048u) != 0)
+            return -1;
+    } else if (j->xe_n < j->qn) {
+        if (matmul_q8_0_prequant_cols_cpu(j->in_q8, j->q_weight + j->xe_n * q8_row,
+                                          j->qfull + j->xe_n, j->seq_len,
+                                          j->qn - j->xe_n, j->qn, 2048u) != 0)
+            return -1;
     }
     return 0;
 }
@@ -584,7 +596,7 @@ static int hc_linear(struct prefill_ctx *npu, int npu_slot,
 #if defined(QWEN4_HAVE_XE)
         if ((!npu || !npu->ready) && (N & 3u) == 0 && N >= 576u && K >= 2048u) {
             int xrc = run_xe_coop_q8_0_f32(x, (const uint8_t *) w, y, M, N, K,
-                                           "QWEN4_XE_HC_PCT", 65u);
+                                           "QWEN4_XE_HC_PCT", 50u);
             if (xrc <= 0) return xrc;
         }
 #endif
@@ -781,7 +793,7 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
 
     /* 1. Grouped RMSNorm per 2048-wide stream, scaled by [2048, 4] gamma */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) if (!omp_in_parallel() && n_tokens >= 1)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 4)
 #endif
     for (size_t ts = 0; ts < n_tokens * QWEN4_HC_STREAMS; ts++) {
         size_t t = ts / QWEN4_HC_STREAMS;
@@ -853,28 +865,38 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
 
     {
         int nonfinite = 0;
-        const size_t n_chunks = n_tokens * 8u; /* 8 * 256 = 2048 -> 8 chunks even at T=1! */
+        const size_t n_chunks = n_tokens * 8u; /* 8 * 256 = 2048 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) reduction(|:nonfinite) if (!omp_in_parallel())
+#pragma omp parallel reduction(|:nonfinite) if (!omp_in_parallel() && n_tokens >= 2)
 #endif
-        for (size_t tc = 0; tc < n_chunks; tc++) {
-            const size_t t = tc / 8u;
-            const int i0 = (int)((tc % 8u) * 256u);
-            const int i1 = i0 + 256;
-            const float *tok_xn = xn + t * QWEN4_HC_DIM;
-            const float *tok_gt = gate + t * QWEN4_HC_DIM;
-            float *tok_mx = mixed + t * QWEN4_N_EMBD;
-            for (int i = i0; i < i1; i++) tok_mx[i] = 0.0f;
-            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-                const float *x_s = tok_xn + s * QWEN4_N_EMBD;
-                const float *g_s = tok_gt + s * QWEN4_N_EMBD;
-                for (int i = i0; i < i1; i++) {
-                    tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t tc_beg = 0, tc_end = n_chunks;
+            qwen4_omp_range(n_chunks, tid, nth, &tc_beg, &tc_end);
+            for (size_t tc = tc_beg; tc < tc_end; tc++) {
+                const size_t t = tc / 8u;
+                const int i0 = (int)((tc % 8u) * 256u);
+                const int i1 = i0 + 256;
+                const float *tok_xn = xn + t * QWEN4_HC_DIM;
+                const float *tok_gt = gate + t * QWEN4_HC_DIM;
+                float *tok_mx = mixed + t * QWEN4_N_EMBD;
+                for (int i = i0; i < i1; i++) tok_mx[i] = 0.0f;
+                for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                    const float *x_s = tok_xn + s * QWEN4_N_EMBD;
+                    const float *g_s = tok_gt + s * QWEN4_N_EMBD;
+                    for (int i = i0; i < i1; i++) {
+                        tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+                    }
                 }
-            }
-            for (int i = i0; i < i1; i++) {
-                tok_mx[i] *= inv_hc;
-                if (!isfinite(tok_mx[i])) nonfinite = 1;
+                for (int i = i0; i < i1; i++) {
+                    tok_mx[i] *= inv_hc;
+                    if (!isfinite(tok_mx[i])) nonfinite = 1;
+                }
             }
         }
         if (nonfinite) rc = -1;
@@ -1670,7 +1692,7 @@ static int run_coop_out_q8_0(struct prefill_ctx *npu, int use_npu, int slot_id,
     if (!use_npu || !npu || !npu->ready || M < NPU_DENSE_MIN_ROWS) {
 #if defined(QWEN4_HAVE_XE)
         int xrc = run_xe_coop_q8_0_f32(in_mat, w_q8, out_mat, M, N, K,
-                                       "QWEN4_XE_OUT_PCT", 55u);
+                                       "QWEN4_XE_OUT_PCT", 45u);
         if (xrc <= 0) return xrc;
 #endif
         return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
@@ -1754,25 +1776,35 @@ int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
 #if defined(QWEN4_HAVE_XE)
     if (!use_npu_ssm && ctx->qkv_gate_type == GGML_T_Q8_0 &&
         qwen4_xe_is_enabled() && (size_t) seq_len >= xe_dense_min_rows()) {
-        const size_t pct = xe_dense_pct("QWEN4_XE_DENSE_PCT", 65u);
+        const size_t pct = xe_dense_pct("QWEN4_XE_DENSE_PCT", 50u);
         if (pct > 0u) {
-            size_t xe_m = (pct >= 100u) ? (size_t) seq_len
-                        : ((((size_t) seq_len * pct / 100u + 3u) / 4u) * 4u);
-            if (xe_m < 4u || xe_m > (size_t) seq_len) xe_m = (size_t) seq_len;
-            xe_ssm_qkv_job job = {
-                .input        = input,
-                .tail_in      = input + xe_m * 2048u,
-                .ba_weight    = (const uint16_t *) ctx->beta_alpha_weight,
-                .qkv_weight   = (const uint8_t *) ctx->qkv_gate_weight,
-                .ba_out       = ba,
-                .qkv_tail_out = qkvz + xe_m * 12288u,
-                .seq_len      = (size_t) seq_len,
-                .tail_m       = (size_t) seq_len - xe_m,
-            };
-            if (qwen4_xe_dense_q8_0_f32_coop(input, (const uint8_t *) ctx->qkv_gate_weight,
-                                             qkvz, xe_m, 12288u, 2048u,
-                                             xe_ssm_qkv_cb, &job) == 0) {
-                xe_qkv_done = 1;
+            if ((size_t) seq_len <= 192u) {
+                size_t xe_n = (pct >= 100u) ? 12288u : (((12288u * pct / 100u + 3u) / 4u) * 4u);
+                if (xe_n < 64u || xe_n > 12288u) xe_n = 12288u;
+                xe_ssm_qkv_job job = {
+                    .input = input, .ba_weight = (const uint16_t *) ctx->beta_alpha_weight,
+                    .qkv_weight = (const uint8_t *) ctx->qkv_gate_weight,
+                    .ba_out = ba, .qkv_out = qkvz, .seq_len = (size_t) seq_len,
+                    .xe_m = 0u, .xe_n = xe_n,
+                };
+                if (qwen4_xe_dense_q8_0_f32_ncol_coop(input, (const uint8_t *) ctx->qkv_gate_weight,
+                                                      qkvz, (size_t) seq_len, xe_n, 12288u, 2048u,
+                                                      xe_ssm_qkv_cb, &job) == 0)
+                    xe_qkv_done = 1;
+            } else {
+                size_t xe_m = (pct >= 100u) ? (size_t) seq_len
+                            : ((((size_t) seq_len * pct / 100u + 3u) / 4u) * 4u);
+                if (xe_m < 4u || xe_m > (size_t) seq_len) xe_m = (size_t) seq_len;
+                xe_ssm_qkv_job job = {
+                    .input = input, .ba_weight = (const uint16_t *) ctx->beta_alpha_weight,
+                    .qkv_weight = (const uint8_t *) ctx->qkv_gate_weight,
+                    .ba_out = ba, .qkv_out = qkvz, .seq_len = (size_t) seq_len,
+                    .xe_m = xe_m, .xe_n = 0u,
+                };
+                if (qwen4_xe_dense_q8_0_f32_coop(input, (const uint8_t *) ctx->qkv_gate_weight,
+                                                 qkvz, xe_m, 12288u, 2048u,
+                                                 xe_ssm_qkv_cb, &job) == 0)
+                    xe_qkv_done = 1;
             }
         }
     }
@@ -2654,6 +2686,10 @@ void *qwen4_attention_state_create(size_t capacity) {
         qwen4_attention_state_free(st);
         return NULL;
     }
+    qwen4_advise_huge(st->k, capacity * QWEN4_ATTN_KV_WIDTH * sizeof(uint16_t));
+    qwen4_advise_huge(st->v, capacity * QWEN4_ATTN_KV_WIDTH * sizeof(uint16_t));
+    qwen4_advise_huge(st->index_raw, capacity * QWEN4_INDEXER_DIM * sizeof(float));
+    qwen4_advise_huge(st->index_pooled, pool_capacity * QWEN4_INDEXER_DIM * sizeof(float));
     return st;
 }
 
@@ -3202,32 +3238,43 @@ int attention_run(attention_ctx *ctx, const float *input, float *output,
 #if defined(QWEN4_HAVE_XE)
     if (!use_npu_qsa && qkv_all_q8 &&
         qwen4_xe_is_enabled() && (size_t) seq_len >= xe_dense_min_rows()) {
-        const size_t pct = xe_dense_pct("QWEN4_XE_QSA_PCT", 75u);
+        const size_t pct = xe_dense_pct("QWEN4_XE_QSA_PCT", 60u);
         if (pct > 0u) {
-            size_t xe_m = (pct >= 100u) ? (size_t) seq_len
-                        : ((((size_t) seq_len * pct / 100u + 3u) / 4u) * 4u);
-            if (xe_m < 4u || xe_m > (size_t) seq_len) xe_m = (size_t) seq_len;
-            xe_qsa_proj_job job = {
-                .input      = input,
-                .in_q8      = in_q8,
-                .k_weight   = (const uint8_t *) ctx->k_weight,
-                .v_weight   = (const uint8_t *) ctx->v_weight,
-                .q_weight   = (const uint8_t *) ctx->q_weight,
-                .idx_q_proj = (const uint16_t *) ctx->idx_q_proj,
-                .idx_k_proj = (const uint16_t *) ctx->idx_k_proj,
-                .knew       = knew,
-                .vnew       = vnew,
-                .iq         = iq,
-                .ik         = ik,
-                .q_tail_out = qfull + xe_m * qn,
-                .seq_len    = (size_t) seq_len,
-                .xe_m       = xe_m,
-                .tail_m     = (size_t) seq_len - xe_m,
-            };
-            if (qwen4_xe_dense_q8_0_coop(in_q8, (const uint8_t *) ctx->q_weight,
-                                         qfull, xe_m, qn, 2048u,
-                                         xe_qsa_proj_cb, &job) == 0) {
-                xe_qsa_done = 1;
+            if ((size_t) seq_len <= 192u) {
+                size_t xe_n = (pct >= 100u) ? qn : (((qn * pct / 100u + 3u) / 4u) * 4u);
+                if (xe_n < 64u || xe_n > qn) xe_n = qn;
+                xe_qsa_proj_job job = {
+                    .input = input, .in_q8 = in_q8,
+                    .k_weight = (const uint8_t *) ctx->k_weight,
+                    .v_weight = (const uint8_t *) ctx->v_weight,
+                    .q_weight = (const uint8_t *) ctx->q_weight,
+                    .idx_q_proj = (const uint16_t *) ctx->idx_q_proj,
+                    .idx_k_proj = (const uint16_t *) ctx->idx_k_proj,
+                    .knew = knew, .vnew = vnew, .iq = iq, .ik = ik, .qfull = qfull,
+                    .seq_len = (size_t) seq_len, .qn = qn, .xe_m = 0u, .xe_n = xe_n,
+                };
+                if (qwen4_xe_dense_q8_0_ncol_coop(in_q8, (const uint8_t *) ctx->q_weight,
+                                                  qfull, (size_t) seq_len, xe_n, qn, 2048u,
+                                                  xe_qsa_proj_cb, &job) == 0)
+                    xe_qsa_done = 1;
+            } else {
+                size_t xe_m = (pct >= 100u) ? (size_t) seq_len
+                            : ((((size_t) seq_len * pct / 100u + 3u) / 4u) * 4u);
+                if (xe_m < 4u || xe_m > (size_t) seq_len) xe_m = (size_t) seq_len;
+                xe_qsa_proj_job job = {
+                    .input = input, .in_q8 = in_q8,
+                    .k_weight = (const uint8_t *) ctx->k_weight,
+                    .v_weight = (const uint8_t *) ctx->v_weight,
+                    .q_weight = (const uint8_t *) ctx->q_weight,
+                    .idx_q_proj = (const uint16_t *) ctx->idx_q_proj,
+                    .idx_k_proj = (const uint16_t *) ctx->idx_k_proj,
+                    .knew = knew, .vnew = vnew, .iq = iq, .ik = ik, .qfull = qfull,
+                    .seq_len = (size_t) seq_len, .qn = qn, .xe_m = xe_m, .xe_n = 0u,
+                };
+                if (qwen4_xe_dense_q8_0_coop(in_q8, (const uint8_t *) ctx->q_weight,
+                                             qfull, xe_m, qn, 2048u,
+                                             xe_qsa_proj_cb, &job) == 0)
+                    xe_qsa_done = 1;
             }
         }
     }
@@ -3908,26 +3955,37 @@ int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
     const int can_fuse_shexp = (n_rows <= 8u);
 #endif
     if (can_fuse_shexp) {
-        /* Fused single-barrier gate + up + SwiGLU across 8 slices of 64 cols! */
-        const size_t slice_n = QWEN4_FFN_EXP / 8u; /* 64 */
+        /* Fused single-barrier gate + up + SwiGLU partitioned across all P+E cores! */
+        const size_t quads = QWEN4_FFN_EXP / 4u; /* 128 4-row groups */
         const size_t q8_w_row = (QWEN4_N_EMBD / 32u) * 34u;
         int sh_fail = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) reduction(|:sh_fail)
+#pragma omp parallel reduction(|:sh_fail)
 #endif
-        for (size_t s = 0; s < 8u; s++) {
-            const size_t r0 = s * slice_n;
-            float gs[8 * 64], us[8 * 64];
-            if (matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->gate_weight + r0 * q8_w_row,
-                                     gs, n_rows, slice_n, QWEN4_N_EMBD) != 0 ||
-                matmul_q8_0_prequant(in_q8, (const uint8_t *) ctx->up_weight + r0 * q8_w_row,
-                                     us, n_rows, slice_n, QWEN4_N_EMBD) != 0) {
-                sh_fail = 1;
-            } else {
-                for (size_t r = 0; r < n_rows; r++) {
-                    float *dst_a = act + r * QWEN4_FFN_EXP + r0;
-                    for (size_t i = 0; i < slice_n; i++) {
-                        dst_a[i] = silu_f32(gs[r * slice_n + i]) * us[r * slice_n + i];
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t q_beg = 0, q_end = quads;
+            qwen4_omp_range(quads, tid, nth, &q_beg, &q_end);
+            const size_t r0 = q_beg * 4u;
+            const size_t slice_n = (q_end - q_beg) * 4u;
+            if (slice_n > 0) {
+                float gs[8 * QWEN4_FFN_EXP], us[8 * QWEN4_FFN_EXP];
+                if (matmul_q8_0_prequant_cpu(in_q8, (const uint8_t *) ctx->gate_weight + r0 * q8_w_row,
+                                             gs, n_rows, slice_n, QWEN4_N_EMBD) != 0 ||
+                    matmul_q8_0_prequant_cpu(in_q8, (const uint8_t *) ctx->up_weight + r0 * q8_w_row,
+                                             us, n_rows, slice_n, QWEN4_N_EMBD) != 0) {
+                    sh_fail = 1;
+                } else {
+                    for (size_t r = 0; r < n_rows; r++) {
+                        float *dst_a = act + r * QWEN4_FFN_EXP + r0;
+                        for (size_t i = 0; i < slice_n; i++) {
+                            dst_a[i] = silu_f32(gs[r * slice_n + i]) * us[r * slice_n + i];
+                        }
                     }
                 }
             }
