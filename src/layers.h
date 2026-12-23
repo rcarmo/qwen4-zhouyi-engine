@@ -78,7 +78,7 @@ int hc_combine(const float *block_out, const float *inject, size_t n_tokens, flo
 #define QWEN4_SSM_CONV_HISTORY    3
 #define QWEN4_PLE_MAX_NGRAM       8
 #define QWEN4_PLE_CONV_HISTORY    9
-#define QWEN4_PLE_ENGRAM_SETS     256u
+#define QWEN4_PLE_ENGRAM_SETS     1024u
 #define QWEN4_PLE_ENGRAM_WAYS     4u
 #define QWEN4_SSM_COW_SLABS       40
 #define QWEN4_MAX_INLINE_SNAPS    8
@@ -137,7 +137,8 @@ typedef struct {
     uint64_t     multipliers[32];
     uint64_t     head_offsets[128];
     uint64_t     head_vocab_sizes[128];
-    ple_engram_entry *engram_cache; /* [QWEN4_PLE_ENGRAM_SETS * QWEN4_PLE_ENGRAM_WAYS] */
+    ple_engram_entry *engram_cache; /* [engram_sets * QWEN4_PLE_ENGRAM_WAYS] */
+    uint32_t     engram_sets;
     uint64_t     engram_clock;
     uint64_t     engram_hits;
     uint64_t     engram_misses;
@@ -249,6 +250,12 @@ typedef struct {
     float   *scratch_part_acc;
     uint8_t *scratch_keep;
     int     *scratch_sel;
+    int      scratch_pnth;
+    size_t   scratch_pkeep_cap;
+    size_t   scratch_psel_cap;
+    uint8_t *scratch_pkeep;
+    int     *scratch_psel;
+    float   *scratch_pscores;
 } attention_ctx;
 
 #define QWEN4_ATTN_Q_HEADS        16
@@ -264,6 +271,7 @@ typedef struct {
 typedef struct {
     size_t    capacity;
     size_t    n_tokens;
+    size_t    max_touched;
     uint16_t *k;            /* [capacity, 2, 256] IEEE FP16 (halves KV RAM & scattered DRAM gathers!) */
     uint16_t *v;            /* [capacity, 2, 256] IEEE FP16 */
     float    *index_raw;    /* [capacity, 128] */
@@ -342,6 +350,9 @@ typedef struct {
     size_t   data_bytes;
     size_t   num_elements;
     int      borrowed;       /* 1 when data_ptr is an mmap-backed source, not heap-owned */
+    int32_t  lru_prev;
+    int32_t  lru_next;
+    int8_t   lru_kind;       /* 0 = unlinked, 1 = cold list, 2 = hot list */
 } cached_expert_t;
 
 #define QWEN4_EXPERT_KEY_SPACE (QWEN4_N_BLOCKS * QWEN4_N_EXPERTS * 3)
@@ -357,6 +368,10 @@ typedef struct {
     uintptr_t       *ptr_keys;      /* [ptr_cap] open-addressed data_ptr -> slot map */
     int32_t         *ptr_vals;      /* [ptr_cap] */
     size_t           ptr_cap;
+    int32_t          cold_head;
+    int32_t          cold_tail;
+    int32_t          hot_head;
+    int32_t          hot_tail;
     uint64_t         cache_hits;
     uint64_t         cache_misses;
     uint64_t         evictions;

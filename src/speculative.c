@@ -1,5 +1,8 @@
 #include "speculative.h"
 #include "quant.h"
+#if defined(QWEN4_HAVE_XE)
+#include "xe_backend.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -40,9 +43,51 @@ static void spec_rms_norm_copy(const float *x, const float *gamma, size_t n,
     for (size_t i = 0; i < n; i++) out[i] = x[i] * inv * gamma[i];
 }
 
+#if defined(QWEN4_HAVE_XE)
+typedef struct {
+    const uint8_t *a_q8;
+    const uint8_t *w_q8;
+    float         *c;
+    size_t         m, n, k;
+} spec_xe_tail_job;
+
+static int spec_xe_tail_cb(void *opaque) {
+    spec_xe_tail_job *j = (spec_xe_tail_job *) opaque;
+    return j->m > 0 ? matmul_q8_0_prequant_cpu(j->a_q8, j->w_q8, j->c, j->m, j->n, j->k) : 0;
+}
+#endif
+
 static int spec_linear(const float *x, const void *w, uint32_t w_type,
                        float *y, size_t M, size_t N, size_t K) {
-    if (w_type == GGML_T_Q8_0) return matmul_q8_0_f32(x, (const uint8_t *) w, y, M, N, K);
+    if (w_type == GGML_T_Q8_0) {
+#if defined(QWEN4_HAVE_XE)
+        const char *emin = getenv("QWEN4_XE_DENSE_MIN_ROWS");
+        long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 32;
+        if (qwen4_xe_is_enabled() && min_r > 0 && M >= (size_t)(min_r * 4) &&
+            (N & 3u) == 0 && (K & 63u) == 0) {
+            const size_t q8_row = (K / 32u) * 34u;
+            uint8_t *aq = malloc(M * q8_row);
+            if (aq) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && M >= 16u)
+#endif
+                for (size_t r = 0; r < M; r++) q8_0_quant_row(x + r * K, aq + r * q8_row, K);
+                size_t xe_m = ((M * 70u / 100u + 3u) / 4u) * 4u;
+                if (xe_m < 4u || xe_m > M) xe_m = M;
+                spec_xe_tail_job tail = {
+                    .a_q8 = aq + xe_m * q8_row, .w_q8 = (const uint8_t *) w,
+                    .c = y + xe_m * N, .m = M - xe_m, .n = N, .k = K
+                };
+                int rc = qwen4_xe_dense_q8_0_coop(aq, (const uint8_t *) w, y, xe_m, N, K,
+                                                  tail.m > 0 ? spec_xe_tail_cb : NULL, &tail);
+                if (rc != 0) rc = matmul_q8_0_prequant_cpu(aq, (const uint8_t *) w, y, M, N, K);
+                free(aq);
+                return rc;
+            }
+        }
+#endif
+        return matmul_q8_0_f32(x, (const uint8_t *) w, y, M, N, K);
+    }
     if (w_type == GGML_T_BF16) return matmul_bf16_f32(x, (const uint16_t *) w, y, M, N, K);
     if (w_type == GGML_T_F32)  return matmul_f32(x, (const float *) w, y, M, N, K);
     return -1;
@@ -155,6 +200,37 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
     if (hc_bind_stage(&mtp->hc_ffn,  set, il, 1, mtp->rms_eps) != 0) goto fail;
     if (hc_bind_mtp_head(&mtp->hc_head, set, il, mtp->rms_eps) != 0) goto fail;
     if (attention_init(&mtp->qsa, set, il, mtp->rms_eps) != 0) goto fail;
+#if defined(QWEN4_HAVE_XE)
+    if (qwen4_xe_is_enabled()) {
+        const uint8_t *msrcs[2];
+        size_t         mlens[2];
+        const uint8_t *mouts[2];
+        int            mkinds[2];
+        size_t         mnd = 0;
+        if (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->eh_proj) {
+            msrcs[mnd] = (const uint8_t *) mtp->eh_proj;
+            mlens[mnd] = QWEN4_N_EMBD * (2u * QWEN4_N_EMBD / 32u) * 34u;
+            mkinds[mnd++] = 0;
+        }
+        if (mtp->qsa.q_type == GGML_T_Q8_0 && mtp->qsa.q_weight) {
+            msrcs[mnd] = (const uint8_t *) mtp->qsa.q_weight;
+            mlens[mnd] = 8192u * (QWEN4_N_EMBD / 32u) * 34u;
+            mkinds[mnd++] = 1;
+        }
+        if (mnd > 0 && qwen4_xe_setup_dense_spans(mnd, msrcs, mlens, mouts) == 0) {
+            const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+            for (size_t mi = 0; mi < mnd; mi++) {
+                if (mkinds[mi] == 0) mtp->eh_proj = mouts[mi];
+                else mtp->qsa.q_weight = mouts[mi];
+                if (mtp->owns_set && pg > 0) {
+                    uintptr_t beg = ((uintptr_t) msrcs[mi] + pg - 1u) & ~(uintptr_t)(pg - 1u);
+                    uintptr_t end = ((uintptr_t) msrcs[mi] + mlens[mi]) & ~(uintptr_t)(pg - 1u);
+                    if (end > beg) (void) madvise((void *) beg, (size_t)(end - beg), MADV_DONTNEED);
+                }
+            }
+        }
+    }
+#endif
 
     const uint64_t router_dims[2] = {QWEN4_N_EMBD, QWEN4_N_EXPERTS};
     const float *rw = gguf_set_require_tensor(set, "blk.40.ffn_gate_inp.weight",
@@ -1377,6 +1453,7 @@ static void kv_unpack_one_layer(qwen4_attention_state *st, int from_pos, int to_
         memcpy(st->index_pooled + p_beg * QWEN4_INDEXER_DIM, src, ip_f * sizeof(float));
     }
     st->n_tokens = (size_t) to_pos;
+    if ((size_t) to_pos > st->max_touched) st->max_touched = (size_t) to_pos;
 }
 
 static int collect_qsa_states(qwen4_session *sess, int want_mtp,
@@ -1706,6 +1783,9 @@ int qwen4_session_generate(qwen4_session *sess,
     while (cursor < n_prompt) {
         size_t rem = n_prompt - cursor;
         size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
+#if defined(QWEN4_HAVE_XE)
+        if (!sess->engine->npu_prefill && qwen4_xe_is_enabled()) max_chunk = QWEN4_XE_MOE_MAX_ROWS;
+#endif
         const char *epchk = getenv("QWEN4_PREFILL_CHUNK");
         if (epchk && *epchk) {
             long vc = strtol(epchk, NULL, 10);

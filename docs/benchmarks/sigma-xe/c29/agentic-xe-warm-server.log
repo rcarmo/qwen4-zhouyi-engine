@@ -1,0 +1,12 @@
+[engine_server] Web UI + OpenAI API ready on http://127.0.0.1:44480/ (webui=disabled, model=cix-agentic-mtp, ngram=1[n=6,m=127,adaptive=1,rank=1], mtp=1[max=2], npu=0)
+[engine_server] chatcmpl-1 prompt=337 (cached=0, eval=337 in 8538.9 ms) gen=29 (13.25 tok/s) passes=11 ngram=4/8 mtp=14/15 engram=39
+[engine_server] chatcmpl-2 prompt=473 (cached=365, eval=108 in 3004.6 ms) gen=30 (13.94 tok/s) passes=7 ngram=18/28 mtp=5/5 engram=46
+[engine_server] chatcmpl-3 prompt=574 (cached=502, eval=72 in 2256.1 ms) gen=128 (12.93 tok/s) passes=65 ngram=0/0 mtp=62/78 engram=19
+[engine_server] chatcmpl-4 prompt=337 (cached=336, eval=1 in 100.8 ms) gen=29 (13.48 tok/s) passes=11 ngram=4/8 mtp=14/15 engram=34
+[engine_server] chatcmpl-5 prompt=473 (cached=472, eval=1 in 93.9 ms) gen=30 (13.91 tok/s) passes=7 ngram=18/28 mtp=5/5 engram=41
+[engine_server] chatcmpl-6 prompt=574 (cached=573, eval=1 in 93.5 ms) gen=128 (12.48 tok/s) passes=67 ngram=0/0 mtp=60/82 engram=73
+[engine_server] cleanly stopped
+xe: init_attempts=1 attempts=0 successes=0 skip_shape=0 skip_mapping=0 fallback_unavailable=0 fallback_error=0 fallback_quarantined=0
+xe: weight_imports=0 cache_hits=0 evictions=0 peak_import_bytes=0
+xe: q8_batch_attempts=243 q8_batch_successes=243 q8_batch_arena_hits=243 q8_batch_skip_mapping=0 q8_batch_failures=0
+xe: moe_attempts=120 moe_successes=120 moe_arena_hits=120 moe_skip_mapping=0 moe_failures=0
