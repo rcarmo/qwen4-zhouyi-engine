@@ -87,6 +87,9 @@ $(BUILD)/engine_server: $(OBJDIR)/engine_server.tool.o $(CORE_OBJS) | $(BUILD)
 $(BUILD)/xe_selftest: $(OBJDIR)/xe_selftest.tool.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+$(BUILD)/xe_moe_bench: $(OBJDIR)/xe_moe_bench.tool.o $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
 $(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o $(XE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -135,10 +138,13 @@ hw-prefill: $(BUILD)/npu_prefill_test
 # Live Intel Iris Xe zero-copy host-import + SPIR-V hardware check.
 ifeq ($(ENABLE_XE),1)
 hw-xe: $(BUILD)/xe_selftest
-	$(RUN_ENV); "$(BUILD)/xe_selftest" $(SHARDS)
+	$(RUN_ENV) && "$(BUILD)/xe_selftest" $(SHARDS)
+
+hw-xe-moe: $(BUILD)/xe_moe_bench
+	$(RUN_ENV) && "$(BUILD)/xe_moe_bench" $(SHARDS)
 else
-hw-xe:
-	@echo 'Rebuild with ENABLE_XE=1 to run hw-xe' >&2; exit 2
+hw-xe hw-xe-moe:
+	@echo 'Rebuild with ENABLE_XE=1 to run hardware checks' >&2; exit 2
 endif
 
 # Bun-only offline verification of vendored UI assets and license notices.
@@ -208,4 +214,4 @@ check-xe-fallback: $(BUILD)/check_xe_safety $(BUILD)/xe_selftest
 	$(RUN_ENV) && "$(BUILD)/check_xe_safety" && \
 		VK_DRIVER_FILES=/nonexistent VK_ICD_FILENAMES=/nonexistent "$(BUILD)/xe_selftest" --fallback $(SHARDS)
 endif
-.PHONY: check-xe-fallback
+.PHONY: check-xe-fallback hw-xe-moe
