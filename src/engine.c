@@ -722,12 +722,68 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         uint8_t x_q8k[(QWEN4_N_EMBD / 256) * 292];
         q8k_quant_row(ffn_in, x_q8k, QWEN4_N_EMBD);
-        int expert_fail[QWEN4_TOP_K] = {0};
+        int any_exp_fail = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+        const int nth_moe = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+        const int nth_moe = 1;
 #endif
-        for (int k = 0; k < QWEN4_TOP_K; k++) {
-            expert_fail[k] = run_packed_expert(x_q8k, gw[k], blk->gate_exp_type, uw[k], blk->up_exp_type, dw[k], blk->down_exp_type, exp_out[k]);
+        if (nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type)) {
+            /* Hybrid >8-thread team (e.g. 4P + 8E): 32-way sub-tiled dynamic steal! */
+            float act_all[QWEN4_TOP_K][QWEN4_FFN_EXP];
+            uint8_t act_q8k[QWEN4_TOP_K][(QWEN4_FFN_EXP / 256) * 292];
+            const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
+            const size_t u_rb = ggml_weight_row_bytes(blk->up_exp_type,   QWEN4_N_EMBD);
+            const size_t d_rb = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP);
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:any_exp_fail)
+#endif
+            {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
+                    int k = kt / 4, s = kt % 4;
+                    size_t r0 = (size_t) s * 128u;
+                    float gs[128], us[128];
+                    if (matmul_q8k_any_prequant(x_q8k, gw[k] + r0 * g_rb, blk->gate_exp_type, gs, 1, 128u, QWEN4_N_EMBD) != 0 ||
+                        matmul_q8k_any_prequant(x_q8k, uw[k] + r0 * u_rb, blk->up_exp_type,   us, 1, 128u, QWEN4_N_EMBD) != 0) {
+                        any_exp_fail = 1;
+                    } else {
+                        for (size_t i = 0; i < 128u; i++) {
+                            float g = gs[i];
+                            act_all[k][r0 + i] = (g / (1.0f + expf(-g))) * us[i];
+                        }
+                    }
+                }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int k = 0; k < QWEN4_TOP_K; k++) {
+                    if (!any_exp_fail) q8k_quant_row(act_all[k], act_q8k[k], QWEN4_FFN_EXP);
+                }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
+                    if (any_exp_fail) continue;
+                    int k = kt / 4, s = kt % 4;
+                    size_t r0 = (size_t) s * 512u;
+                    if (matmul_q8k_any_prequant(act_q8k[k], dw[k] + r0 * d_rb, blk->down_exp_type,
+                                                exp_out[k] + r0, 1, 512u, QWEN4_FFN_EXP) != 0) {
+                        any_exp_fail = 1;
+                    }
+                }
+            }
+        } else {
+            int expert_fail[QWEN4_TOP_K] = {0};
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+            for (int k = 0; k < QWEN4_TOP_K; k++) {
+                expert_fail[k] = run_packed_expert(x_q8k, gw[k], blk->gate_exp_type, uw[k], blk->up_exp_type, dw[k], blk->down_exp_type, exp_out[k]);
+            }
+            for (int k = 0; k < QWEN4_TOP_K; k++) any_exp_fail |= (expert_fail[k] != 0);
         }
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[k];
@@ -735,8 +791,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
             expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
         }
+        if (any_exp_fail) return -1;
         for (int k = 0; k < QWEN4_TOP_K; k++) {
-            if (expert_fail[k] != 0) return -1;
             if (moe_madd_check_2048(ffn_out, exp_out[k], sel_w[k]) != 0) return -1;
         }
         return 0;
@@ -746,7 +802,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (n_rows >= 5u && qwen4_xe_is_enabled() && !ctx->npu_prefill &&
         blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 16u;
+        size_t xe_min_rows = 128u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);
@@ -829,15 +885,86 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         int fail_s = !acq_ok;
         if (acq_ok) {
 #ifdef _OPENMP
+            const int nth_s = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+            const int nth_s = 1;
+#endif
+            if (nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u) {
+                /* Hybrid >8-thread team: 4-way sub-tiling per active expert eliminates E-core tail stalls! */
+                float act_s_stk[32 * QWEN4_FFN_EXP];
+                uint8_t act_qs_stk[32 * (QWEN4_FFN_EXP / 256u) * 292u];
+                float   *act_s  = tot_s <= 32u ? act_s_stk  : ctx->moe_act_all;
+                uint8_t *act_qs = tot_s <= 32u ? act_qs_stk : ctx->moe_act_q8k;
+                const size_t q8k_act_rb = (QWEN4_FFN_EXP / 256u) * 292u;
+                const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
+                const size_t u_rb = ggml_weight_row_bytes(blk->up_exp_type,   QWEN4_N_EMBD);
+                const size_t d_rb = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP);
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:fail_s)
+#endif
+                {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                    for (size_t ut = 0; ut < n_act * 4u; ut++) {
+                        size_t u = ut / 4u, s = ut % 4u;
+                        size_t off = offs_s[u], cnt = offs_s[u + 1] - off;
+                        size_t r0 = s * 128u;
+                        float gs[16 * 128], us[16 * 128];
+                        if (matmul_q8k_any_prequant(grp_q8k + off * q8k_row, gw_s[u] + r0 * g_rb,
+                                                    blk->gate_exp_type, gs, cnt, 128u, QWEN4_N_EMBD) != 0 ||
+                            matmul_q8k_any_prequant(grp_q8k + off * q8k_row, uw_s[u] + r0 * u_rb,
+                                                    blk->up_exp_type,   us, cnt, 128u, QWEN4_N_EMBD) != 0) {
+                            fail_s = 1;
+                        } else {
+                            for (size_t r = 0; r < cnt; r++) {
+                                float *da = act_s + (off + r) * QWEN4_FFN_EXP + r0;
+                                for (size_t i = 0; i < 128u; i++) {
+                                    float g = gs[r * 128u + i];
+                                    da[i] = (g / (1.0f + expf(-g))) * us[r * 128u + i];
+                                }
+                            }
+                        }
+                    }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                    for (size_t p = 0; p < tot_s; p++) {
+                        if (!fail_s) {
+                            q8k_quant_row(act_s + p * QWEN4_FFN_EXP, act_qs + p * q8k_act_rb, QWEN4_FFN_EXP);
+                        }
+                    }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                    for (size_t ut = 0; ut < n_act * 4u; ut++) {
+                        if (fail_s) continue;
+                        size_t u = ut / 4u, s = ut % 4u;
+                        size_t off = offs_s[u], cnt = offs_s[u + 1] - off;
+                        size_t r0 = s * 512u;
+                        float ds[16 * 512];
+                        if (matmul_q8k_any_prequant(act_qs + off * q8k_act_rb, dw_s[u] + r0 * d_rb,
+                                                    blk->down_exp_type, ds, cnt, 512u, QWEN4_FFN_EXP) != 0) {
+                            fail_s = 1;
+                        } else {
+                            for (size_t r = 0; r < cnt; r++) {
+                                memcpy(exp_res + (off + r) * QWEN4_N_EMBD + r0, ds + r * 512u, 512u * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            } else {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) reduction(|:fail_s)
 #endif
-            for (size_t u = 0; u < n_act; u++) {
-                size_t off = offs_s[u];
-                size_t cnt = offs_s[u + 1] - off;
-                if (run_packed_expert_rows(grp_q8k + off * q8k_row, cnt,
-                                           gw_s[u], blk->gate_exp_type, uw_s[u], blk->up_exp_type, dw_s[u], blk->down_exp_type,
-                                           exp_res + off * QWEN4_N_EMBD) != 0) {
-                    fail_s = 1;
+                for (size_t u = 0; u < n_act; u++) {
+                    size_t off = offs_s[u];
+                    size_t cnt = offs_s[u + 1] - off;
+                    if (run_packed_expert_rows(grp_q8k + off * q8k_row, cnt,
+                                               gw_s[u], blk->gate_exp_type, uw_s[u], blk->up_exp_type, dw_s[u], blk->down_exp_type,
+                                               exp_res + off * QWEN4_N_EMBD) != 0) {
+                        fail_s = 1;
+                    }
                 }
             }
         }
@@ -865,7 +992,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (qwen4_xe_is_enabled() && !ctx->npu_prefill &&
         blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 16u;
+        size_t xe_min_rows = 128u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);

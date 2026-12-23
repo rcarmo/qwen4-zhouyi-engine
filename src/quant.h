@@ -41,6 +41,10 @@ static inline float bf16_to_f32_fast(uint16_t b) {
     return f;
 }
 
+/* Capacity-aware OpenMP partitioning for heterogeneous (P+E / big.LITTLE) CPU teams. */
+int  qwen4_omp_perf_threads(void);
+void qwen4_omp_range(size_t total, int tid, int nth, size_t *out_beg, size_t *out_end);
+
 /* Q4_K (144 B -> 256 weights) + Zhouyi gemm_gs q4m packer */
 void    q4k_superblock(const uint8_t blk[144], uint8_t u[256], float a[8], float b[8]);
 size_t  q4k_pack_expert_bytes(size_t N, size_t K, size_t ns);

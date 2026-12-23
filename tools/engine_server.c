@@ -1842,6 +1842,9 @@ typedef struct {
     int                exec_stop;
     int                exec_pending;
     int                exec_rc;
+    int                exec_init_done;
+    int                exec_init_rc;
+    const char        *mtp_model_path;
     const int         *exec_prompt_ids;
     size_t             exec_prompt_len;
     const qwen4_generate_params *exec_params;
@@ -1876,7 +1879,30 @@ typedef struct {
 static void *infer_exec_worker_main(void *arg) {
     server_ctx *srv = (server_ctx *) arg;
     (void) pin_perf_cores();
+    /* Initialize trunk + MTP on the dedicated inference thread so `libgomp` creates
+     * ONLY ONE OpenMP team in the process and maps tid 0..N-1 1:1 to GOMP_CPU_AFFINITY! */
+    int init_rc = 0;
+    if (forward_pass_init(&srv->engine, &srv->set, 0, 0) != 0) {
+        fprintf(stderr, "engine_server: forward_pass_init failed\n");
+        init_rc = -1;
+    } else if (srv->enable_mtp) {
+        if (qwen4_mtp_init(&srv->mtp, &srv->engine, &srv->set, srv->mtp_model_path) != 0) {
+            fprintf(stderr, "engine_server: failed to initialize MTP draft model '%s'\n",
+                    srv->mtp_model_path ? srv->mtp_model_path : "(inline)");
+            forward_pass_cleanup(&srv->engine);
+            init_rc = -1;
+        } else {
+            srv->mtp_ready = 1;
+        }
+    }
     pthread_mutex_lock(&srv->exec_mu);
+    srv->exec_init_rc   = init_rc;
+    srv->exec_init_done = 1;
+    pthread_cond_signal(&srv->exec_cv_done);
+    if (init_rc != 0) {
+        pthread_mutex_unlock(&srv->exec_mu);
+        return NULL;
+    }
     while (!srv->exec_stop) {
         while (!srv->exec_pending && !srv->exec_stop) {
             pthread_cond_wait(&srv->exec_cv_req, &srv->exec_mu);
@@ -3349,27 +3375,39 @@ int main(int argc, char **argv) {
         free(srv);
         return 1;
     }
-    if (forward_pass_init(&srv->engine, &srv->set, 0, 0) != 0) {
-        fprintf(stderr, "engine_server: forward_pass_init failed\n");
+    srv->mtp_model_path = mtp_model;
+    pthread_mutex_init(&srv->exec_mu, NULL);
+    pthread_cond_init(&srv->exec_cv_req, NULL);
+    pthread_cond_init(&srv->exec_cv_done, NULL);
+    if (pthread_create(&srv->exec_thread, NULL, infer_exec_worker_main, srv) != 0) {
+        fprintf(stderr, "engine_server: failed to spawn inference worker thread\n");
+        pthread_cond_destroy(&srv->exec_cv_done);
+        pthread_cond_destroy(&srv->exec_cv_req);
+        pthread_mutex_destroy(&srv->exec_mu);
         tokenizer_cleanup(&srv->tokenizer);
         gguf_set_close(&srv->set);
         pthread_mutex_destroy(&srv->infer_lock);
         free(srv);
         return 1;
     }
-
-    if (srv->enable_mtp) {
-        if (qwen4_mtp_init(&srv->mtp, &srv->engine, &srv->set, mtp_model) != 0) {
-            fprintf(stderr, "engine_server: failed to initialize MTP draft model '%s'\n",
-                    mtp_model ? mtp_model : "(inline)");
-            forward_pass_cleanup(&srv->engine);
-            tokenizer_cleanup(&srv->tokenizer);
-            gguf_set_close(&srv->set);
-            pthread_mutex_destroy(&srv->infer_lock);
-            free(srv);
-            return 1;
-        }
-        srv->mtp_ready = 1;
+    srv->exec_alive = 1;
+    pthread_mutex_lock(&srv->exec_mu);
+    while (!srv->exec_init_done) {
+        pthread_cond_wait(&srv->exec_cv_done, &srv->exec_mu);
+    }
+    int init_rc = srv->exec_init_rc;
+    pthread_mutex_unlock(&srv->exec_mu);
+    if (init_rc != 0) {
+        pthread_join(srv->exec_thread, NULL);
+        srv->exec_alive = 0;
+        pthread_cond_destroy(&srv->exec_cv_done);
+        pthread_cond_destroy(&srv->exec_cv_req);
+        pthread_mutex_destroy(&srv->exec_mu);
+        tokenizer_cleanup(&srv->tokenizer);
+        gguf_set_close(&srv->set);
+        pthread_mutex_destroy(&srv->infer_lock);
+        free(srv);
+        return 1;
     }
 
     if (use_npu) {
@@ -3389,6 +3427,15 @@ int main(int argc, char **argv) {
 
     if (qwen4_session_init(&srv->session, &srv->engine, srv->mtp_ready ? &srv->mtp : NULL) != 0) {
         fprintf(stderr, "engine_server: session initialization failed\n");
+        pthread_mutex_lock(&srv->exec_mu);
+        srv->exec_stop = 1;
+        pthread_cond_signal(&srv->exec_cv_req);
+        pthread_mutex_unlock(&srv->exec_mu);
+        pthread_join(srv->exec_thread, NULL);
+        srv->exec_alive = 0;
+        pthread_cond_destroy(&srv->exec_cv_done);
+        pthread_cond_destroy(&srv->exec_cv_req);
+        pthread_mutex_destroy(&srv->exec_mu);
         if (srv->npu_ready) prefill_cleanup(&srv->npu_prefill);
         if (srv->npu_opened) zhouyi_close(&srv->npu_dev);
         qwen4_mtp_cleanup(&srv->mtp);
@@ -3398,13 +3445,6 @@ int main(int argc, char **argv) {
         pthread_mutex_destroy(&srv->infer_lock);
         free(srv);
         return 1;
-    }
-
-    pthread_mutex_init(&srv->exec_mu, NULL);
-    pthread_cond_init(&srv->exec_cv_req, NULL);
-    pthread_cond_init(&srv->exec_cv_done, NULL);
-    if (pthread_create(&srv->exec_thread, NULL, infer_exec_worker_main, srv) == 0) {
-        srv->exec_alive = 1;
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);

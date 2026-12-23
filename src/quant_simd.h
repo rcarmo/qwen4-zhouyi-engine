@@ -33,6 +33,7 @@ typedef struct {
     qwen4_q2h_pair_fn  q2h_pair;
     qwen4_bf16_mm_fn   bf16_mm;
     qwen4_q8_quant_fn  q8_quant;
+    qwen4_q8_quant_fn  q8k_quant;
 } qwen4_x86_kernels;
 
 /* Auto-select unless QWEN4_X86_SIMD is scalar, avx2, or avx-vnni. */

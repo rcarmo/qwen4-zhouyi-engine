@@ -11,6 +11,10 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#define XE_HOST_AVX2 __attribute__((target("avx2,f16c")))
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -62,7 +66,7 @@ struct qwen4_xe_ctx {
     VkCommandPool command_pool;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline, q8_batch_pipeline, moe_pipeline[3];
+    VkPipeline pipeline, q8_batch_pipeline[3], moe_pipeline[3];
     VkDescriptorPool descriptor_pool;
     VkDescriptorSet set;
     VkCommandBuffer cmd;
@@ -337,16 +341,20 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
      * reflink, whereas native coherent MoE arenas require no userptr or reflink. */
     ctx->requires_shared_reflink = !strcmp(name ? name + 1 : driver, "i915");
 
-    VkPhysicalDeviceMaintenance4Properties m4 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES };
+    VkPhysicalDeviceVulkan11Properties v11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES };
+    VkPhysicalDeviceMaintenance4Properties m4 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES, .pNext = &v11 };
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT, .pNext = &m4,
     };
     VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host };
     vkGetPhysicalDeviceProperties2(ctx->physical, &p);
     ctx->limits = p.properties.limits;
+    const VkSubgroupFeatureFlags req_sg = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     if (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX ||
         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
-        ctx->limits.maxComputeSharedMemorySize < (8u * 32u * 4u + 32u) * sizeof(float) ||
+        ctx->limits.maxComputeSharedMemorySize < (4u * 4u * 4u + 32u) * sizeof(float) ||
+        !(v11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
+        (v11.subgroupSupportedOperations & req_sg) != req_sg ||
         ctx->limits.maxPerStageDescriptorStorageBuffers < 8 || ctx->limits.maxDescriptorSetStorageBuffers < 8 || !ctx->limits.minStorageBufferOffsetAlignment) return -1;
     ctx->alignment = host.minImportedHostPointerAlignment > page ? host.minImportedHostPointerAlignment : page;
     ctx->max_buffer = m4.maxBufferSize;
@@ -506,7 +514,7 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         else free(ctx->moe_host);
         xe_release_import(ctx, &ctx->moe_scratch);
         for (unsigned p = 0; p < 3; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
-        if (ctx->q8_batch_pipeline) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline, NULL);
+        for (unsigned p = 0; p < 3; ++p) if (ctx->q8_batch_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline[p], NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
         if (ctx->pipeline_layout) vkDestroyPipelineLayout(ctx->device, ctx->pipeline_layout, NULL);
@@ -855,10 +863,124 @@ static inline uint32_t xe_f16_to_f32_bits(uint16_t h) {
     return sign | ((exp + 112u) << 23) | (mant << 13);
 }
 
-int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
-                             size_t m, size_t n, size_t k,
-                             int (*work)(void *), void *arg) {
-    if (!g_xe_enabled || !a_q8 || !b_q8 || !c) return 1;
+static inline uint16_t xe_f32_to_f16_bits(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4u);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xffu) - 127;
+    uint32_t mant = x & 0x7fffffu;
+    if (exp == 128) return (uint16_t)(sign | 0x7c00u | (mant ? ((mant >> 13) | 1u) : 0u));
+    exp += 15;
+    if (exp >= 0x1f) return (uint16_t)(sign | 0x7c00u);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t) sign;
+        uint32_t m = mant | 0x800000u;
+        uint32_t sh = (uint32_t)(14 - exp);
+        uint32_t hi = m >> sh, rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (hi & 1u))) hi++;
+        return (uint16_t)(sign | hi);
+    }
+    uint32_t hi = mant >> 13, rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hi & 1u))) {
+        hi++;
+        if (hi == 0x0400u) { hi = 0; exp++; if (exp >= 0x1f) return (uint16_t)(sign | 0x7c00u); }
+    }
+    return (uint16_t)(sign | ((uint32_t) exp << 10) | hi);
+}
+
+#if defined(__x86_64__)
+static XE_HOST_AVX2 inline void xe_quant_pack_row_avx2(const float *src, uint32_t *dst, size_t npairs) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 half_pred = _mm256_castsi256_ps(_mm256_set1_epi32(0x3effffff));
+    for (size_t p = 0; p < npairs; p++) {
+        uint32_t *dp = dst + p * 18u;
+        for (size_t b = 0; b < 2u; b++) {
+            const float *x = src + (p * 2u + b) * 32u;
+            __m256 s0 = _mm256_loadu_ps(x +  0), s1 = _mm256_loadu_ps(x +  8);
+            __m256 s2 = _mm256_loadu_ps(x + 16), s3 = _mm256_loadu_ps(x + 24);
+            __m256 m0 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, s0), _mm256_andnot_ps(sign_mask, s1));
+            __m256 m1 = _mm256_max_ps(_mm256_andnot_ps(sign_mask, s2), _mm256_andnot_ps(sign_mask, s3));
+            __m256 mv = _mm256_max_ps(m0, m1);
+            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mv), _mm256_extractf128_ps(mv, 1));
+            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+            float amax = _mm_cvtss_f32(m4);
+            float d = amax / 127.0f;
+            float id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint16_t dh = xe_f32_to_f16_bits(d);
+            dp[b] = xe_f16_to_f32_bits(dh);
+            __m256 vid = _mm256_set1_ps(id);
+#define XE_RND8(SV) ({ \
+                __m256 sv_ = _mm256_mul_ps((SV), vid); \
+                __m256 av_ = _mm256_andnot_ps(sign_mask, sv_); \
+                __m256 rv_ = _mm256_or_ps(_mm256_floor_ps(_mm256_add_ps(av_, half_pred)), _mm256_and_ps(sv_, sign_mask)); \
+                _mm256_cvttps_epi32(rv_); \
+            })
+            __m256i i0 = XE_RND8(s0), i1 = XE_RND8(s1), i2 = XE_RND8(s2), i3 = XE_RND8(s3);
+#undef XE_RND8
+            __m128i q0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+            __m128i q1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+            __m128i q2 = _mm_packs_epi32(_mm256_castsi256_si128(i2), _mm256_extracti128_si256(i2, 1));
+            __m128i q3 = _mm_packs_epi32(_mm256_castsi256_si128(i3), _mm256_extracti128_si256(i3, 1));
+            uint32_t *qdst = dp + (b == 0u ? 2u : 10u);
+            _mm_storeu_si128((__m128i *)(qdst + 0u), _mm_packs_epi16(q0, q1));
+            _mm_storeu_si128((__m128i *)(qdst + 4u), _mm_packs_epi16(q2, q3));
+        }
+    }
+}
+
+static XE_HOST_AVX2 inline int xe_copy_check_row_avx2(float *dst, const float *src, size_t n) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i bad = _mm256_setzero_si256();
+    size_t j = 0;
+    for (; j + 8u <= n; j += 8u) {
+        __m256 v = _mm256_loadu_ps(src + j);
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), exp_mask), exp_mask));
+        _mm256_storeu_ps(dst + j, v);
+    }
+    if (!_mm256_testz_si256(bad, bad)) return 1;
+    for (; j < n; j++) {
+        float f = src[j];
+        if (!isfinite(f)) return 1;
+        dst[j] = f;
+    }
+    return 0;
+}
+
+static XE_HOST_AVX2 inline int xe_moe_reduce8_avx2(float *y, const float *result,
+                                                   const size_t *idx8, const float *mix8) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i bad = _mm256_setzero_si256();
+    const float *x0 = result + idx8[0] * 2048u, *x1 = result + idx8[1] * 2048u;
+    const float *x2 = result + idx8[2] * 2048u, *x3 = result + idx8[3] * 2048u;
+    const float *x4 = result + idx8[4] * 2048u, *x5 = result + idx8[5] * 2048u;
+    const float *x6 = result + idx8[6] * 2048u, *x7 = result + idx8[7] * 2048u;
+    __m256 w0 = _mm256_set1_ps(mix8[0]), w1 = _mm256_set1_ps(mix8[1]);
+    __m256 w2 = _mm256_set1_ps(mix8[2]), w3 = _mm256_set1_ps(mix8[3]);
+    __m256 w4 = _mm256_set1_ps(mix8[4]), w5 = _mm256_set1_ps(mix8[5]);
+    __m256 w6 = _mm256_set1_ps(mix8[6]), w7 = _mm256_set1_ps(mix8[7]);
+    for (size_t d = 0; d < 2048u; d += 8u) {
+        __m256 vy = _mm256_loadu_ps(y + d);
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w0, _mm256_loadu_ps(x0 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w1, _mm256_loadu_ps(x1 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w2, _mm256_loadu_ps(x2 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w3, _mm256_loadu_ps(x3 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w4, _mm256_loadu_ps(x4 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w5, _mm256_loadu_ps(x5 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w6, _mm256_loadu_ps(x6 + d)));
+        vy = _mm256_add_ps(vy, _mm256_mul_ps(w7, _mm256_loadu_ps(x7 + d)));
+        _mm256_storeu_ps(y + d, vy);
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(vy), exp_mask), exp_mask));
+    }
+    return _mm256_testz_si256(bad, bad) ? 0 : 1;
+}
+#endif
+
+static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
+                              const uint8_t *b_q8, float *c,
+                              size_t m, size_t n, size_t k,
+                              int (*work)(void *), void *arg) {
+    if (!g_xe_enabled || (!a_q8 && !a_f32) || !b_q8 || !c) return 1;
     if (m < 2u || m > 4096u || n < 64u || (n & 3u) != 0 || k < 64u || (k & 63u) != 0) return 1;
     const size_t npairs = k / 64u;
     if (npairs > 4096u) return 1;
@@ -878,8 +1000,9 @@ int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
     pthread_mutex_lock(&g_xe_lock);
     qwen4_xe_ctx *ctx = xe_get_ctx();
     if (!ctx || !ctx->packed_dot || ctx->quarantined) goto unlock;
-    const uint32_t wg_y = (npairs == 32u) ? 1u : (uint32_t)((m + 31u) / 32u);
-    if ((n / 4u) > ctx->limits.maxComputeWorkGroupCount[0] ||
+    const uint32_t wg_x = (npairs == 64u) ? (uint32_t)(n / 2u) : (uint32_t)(n / 4u);
+    const uint32_t wg_y = (npairs == 32u || npairs == 64u) ? 1u : (uint32_t)((m + 31u) / 32u);
+    if (wg_x > ctx->limits.maxComputeWorkGroupCount[0] ||
         wg_y > ctx->limits.maxComputeWorkGroupCount[1] ||
         n > 65535u || npairs > 65535u ||
         w_bytes > ctx->limits.maxStorageBufferRange ||
@@ -899,13 +1022,14 @@ int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
     g_q8b_attempts++;
     if (in_arena) g_q8b_arena_hits++;
 
-    if (!ctx->q8_batch_pipeline) {
-        uint32_t phase = 1u;
-        VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(phase) };
+    const uint32_t q8_phase = (npairs == 32u) ? 1u : ((npairs == 64u) ? 2u : 3u);
+    const uint32_t pipe_idx = q8_phase - 1u;
+    if (!ctx->q8_batch_pipeline[pipe_idx]) {
+        VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(q8_phase) };
         VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
-                                      .dataSize = sizeof(phase), .pData = &phase };
+                                      .dataSize = sizeof(q8_phase), .pData = &q8_phase };
         status = xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv),
-                             &ctx->q8_batch_pipeline, &spec);
+                             &ctx->q8_batch_pipeline[pipe_idx], &spec);
         if (status != VK_SUCCESS) goto done;
     }
 
@@ -922,25 +1046,53 @@ int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
     }
     rc = -1;
 
-    /* Pack m rows of standard 34-byte Q8_0 blocks into 72-byte (18-word) block pairs. */
     uint32_t *ax = (uint32_t *) ctx->moe_host;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && m >= 16u)
+    if (a_f32) {
+#if defined(__x86_64__)
+        const int use_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
 #endif
-    for (size_t r = 0; r < m; r++) {
-        const uint8_t *src_r = a_q8 + r * w_row_bytes;
-        uint32_t *dst_r = ax + r * npairs * 18u;
-        for (size_t p = 0; p < npairs; p++) {
-            const uint8_t *b0 = src_r + p * 68u;
-            const uint8_t *b1 = b0 + 34u;
-            uint16_t hd0, hd1;
-            memcpy(&hd0, b0, 2u);
-            memcpy(&hd1, b1, 2u);
-            uint32_t *dp = dst_r + p * 18u;
-            dp[0] = xe_f16_to_f32_bits(hd0);
-            dp[1] = xe_f16_to_f32_bits(hd1);
-            memcpy(dp +  2u, b0 + 2u, 32u);
-            memcpy(dp + 10u, b1 + 2u, 32u);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4) if (!omp_in_parallel() && m >= 16u)
+#endif
+        for (size_t r = 0; r < m; r++) {
+            const float *src_r = a_f32 + r * k;
+            uint32_t *dst_r = ax + r * npairs * 18u;
+#if defined(__x86_64__)
+            if (use_avx2) { xe_quant_pack_row_avx2(src_r, dst_r, npairs); continue; }
+#endif
+            for (size_t p = 0; p < npairs; p++) {
+                uint32_t *dp = dst_r + p * 18u;
+                for (size_t b = 0; b < 2u; b++) {
+                    const float *xb = src_r + (p * 2u + b) * 32u;
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; j++) { float v = fabsf(xb[j]); if (v > amax) amax = v; }
+                    float d = amax / 127.0f;
+                    float id = d != 0.0f ? 1.0f / d : 0.0f;
+                    dp[b] = xe_f16_to_f32_bits(xe_f32_to_f16_bits(d));
+                    int8_t *qs = (int8_t *)(dp + (b == 0u ? 2u : 10u));
+                    for (int j = 0; j < 32; j++) qs[j] = (int8_t) roundf(xb[j] * id);
+                }
+            }
+        }
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8) if (!omp_in_parallel() && m >= 16u)
+#endif
+        for (size_t r = 0; r < m; r++) {
+            const uint8_t *src_r = a_q8 + r * w_row_bytes;
+            uint32_t *dst_r = ax + r * npairs * 18u;
+            for (size_t p = 0; p < npairs; p++) {
+                const uint8_t *b0 = src_r + p * 68u;
+                const uint8_t *b1 = b0 + 34u;
+                uint16_t hd0, hd1;
+                memcpy(&hd0, b0, 2u);
+                memcpy(&hd1, b1, 2u);
+                uint32_t *dp = dst_r + p * 18u;
+                dp[0] = xe_f16_to_f32_bits(hd0);
+                dp[1] = xe_f16_to_f32_bits(hd1);
+                memcpy(dp +  2u, b0 + 2u, 32u);
+                memcpy(dp + 10u, b1 + 2u, 32u);
+            }
         }
     }
 
@@ -949,34 +1101,35 @@ int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
     status = vkResetFences(ctx->device, 1, &ctx->fence);
     if (status != VK_SUCCESS) goto done;
 
-    VkDescriptorBufferInfo bis[6] = {
+    VkDescriptorBufferInfo bis[7] = {
         { ctx->moe_scratch.buffer, 0,     4u      },
         { ctx->moe_scratch.buffer, 0,     4u      },
         { ctx->moe_scratch.buffer, 0,     4u      },
         { ctx->moe_scratch.buffer, 0,     a_bytes },
         { w_imp.buffer,            w_imp.offset, w_bytes },
         { ctx->moe_scratch.buffer, a_aln, c_bytes },
+        { ctx->moe_scratch.buffer, a_aln, c_bytes },
     };
-    VkWriteDescriptorSet writes[6];
-    for (unsigned i = 0; i < 6u; i++) {
+    VkWriteDescriptorSet writes[7];
+    for (unsigned i = 0; i < 7u; i++) {
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = ctx->set, .dstBinding = i, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bis[i],
         };
     }
-    vkUpdateDescriptorSets(ctx->device, 6u, writes, 0, NULL);
+    vkUpdateDescriptorSets(ctx->device, 7u, writes, 0, NULL);
 
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     status = vkBeginCommandBuffer(ctx->cmd, &begin);
     if (status != VK_SUCCESS) goto done;
-    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->q8_batch_pipeline);
+    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->q8_batch_pipeline[pipe_idx]);
     vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout,
                             0, 1, &ctx->set, 0, NULL);
     uint32_t pc[2] = { (uint32_t) m, (uint32_t) n | ((uint32_t) npairs << 16) };
     vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-    vkCmdDispatch(ctx->cmd, (uint32_t)(n / 4u), wg_y, 1u);
+    vkCmdDispatch(ctx->cmd, wg_x, wg_y, 1u);
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
     vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -991,20 +1144,24 @@ int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
     if (status != VK_SUCCESS || work_rc != 0) goto done;
 
     const float *res = (const float *)((const uint8_t *) ctx->moe_host + a_aln);
-    const size_t total_f = m * n;
     int bad = 0;
+#if defined(__x86_64__)
+    const int copy_avx2 = __builtin_cpu_supports("avx2");
+#endif
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && m >= 16u)
+#pragma omp parallel for schedule(dynamic, 8) reduction(|:bad) if (!omp_in_parallel() && m >= 16u)
 #endif
     for (size_t r = 0; r < m; r++) {
         const float *sr = res + r * n;
+#if defined(__x86_64__)
+        if (copy_avx2) { bad |= xe_copy_check_row_avx2(c + r * n, sr, n); continue; }
+#endif
         for (size_t j = 0; j < n; j++) {
             if (!isfinite(sr[j])) { bad = 1; break; }
         }
         if (!bad) memcpy(c + r * n, sr, n * sizeof(float));
     }
     if (bad) goto done;
-    (void) total_f;
     g_q8b_successes++;
     rc = 0;
 
@@ -1019,6 +1176,18 @@ done:
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
     return rc;
+}
+
+int qwen4_xe_dense_q8_0_coop(const uint8_t *a_q8, const uint8_t *b_q8, float *c,
+                             size_t m, size_t n, size_t k,
+                             int (*work)(void *), void *arg) {
+    return xe_dense_q8_0_impl(a_q8, NULL, b_q8, c, m, n, k, work, arg);
+}
+
+int qwen4_xe_dense_q8_0_f32_coop(const float *a_f32, const uint8_t *b_q8, float *c,
+                                 size_t m, size_t n, size_t k,
+                                 int (*work)(void *), void *arg) {
+    return xe_dense_q8_0_impl(NULL, a_f32, b_q8, c, m, n, k, work, arg);
 }
 
 void qwen4_xe_release_moe_arenas(void) {
@@ -1184,12 +1353,21 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         /* The fence makes the coherent output visible. Consume it before
          * unlocking/reusing scratch. Preserve CPU top-k accumulation order. */
         int bad = 0;
+#if defined(__x86_64__)
+        const int reduce_avx2 = __builtin_cpu_supports("avx2");
+#endif
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:bad) if (rows >= 16)
+#pragma omp parallel for schedule(dynamic, 4) reduction(|:bad) if (rows >= 16)
 #endif
         for (size_t t=0; t<rows; ++t) {
             float *y=out+t*2048;
             const size_t j=t*8;
+#if defined(__x86_64__)
+            if (reduce_avx2) {
+                bad |= xe_moe_reduce8_avx2(y, result, index + j, mix + j);
+                continue;
+            }
+#endif
             for (size_t k=0; k<8; ++k) {
                 const float *x=result+index[j+k]*2048;
                 const float scale=mix[j+k];
