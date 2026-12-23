@@ -194,6 +194,8 @@ static size_t gguf_try_shared_reflink(gguf_file *f) {
     close(fd);
     if (base == MAP_FAILED) goto fail;
     munmap(f->base, f->file_size);
+    /* Drop clean source-inode pages so the host does not hold two 14 GiB page-cache copies. */
+    (void) posix_fadvise(f->fd, 0, 0, POSIX_FADV_DONTNEED);
     f->base = base;
     return mapped;
 fail:

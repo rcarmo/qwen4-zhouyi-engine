@@ -1,0 +1,36 @@
+From e160455cbb468b58f1413f56009c1eb61d054dd9 Mon Sep 17 00:00:00 2001
+From: piclaw-bot <272622648+piclaw-bot@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:01:55 +0000
+Subject: [PATCH] Prefer HOST_CACHED_BIT coherent memory type for Vulkan host
+ imports
+
+---
+ src/xe_backend.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/src/xe_backend.c b/src/xe_backend.c
+index 0633536..3d7587b 100644
+--- a/src/xe_backend.c
++++ b/src/xe_backend.c
+@@ -119,10 +119,14 @@ static int xe_import_host(qwen4_xe_ctx *ctx, const void *ptr, size_t nbytes,
+     rc = ctx->host_props(ctx->device, XE_HOST_HANDLE, (void *) base, &hp);
+     if (rc != VK_SUCCESS) goto fail;
+     const VkMemoryPropertyFlags coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+-    uint32_t mt = 0;
+-    for (; mt < ctx->memory_props.memoryTypeCount; mt++) {
+-        uint32_t bits = req.memoryTypeBits & hp.memoryTypeBits;
+-        if ((bits & (1u << mt)) && (ctx->memory_props.memoryTypes[mt].propertyFlags & coherent) == coherent) break;
++    const VkMemoryPropertyFlags cached = coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++    const uint32_t bits = req.memoryTypeBits & hp.memoryTypeBits;
++    uint32_t mt = ctx->memory_props.memoryTypeCount;
++    for (uint32_t i = 0; i < ctx->memory_props.memoryTypeCount; i++) {
++        VkMemoryPropertyFlags flags = ctx->memory_props.memoryTypes[i].propertyFlags;
++        if (!(bits & (1u << i)) || (flags & coherent) != coherent) continue;
++        if ((flags & cached) == cached) { mt = i; break; }
++        if (mt == ctx->memory_props.memoryTypeCount) mt = i;
+     }
+     if (mt == ctx->memory_props.memoryTypeCount) return 1;
+     VkImportMemoryHostPointerInfoEXT imp = {
+-- 
+2.56.1
+

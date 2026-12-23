@@ -8,7 +8,7 @@ Backport the shared checkpoint and MoE fixes first. The original CIX weights pas
 | 2 | Routed MoE strides and cache unwind | Derive the gate, up and down expert strides from their own GGUF types. Take the single-row, grouped and tiled fixes together, including release of partially acquired cache entries and error propagation (`engine.c`, `layers.c` and their headers). Keep the live routed packer gated to Q2_K gate/up and Q4_K down; keep the existing Q8_0 checks on dense NPU projections. |
 | 3 | Regression tests and CPU-only operation | Bring over split layer 36, constrained-cache, partial-acquire and replay cases from `tools/check_cpu.c` and real quant rows from `tools/check_cix_quant.c`. Keep the greedy reference IDs and BF16 accumulation order. Consider the explicit `--cpu-only` override and workspace build paths in a separate tooling change. The fallback Zhouyi declarations are for mock tests only; live builds must use the installed `armchina_aipu.h`. |
 
-Leave `src/quant_simd.*` AVX dispatch, Sigma's CPU affinity policy, Vulkan/SPIR-V and Btrfs reflink imports on `xe`. The MTP recipe already exists on CIX. Reuse the parity checks and exact sidecar rather than changing the CIX service settings.
+Leave `src/quant_simd.*` AVX/F16C/VNNI dispatch, the `#if defined(__x86_64__)` blocks in `src/quant.c` and `src/layers.c`, Sigma's CPU affinity policy, Vulkan/SPIR-V (`src/xe_*`), and Btrfs reflink imports (`QWEN4_HAVE_XE` in `src/gguf.c` and `src/engine.c`) on `xe`. The MTP recipe and Armv9.2 SVE2/NEON multi-row kernels already exist on CIX; reuse the parity checks and exact sidecar rather than changing the CIX service settings.
 
 ## Verify on CIX before merging
 

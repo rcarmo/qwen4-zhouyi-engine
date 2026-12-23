@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T14:07:20.305Z",
+  "hypothesis": "Unmodified C19 checkpoint provides the comparison baseline.",
+  "prediction": "All existing correctness gates and fixture latency measurements succeed.",
+  "falsifier": "Any offline, parity, submission or measurement check fails."
+}

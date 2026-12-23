@@ -1,0 +1,8 @@
+{
+  "id": 9,
+  "parent": "67f2cf483c4e70957ce680181d847232c18c826f",
+  "startedAt": "2026-12-23T15:31:24.376Z",
+  "hypothesis": "Combine 16-token ascending expert batch cap and OpenMP post-fence reduction with 8-token weight reuse in specialized Phase 0 (cutting Q2_K weight unpacks by 29-32% while using 24 fewer GRFs and keeping 2 KiB SLM) and 32-lane parallel Phase 1 quantization.",
+  "prediction": "Reduce 128-row paired MoE wall latency by >=5 ms over 67f2cf4 while preserving CPU parity and small-batch guardrails.",
+  "falsifier": "Paired improvement <5 ms over 67f2cf4 or any parity/latency guardrail fails."
+}

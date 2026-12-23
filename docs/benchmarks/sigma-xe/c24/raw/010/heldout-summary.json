@@ -1,0 +1,125 @@
+{
+  "cpu_samples": [
+    107.44300000000001,
+    108.771,
+    109.703
+  ],
+  "xe_samples": [
+    56.164500000000004,
+    57.684,
+    60.1815
+  ],
+  "prior_xe_samples": [
+    72.2325,
+    74.3655,
+    75.344
+  ],
+  "cpu_leads": [
+    51.27850000000001,
+    51.087,
+    49.5215
+  ],
+  "prior_savings": [
+    16.067999999999998,
+    16.6815,
+    15.162499999999994
+  ],
+  "median_xe": 57.684,
+  "median_prior_xe": 74.3655,
+  "median_cpu": 108.771,
+  "median_prior_saving": 16.067999999999998,
+  "median_cpu_lead": 51.087,
+  "max_abs": 1.2024611e-07,
+  "guardrail_regressions": [],
+  "passes_C24": true,
+  "table": [
+    {
+      "layer": 0,
+      "rows": 16,
+      "cpu": 23.877,
+      "xe": 21.385,
+      "device": 10.635,
+      "submit": 18.897,
+      "submits": 1,
+      "prior": 25.172,
+      "paired_gain": 4.03
+    },
+    {
+      "layer": 0,
+      "rows": 32,
+      "cpu": 30.865,
+      "xe": 30.649,
+      "device": 19.864,
+      "submit": 27.75,
+      "submits": 1,
+      "prior": 37.839,
+      "paired_gain": 7.488
+    },
+    {
+      "layer": 0,
+      "rows": 64,
+      "cpu": 56.555,
+      "xe": 35.704,
+      "device": 22.149,
+      "submit": 28.168,
+      "submits": 1,
+      "prior": 43.823,
+      "paired_gain": 8.531
+    },
+    {
+      "layer": 0,
+      "rows": 128,
+      "cpu": 109.04,
+      "xe": 49.257,
+      "device": 30.604,
+      "submit": 38.528,
+      "submits": 1,
+      "prior": 64.766,
+      "paired_gain": 15.509
+    },
+    {
+      "layer": 36,
+      "rows": 16,
+      "cpu": 18.694,
+      "xe": 15.243,
+      "device": 6.177,
+      "submit": 13.722,
+      "submits": 1,
+      "prior": 17.75,
+      "paired_gain": 2.507
+    },
+    {
+      "layer": 36,
+      "rows": 32,
+      "cpu": 31.654,
+      "xe": 22.41,
+      "device": 11.401,
+      "submit": 19.707,
+      "submits": 1,
+      "prior": 25.984,
+      "paired_gain": 3.574
+    },
+    {
+      "layer": 36,
+      "rows": 64,
+      "cpu": 71.632,
+      "xe": 35.241,
+      "device": 21.807,
+      "submit": 29.635,
+      "submits": 1,
+      "prior": 42.509,
+      "paired_gain": 7.268
+    },
+    {
+      "layer": 36,
+      "rows": 128,
+      "cpu": 109.369,
+      "xe": 66.718,
+      "device": 43.768,
+      "submit": 52.083,
+      "submits": 1,
+      "prior": 82.178,
+      "paired_gain": 16.627
+    }
+  ]
+}

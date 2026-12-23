@@ -18,47 +18,38 @@ static double now_ms(void) {
     return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec * 1e-6;
 }
 
+typedef struct { const qwen4_block_ctx *blk; const float *in; size_t rows; float *out; } shared_job;
+static int shared_work(void *opaque) {
+    shared_job *s = opaque;
+    return shared_expert_run_rows(&s->blk->shared_expert, s->in, s->rows, s->out);
+}
+
 static int gpu_block(const qwen4_block_ctx *blk, const float *input, size_t rows,
                      float *out, float *parts, qwen4_xe_moe_timing *timing, size_t *submits) {
+    (void)parts;
     float scores[MAX_ROWS * QWEN4_N_EXPERTS], route_weights[MAX_ROWS * QWEN4_TOP_K];
     int ids[MAX_ROWS * QWEN4_TOP_K];
     uint8_t q8[MAX_ROWS * INPUT_BYTES];
-    if (expert_router_select_rows(&blk->router, input, rows, scores, ids, route_weights) ||
-        shared_expert_run_rows(&blk->shared_expert, input, rows, out)) return -1;
+    if (expert_router_select_rows(&blk->router, input, rows, scores, ids, route_weights)) return -1;
     for (size_t t = 0; t < rows; ++t) q8k_quant_row(input + t*QWEN4_N_EMBD, q8 + t*INPUT_BYTES, QWEN4_N_EMBD);
 
-    /* Group by contiguous weight span, then by expert within that span.
-     * Preserve the original per-token top-k accumulation order on the host. */
-    float *by_slot[MAX_ROWS * QWEN4_TOP_K];
     qwen4_xe_route route[MAX_ROWS * QWEN4_TOP_K];
     size_t slots[MAX_ROWS * QWEN4_TOP_K];
-    size_t done = 0;
-    for (unsigned base = 0; base < QWEN4_N_EXPERTS; base += QWEN4_XE_MOE_MAX_EXPERTS) {
-        size_t n = 0;
-        unsigned max = base;
-        for (unsigned e = base; e < base + QWEN4_XE_MOE_MAX_EXPERTS && e < QWEN4_N_EXPERTS; ++e) {
-            for (size_t i = 0; i < rows * QWEN4_TOP_K; ++i) if ((unsigned)ids[i] == e) {
-                route[n] = (qwen4_xe_route){(uint32_t)(i / QWEN4_TOP_K), e - base};
-                slots[n++] = i;
-                max = e;
-            }
+    size_t n = 0;
+    unsigned max = 0;
+    for (unsigned e = 0; e < QWEN4_N_EXPERTS; ++e) {
+        for (size_t i = 0; i < rows * QWEN4_TOP_K; ++i) if ((unsigned)ids[i] == e) {
+            route[n] = (qwen4_xe_route){(uint32_t)(i / QWEN4_TOP_K), e};
+            slots[n++] = i;
+            max = e;
         }
-        if (!n) continue;
-        const uint8_t *weights[] = {blk->gate_exps + base * blk->gate_exp_stride,
-            blk->up_exps + base * blk->up_exp_stride, blk->down_exps + base * blk->down_exp_stride};
-        if (qwen4_xe_moe_group(q8, rows, weights, max - base + 1, route, n,
-                              parts + done * QWEN4_N_EMBD, timing) != 0) return -1;
-        ++*submits;
-        for (size_t j = 0; j < n; ++j) by_slot[slots[j]] = parts + (done+j)*QWEN4_N_EMBD;
-        done += n;
     }
-    if (done != rows * QWEN4_TOP_K) return -1;
-    for (size_t t = 0; t < rows; ++t) for (size_t k = 0; k < QWEN4_TOP_K; ++k) {
-        size_t i = t*QWEN4_TOP_K+k;
-        for (size_t d = 0; d < QWEN4_N_EMBD; ++d)
-            out[t*QWEN4_N_EMBD+d] += route_weights[i] * by_slot[i][d];
-    }
-    return 0;
+    if (n != rows * QWEN4_TOP_K) return -1;
+    const uint8_t *weights[] = {blk->gate_exps, blk->up_exps, blk->down_exps};
+    shared_job job = {blk, input, rows, out};
+    ++*submits;
+    return qwen4_xe_moe_block(q8, rows, weights, max + 1, route, n, slots, route_weights,
+                              out, NULL, timing, shared_work, &job);
 }
 
 static int measure(forward_pass_ctx *ctx, int layer, size_t rows) {
@@ -110,6 +101,7 @@ done:
 }
 
 int main(int argc, char **argv) {
+    setenv("QWEN4_XE_MOE_MIN_ROWS", "0", 1);
     if (argc != 4 || !qwen4_xe_shared_gguf_dir() || qwen4_xe_enable() != 0) {
         fprintf(stderr, "Set QWEN4_XE_REFLINK_DIR, then pass the three CIX shards\n");
         return 2;

@@ -10,6 +10,9 @@
 #include <unistd.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #define XE_HOST_HANDLE VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
 #define XE_FENCE_TIMEOUT_NS UINT64_C(2000000000)
@@ -76,6 +79,7 @@ static xe_mapping *g_mappings;
 static qwen4_xe_ctx *g_xe;
 static int g_xe_enabled, g_xe_init_attempted;
 static size_t g_attempts, g_successes, g_shape_skips, g_map_skips, g_unavailable, g_failures, g_quarantined;
+static size_t g_moe_attempts, g_moe_successes, g_moe_map_skips, g_moe_failures;
 
 static size_t g_hits, g_imports, g_evictions, g_peak_cache;
 
@@ -555,8 +559,16 @@ static void xe_report(void) {
             g_unavailable, g_failures, g_quarantined);
     fprintf(stderr, "xe: weight_imports=%zu cache_hits=%zu evictions=%zu peak_import_bytes=%zu\n",
             g_imports, g_hits, g_evictions, g_peak_cache);
+    if (g_moe_attempts || g_moe_map_skips || g_moe_failures) {
+        fprintf(stderr, "xe: moe_attempts=%zu moe_successes=%zu moe_skip_mapping=%zu moe_failures=%zu\n",
+                g_moe_attempts, g_moe_successes, g_moe_map_skips, g_moe_failures);
+    }
     xe_destroy(g_xe);
     pthread_mutex_unlock(&g_xe_lock);
+}
+
+int qwen4_xe_is_enabled(void) {
+    return g_xe_enabled;
 }
 
 int qwen4_xe_enable(void) {
@@ -649,11 +661,12 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     pthread_mutex_lock(&g_xe_lock);
     for (unsigned i = 0; i < 3; ++i) {
         maps[i] = xe_find_mapping(weights[i], spans[i+1]);
-        if (!maps[i] || !maps[i]->shared_reflink) goto unlock;
+        if (!maps[i] || !maps[i]->shared_reflink) { g_moe_map_skips++; goto unlock; }
     }
     qwen4_xe_ctx *ctx = xe_get_ctx();
     if (!ctx || !ctx->packed_dot || ctx->quarantined || ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
         ctx->limits.maxComputeWorkGroupCount[1] < count) goto unlock;
+    g_moe_attempts++;
     for (uint32_t phase = 0; phase < 3; ++phase) if (!ctx->moe_pipeline[phase]) {
         VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(phase) };
         VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
@@ -752,6 +765,10 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     if (index) {
         /* The fence makes the coherent output visible. Consume it before
          * unlocking/reusing scratch. Preserve CPU top-k accumulation order. */
+        int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bad) if (rows >= 16)
+#endif
         for (size_t t=0; t<rows; ++t) {
             float *y=out+t*2048;
             const size_t j=t*8;
@@ -760,19 +777,22 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
                 const float scale=mix[j+k];
                 for (size_t d=0; d<2048; ++d) y[d]+=scale*x[d];
             }
+            /* Without finite-math-only, a nonfinite routed contribution cannot
+             * produce a finite sum (even a zero scale leaves NaN). */
+            for (size_t d=0; d<2048; ++d) if (!isfinite(y[d])) bad = 1;
         }
-        /* Without finite-math-only, a nonfinite routed contribution cannot
-         * produce a finite sum (even a zero scale leaves NaN). */
-        for (size_t i=0; i<rows*2048; ++i) if (!isfinite(out[i])) goto done;
+        if (bad) goto done;
     } else {
         for (size_t i=0; i<count*2048; ++i) if (!isfinite(result[i])) goto done;
         memcpy(out, result, spans[7]);
     }
+    g_moe_successes++;
     rc = 0;
 done:
-    if (status != VK_SUCCESS) {
+    if (status != VK_SUCCESS || rc < 0) {
         if (status == VK_ERROR_DEVICE_LOST) ctx->quarantined = 1;
-        fprintf(stderr, "xe: grouped MoE dispatch failed (%d)\n", status);
+        if (status != VK_SUCCESS) fprintf(stderr, "xe: grouped MoE dispatch failed (%d)\n", status);
+        g_moe_failures++;
         rc = -1;
     }
     for (unsigned i = 0; i < 3; ++i) xe_release_import(ctx, &w[i]);

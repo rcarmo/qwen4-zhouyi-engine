@@ -1,0 +1,8 @@
+{
+  "id": 6,
+  "parent": "67f2cf483c4e70957ce680181d847232c18c826f",
+  "startedAt": "2026-12-23T15:19:39.744Z",
+  "hypothesis": "In 67f2cf4, block 36 has hot experts with up to 71 tokens (18 sequential chunks), suffering tail straggling when scheduled in expert-ID order and executing 6 SLM barriers per 4-token chunk. Sorting tiles longest-first (LPT) and replacing the 5-barrier SLM reduction with natural-SIMD16 subgroupAdd + 1 barrier (256 B SLM) and parallel lane epilogue cuts hot-loop barriers by 3.5x and eliminates tail stragglers.",
+  "prediction": "Reduce 128-row paired MoE wall latency by >=5 ms over 67f2cf4 while preserving parity and small-batch guardrails.",
+  "falsifier": "Paired improvement <5 ms over 67f2cf4 or any parity/latency guardrail fails."
+}

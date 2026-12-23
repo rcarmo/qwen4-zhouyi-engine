@@ -1,0 +1,8 @@
+{
+  "id": 2,
+  "parent": "48d5ae721dd8bcd751f18143fece0a98cddf1b4f",
+  "startedAt": "2026-12-23T15:01:54.881Z",
+  "hypothesis": "xe_import_host picks memType[1] (HOST_VISIBLE|HOST_COHERENT without HOST_CACHED_BIT) ahead of memType[2] (with HOST_CACHED_BIT), causing ~7.7 ms userptr clflush/bind overhead in vkQueueSubmit and bypassing shared LLC.",
+  "prediction": "Preferring VK_MEMORY_PROPERTY_HOST_CACHED_BIT reduces 128-row paired MoE wall time by >=5 ms while preserving parity and 16-64 row guardrails.",
+  "falsifier": "Paired improvement <5 ms or any parity/latency guardrail fails."
+}
