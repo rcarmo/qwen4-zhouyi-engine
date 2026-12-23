@@ -15,7 +15,7 @@ int qwen4_xe_untrack_mapping(const void *base);
 int qwen4_xe_global_q8_0_prequant(const uint8_t *a, const uint8_t *b,
                                  float *c, size_t m, size_t n, size_t k);
 /* Experimental CIX grouped prefill; no automatic production dispatch. */
-#define QWEN4_XE_MOE_MAX_EXPERTS 64u
+#define QWEN4_XE_MOE_MAX_EXPERTS 128u
 typedef struct { uint32_t token, expert; } qwen4_xe_route;
 typedef struct { double import_ms, submit_ms, device_ms; } qwen4_xe_moe_timing;
 int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
