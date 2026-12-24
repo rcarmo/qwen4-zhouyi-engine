@@ -59,15 +59,24 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 
 | Variable | Default | Description |
 |---|---|---|
-| `QWEN4_CPUSET` | Auto-detected | Optional CPU list (`"0,1,6-11"`). Defaults to `src/hw_caps.h` sysfs big/P-core auto-discovery |
+| `QWEN4_CPUSET` | Auto-detected | Optional CPU list (`"0,1,6-11"`). Defaults to `src/hw_caps.h` sysfs P+E physical-core auto-discovery |
+| `QWEN4_PERF_ONLY` | Unset | Set `1` to restrict auto-discovery to highest-frequency P/big cores |
+| `QWEN4_PE_WEIGHT` | `24` (`2.4×`) | Relative capacity weight (`10`–`50`, tenths) for P-cores vs E-cores (`10`) in `qwen4_omp_range` |
+| `QWEN4_X86_SIMD` | `auto` | x86_64 kernel dispatch override (`auto`, `avx-vnni`, `avx2`, `scalar`) |
 | `QWEN4_CACHE_MB` | `~12.5%` host RAM | Bounded CPU expert-cache cap in MiB (`[256 MiB, 16 GiB]`) |
+| `QWEN4_COMPACT_HC` | Unset | Set `1` (or pass `--compact-hc`) to quantise remaining `BF16` `HC` matrices to `Q8_0` in RAM at startup |
 | `QWEN4_NPU_DENSE_MB` | `1536` | ASID0 budget in MiB for resident dense `Q8_0` (`q8f`) projections |
 | `QWEN4_NPU_EXPERT_MB` | `1200` | ASID0 budget in MiB for zero-copy `Q2_K`+`Q4_K` expert bundles (`<= 720` bundles) |
 | `QWEN4_NPU_DENSE_PCT` | `80` | NPU row share `%` for cooperative `attn_qkv_gate` & `attn_q` prefill |
 | `QWEN4_NPU_OUT_PCT` | `75` | NPU row share `%` for cooperative `ssm_out` & `attn_output` prefill |
 | `QWEN4_NPU_MAX_TILES` | `192` | Max `>=12`-row MoE tiles dispatched to `/dev/aipu` per block |
-| `QWEN4_PREFILL_CHUNK` | `1344` (`256` CPU) | Unsplit prefill chunk size in tokens |
-| `QWEN4_MTP_PMIN` | `0.0` | Step-0 MTP top-10 probability threshold |
+| `QWEN4_PREFILL_CHUNK` | `1344` (`--npu`) / `1024` (`--xe`) / `256` (CPU) | Unsplit prefill chunk size in tokens |
+| `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 probability threshold (`0.0` disables gating) |
 | `QWEN4_MTP_CHAIN_PMIN` | `0.75` | Step-1+ MTP chaining probability threshold (`mtp_draft_max = 2`) |
+| `QWEN4_DISABLE_MTP_TREE2` | Unset | Set `1` to disable 2-branch `[id_last, top1, top2]` MTP1 tree verification |
+| `QWEN4_NO_MTP_EXTEND` | Unset | Set `1` to disable $O(1)$ session bigram `3/4`-gram MTP suffix extension |
+| `QWEN4_MTP_Q4K_EXPS` | Unset (`Q2_K` `gate/up` default) | Set `1` to use `Q4_K` (`432 MiB`) instead of `Q2_K` (`312 MiB`) for `blk.40` draft `gate`/`up` |
 | `QWEN4_NO_NPU` | Unset | Set `1` to run purely on CPU unless `--npu` is passed |
 | `QWEN4_PROFILE` | Unset | Set `1` to log per-pass `HC / GDN / QSA / MoE / head` millisecond breakdowns |
+
+For Intel Core i5-1340P + Iris Xe (`ENABLE_XE=1`, `--xe`) benchmarks and Vulkan environment variables (`QWEN4_XE_*`), see [Sigma Iris Xe verification and options](sigma-xe.md) and the [Sigma benchmark archive](benchmarks/sigma-xe/README.md).

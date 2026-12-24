@@ -99,6 +99,65 @@ pi -p -c --model zhouyi-qwen4/qwen4-35b-a3b:low \
 
 ---
 
+## 3b. Sigma (`i5-1340P` `4P + 8E` + Iris Xe) Service and PiClaw Provider
+
+On Sigma, stage the `ENABLE_XE=1` runtime to `~/.local/lib/qwen4-zhouyi-engine` and run `qwen4-cix-sigma-lan.service` with `--xe --compact-hc --reasoning-effort low`:
+
+```bash
+bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include stage-runtime
+XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user enable --now qwen4-cix-sigma-lan.service
+```
+
+This exposes the Web UI at `http://192.168.1.70:9932/` (`http://sigma.local:9932/`) and the OpenAI API at `http://192.168.1.70:9932/v1`. Register `local-cix/qwen4-cix-mtp` in `<workspace>/.pi/agent/models.json` (PiClaw) and `~/.pi/agent/models.json` (`pi` CLI):
+
+```json
+{
+  "providers": {
+    "local-cix": {
+      "name": "Sigma Qwen4 CIX Engine (Xe + MTP2)",
+      "baseUrl": "http://127.0.0.1:9932/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsStrictMode": false,
+        "supportsOpenAIGrammarTools": false,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+          "enable_thinking": { "$var": "thinking.enabled" },
+          "reasoning_effort": { "$var": "thinking.effort" }
+        }
+      },
+      "models": [
+        {
+          "id": "qwen4-cix-mtp",
+          "name": "Qwen4 35B-A3B CIX Q2_K + MTP2 (Sigma Xe, 128K)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "input": ["text"],
+          "contextWindow": 131072,
+          "maxTokens": 16384,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    }
+  }
+}
+```
+
+---
+
 ## 4. How Pi Agentic Prefix Caching Works Under the Hood
 
 1. **Exact Tool-Call Token-ID Replay (`REPLY_CACHE_SLOTS = 64`):**

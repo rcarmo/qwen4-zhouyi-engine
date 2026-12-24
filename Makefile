@@ -167,7 +167,7 @@ serve-cix-xe: $(BUILD)/engine_server
 	@test "$(ENABLE_XE)" = 1 || { echo 'Rebuild with ENABLE_XE=1 to run serve-cix-xe' >&2; exit 2; }
 	@test -r "$(MTP_MODEL)" || { echo 'Set MTP_MODEL to the original CIX Q8_0 sidecar' >&2; exit 2; }
 	$(RUN_ENV) && exec env MALLOC_ARENA_MAX=2 "$(BUILD)/engine_server" \
-		--host 127.0.0.1 --port "$(CIX_CPU_PORT)" --ctx-size "$(CIX_CPU_CTX)" --xe \
+		--host 127.0.0.1 --port "$(CIX_CPU_PORT)" --ctx-size "$(CIX_CPU_CTX)" --xe --compact-hc \
 		--mtp-model "$(MTP_MODEL)" --mtp-draft-max 2 --ngram-n 6 --ngram-m 127 \
 		--spec-type ngram-simple,draft-mtp $(SHARDS)
 

@@ -3300,6 +3300,17 @@ int main(int argc, char **argv) {
             cpu_only = 1;
         } else if (strcmp(argv[i], "--compact-hc") == 0) {
             setenv("QWEN4_COMPACT_HC", "1", 1);
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
+                   "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
+                   "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
+                   "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
+                   "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
+                   "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
+                   "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
+                   "          <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+                   argv[0]);
+            return 0;
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "engine_server: unknown option '%s'\n", argv[i]);
             return 2;
@@ -3314,8 +3325,12 @@ int main(int argc, char **argv) {
     if (npaths != 3 || port <= 0 || port > 65535) {
         fprintf(stderr,
                 "usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
-                "          [--webui-dir <dir>] [--no-webui] [--mtp-model <mtp.gguf>]\n"
-                "          [--spec-type ngram-simple,draft-mtp] [--reasoning-effort off|low|high|xhigh] [--npu | --xe | --cpu-only]\n"
+                "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
+                "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
+                "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
+                "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
+                "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
+                "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
                 "          <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
                 argv[0]);
         return 2;

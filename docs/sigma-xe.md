@@ -18,19 +18,19 @@ The GGML oracle is test-only. Use llama.cpp revision `8a7564c5257d9cf6ff4220a2a5
 
 ## Run the CIX MTP profile on Sigma
 
-The separate CPU-only LAN instance serves the [Web UI](http://192.168.1.70:9932/) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-cix-mtp`). It runs as the transient user unit `qwen4-cix-sigma-lan.service`. It has no API authentication; use it only on a trusted LAN. The existing llama.cpp service on port 11434 is unchanged.
+The persistent LAN user unit `qwen4-cix-sigma-lan.service` (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, staged under `~/.local/lib/qwen4-zhouyi-engine`) serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-cix-mtp`, PiClaw provider `local-cix/qwen4-cix-mtp`) with `--xe --compact-hc --reasoning-effort low`. Pass `--api-key <key>` if authentication is required outside a trusted LAN.
 
-For a foreground loopback instance, use:
+For a foreground CPU-only loopback instance, use:
 
 ```bash
-QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make serve-cix-cpu
+bash scripts/project-env.sh make serve-cix-cpu
 ```
 
-This runs a separate foreground server at `http://127.0.0.1:9932/v1`; it does not install a service or change the live llama.cpp configuration. It uses the original CIX three-shard checkpoint and Q8_0 MTP sidecar, MTP depth 2, the default compact `q2h` head and Q4_K draft experts, and ranked adaptive n-gram speculation (`6/127`). Both accelerators are disabled. Override `CIX_CPU_PORT`, `CIX_CPU_CTX`, `MODEL_DIR` or `MTP_MODEL` if needed.
+This runs a foreground server at `http://127.0.0.1:9932/v1` using all 12 physical cores (`4P + 8E`), the original CIX three-shard checkpoint and `Q8_0` MTP sidecar, MTP depth 2 (`q2h` coarse/exact head and `Q2_K`/`Q4_K` draft experts), and ranked adaptive n-gram speculation (`6/127`). Override `CIX_CPU_PORT`, `CIX_CPU_CTX`, `MODEL_DIR` or `MTP_MODEL` if needed.
 
 On an isolated CPU-only tool loop with this speculation profile and low reasoning effort (`0,2,4,6` P-cores), the initial port (C07a) decoded at 3.86–4.27 tok/s (1.90 tok/s including prefill; 125.7 s total). After adding multi-row AVX-VNNI/AVX2/F16C `Q8_0`, `Q2_K`, `Q4_K`, `4x8` transposed `BF16`, VNNI `q2h` draft-head, GDN, and QSA kernels (C26–C27), the same three-turn CPU-only tool loop prefills at **20.4–24.8 tok/s** and decodes at **11.2–12.7 tok/s** (**38.3–39.0 s** total; **4.80–4.89 tok/s** end to end, 3.28× faster). Warm short-prompt decode on four P-cores reaches **10.75 tok/s** without MTP (`93.0 ms/tok`) and **10.87–10.94 tok/s** with MTP2 (`91.4 ms/tok`).
 
-For the fastest overall Sigma profile (`--xe`: batched `>= 16`-row MoE prefill on Iris Xe over persistent unified-RAM coherent arenas, single-row decode on 4-P-core AVX-VNNI CPU, no `QWEN4_XE_REFLINK_DIR` required), build with `ENABLE_XE=1` and run:
+For the fastest overall Sigma profile (`--xe --compact-hc`: cooperative `>= 384`-row dense `Q8_0` and MoE prefill on Iris Xe + 12-core `4P + 8E` AVX-VNNI CPU over persistent unified-RAM `HOST_CACHED` arenas with `2 MiB` THP, no `QWEN4_XE_REFLINK_DIR` required), build with `ENABLE_XE=1` and run:
 
 ```bash
 bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include serve-cix-xe
@@ -81,7 +81,7 @@ Four fresh processes ran CPU / Xe / Xe / CPU with `QWEN4_XE_REFLINK_DIR` set for
 | `--cpu-only` | 4.05–4.39 s | 1.38–3.20 tok/s | 160–378 ms | 6.71–7.37 tok/s | 5.52–5.80 GiB |
 | `--xe` | 4.23–4.44 s | 0.46–0.52 tok/s | 1.45–1.65 s | 0.55–0.68 tok/s | 5.87 GiB |
 
-All requests emitted `15 16 15 16 15 16 15 16`. Each Xe process completed 2,722 dispatches with no errors; unsupported shapes and unmapped weights still ran on CPU. The baseline imported buffers and waited on a fence for each projection. This path is slower than CPU, so the LAN service remains CPU-only. Evidence is under the workspace's `tmp/qwen4-zhouyi-engine/runs/cix-xe-mapping-1c7352350cc2/` and `cix-xe-reflink-1c7352350cc2/`.
+All requests emitted `15 16 15 16 15 16 15 16`. Each Xe process completed 2,722 dispatches with no errors; unsupported shapes and unmapped weights still ran on CPU. That initial `m = 1` `userptr` path imported buffers and waited on a fence for each projection, so single-row Vulkan `Q8_0` decode stays disabled unless `QWEN4_XE_Q8_DECODE=1` is set; production `--xe` uses persistent unified-RAM `HOST_CACHED` arenas (`C28`–`C40`). Evidence is under the workspace's `tmp/qwen4-zhouyi-engine/runs/cix-xe-mapping-1c7352350cc2/` and `cix-xe-reflink-1c7352350cc2/`.
 
 ### Reusing Q8_0 dispatch resources
 
@@ -133,3 +133,67 @@ Two fresh processes per setting, in CPU / `--xe` / `--xe` / CPU order. Both used
 | `--xe` (CPU fallback) | 726–764 ms | 6.29–6.67 tok/s | 143–151 ms | 7.38–7.58 tok/s | 5.01 GiB |
 
 All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zero dispatch attempts, zero successes and 2,722 eligible calls falling back because the backend was unavailable. Neither row measures GPU performance. Evidence is under the workspace's `tmp/qwen4-zhouyi-engine/runs/cix-xe-live-1c7352350cc2/` and `cix-xe-final-1c7352350cc2/`. See [the tracker](../plan.md) for remaining gates.
+
+## Command-line options and environment variables
+
+### `engine_server` and `engine_main` flags
+
+| Flag | Tool | Default | Effect |
+|---|---|---|---|
+| `--xe` | both | off | Enable Iris Xe Vulkan arenas and cooperative `>= 384`-row dense `Q8_0` and MoE prefill (`ENABLE_XE=1` build required) |
+| `--npu` / `--no-npu` | both | off | Enable or disable `/dev/aipu` Zhouyi v3 NPU prefill |
+| `--cpu-only` | both | off | Override both `--xe` and `--npu` and run all stages on CPU |
+| `--compact-hc` | both | off | Set `QWEN4_COMPACT_HC=1`: convert remaining `BF16` Hyper-Connection matrices (`hc_ffn.up`, `output_hc`, `mtp.hc_*`) to `Q8_0` in RAM at load time (`-92 MiB` RSS, `-2.4 ms` per `T = 1` pass). Omit for bit-exact `check-shards` runs |
+| `--ctx-size <N>`, `-c <N>` | server | `131072` | Session KV and prefix-cache token capacity (`512`–`1048576`) |
+| `--mtp-model <path>`, `--spec-draft-model`, `-md` | both | none | Path to the `blk.40` `Q8_0` MTP sidecar GGUF |
+| `--mtp-draft-max <N>` | both | `2` | Maximum MTP draft depth per verification pass (`1`–`127`) |
+| `--spec-type <list>` | both | `ngram-simple,draft-mtp` | Comma-separated drafters (`ngram-simple`, `draft-mtp`, or `none`) |
+| `--ngram-n <N>` / `--ngram-m <M>` | both | `6` / `127` | N-gram match length and maximum adaptive draft span |
+| `--no-ngram-adaptive` / `--no-ngram-rank` | both | adaptive + ranked | Disable the `8/12/31/63/127` adaptive ladder or backwards-span ranking |
+| `--reasoning-effort <lvl>` | server | `high` | Default template effort (`off`, `low`, `high`, `xhigh`) when omitted by the client |
+| `--host <ip>` / `--port <N>` | server | `0.0.0.0` / `9932` | HTTP bind address and TCP port |
+| `--alias <id>`, `--model-id <id>` | server | `qwen4-35b-a3b` | Model identifier advertised by `/v1/models` and `/props` |
+| `--api-key <key>` | server | none | Require `Authorization: Bearer <key>` on HTTP API calls |
+| `--webui` / `--no-webui` | server | enabled | Enable or disable static Web UI serving (`--ui` / `--no-ui` aliases) |
+| `--webui-dir <dir>`, `--path <dir>` | server | auto-detected | Directory containing Web UI assets (`webui/` and `webui/_gzip/`) |
+| `--ui-agent` / `--no-ui-agent` | server | enabled | Advertise `ui_agent: true/false` in `/props` |
+| `--prompt <text>` / `--prompt-file <path>` | CLI | — | Input prompt string or file for `engine_main` |
+| `--max-tokens <N>` | CLI | `16` | Tokens to generate in `engine_main` (`1`–`4096`) |
+| `--repeat-warm <K>` | CLI | `0` | Run `K` warm prefix-cached passes after the initial pass |
+| `--check-model` | CLI | — | Validate GGUF shards and print `token[42][0]` |
+| `--self-test` | server | — | Run offline XML tool-call parser unit tests and exit |
+| `--help`, `-h` | both | — | Print usage and exit |
+
+### Runtime environment variables
+
+| Variable | Default | Effect |
+|---|---|---|
+| `QWEN4_CPUSET` | auto-detected | Explicit CPU list (`"0,2,4,6"` or `"0,2,4,6,8-15"`). Defaults to `src/hw_caps.h` P+E physical-core discovery |
+| `QWEN4_PERF_ONLY` | unset | Set `1` to restrict auto-discovery to highest-frequency P-cores (skipping Gracemont E-cores on hybrid x86_64) |
+| `QWEN4_PE_WEIGHT` | `24` (`2.4×`) | Capacity weight (`10`–`50`, tenths) assigned to P-cores vs E-cores (`10`) in `qwen4_omp_range` |
+| `QWEN4_X86_SIMD` | `auto` | x86_64 kernel dispatch override: `auto`, `avx-vnni`, `avx2`, or `scalar` |
+| `GOMP_SPINCOUNT` | `20000` (`--xe` / `>8` threads) | OpenMP worker spin iterations before sleeping (`~50 µs` at `20000` avoids `futex` overhead on CPU barriers while yielding package TDP during `vkWaitForFences`) |
+| `QWEN4_CTX_SIZE` | `131072` (server) / `32768` (CLI) | Context capacity when `--ctx-size` is omitted |
+| `QWEN4_CACHE_MB` | `12.5%` physical RAM | CPU routed-expert cache cap in MiB (`256`–`16384`) |
+| `QWEN4_COMPACT_HC` | unset | Set `1` (or pass `--compact-hc`) to quantise all remaining `BF16` `HC` matrices to `Q8_0` at load time |
+| `QWEN4_HC_FFN_BF16` | unset | Set `1` to keep `blk.*.hc_ffn_down_inject` in raw `BF16` instead of `Q8_0` |
+| `QWEN4_ENGRAM_SETS` | `1024` (`4096` entries) | Set count (`64`–`16384`, 4 ways/set) for the Block-1 PLE Engram cache |
+| `QWEN4_DISABLE_WY_GDN` | unset | Set `1` to disable `BT = 64` WY chunked Gated Delta-Net prefill |
+| `QWEN4_PREFILL_CHUNK` | `1024` (`--xe`) / `1344` (`--npu`) / `256` (CPU) | Unsplit prompt prefill chunk size in tokens (`64`–`4096`) |
+| `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 normalised probability gate (`0.0` disables gating) |
+| `QWEN4_MTP_CHAIN_PMIN` | `0.75` | Confidence threshold required before chaining MTP draft step `>= 1` |
+| `QWEN4_DISABLE_MTP_TREE2` | unset | Set `1` to disable 2-branch `[id_last, top1, top2]` MTP1 tree verification (`p_top1 < 0.55 && p_top2 >= 0.25`) |
+| `QWEN4_NO_MTP_EXTEND` | unset | Set `1` to disable $O(1)$ session bigram `3/4`-gram suffix extension of step-0 MTP drafts |
+| `QWEN4_MTP_Q4K_EXPS` | unset (`Q2_K` `gate/up` default) | Set `1` to pack `blk.40` draft `gate`/`up` into `Q4_K` (`432 MiB`) instead of `Q2_K` (`312 MiB`) |
+| `QWEN4_MTP_KEEP_Q8_EXPS` | unset | Set `1` to retain raw `855 MiB` `Q8_0` `blk.40` draft experts without load-time requantisation |
+| `QWEN4_MTP_FULL_Q8_HEAD` | unset | Set `1` to disable the `151.5 MiB` `q2h` 2-bit coarse draft head and scan full `540 MiB` `Q8_0` on drafts |
+| `QWEN4_XE_MOE_MIN_ROWS` | `384` | Minimum token rows before routing MoE blocks to Iris Xe (`<= 0` disables Xe MoE) |
+| `QWEN4_XE_DENSE_MIN_ROWS` | `384` | Minimum token rows before cooperative Iris Xe + CPU dense `Q8_0` dispatch (`<= 0` disables) |
+| `QWEN4_XE_HEAD_MIN_ROWS` | `32` | Minimum logit rows before cooperative Iris Xe + CPU `output.weight` dispatch (`<= 0` disables) |
+| `QWEN4_XE_DENSE_PCT` / `QSA_PCT` / `OUT_PCT` / `HC_PCT` | `50` / `60` / `45` / `50` | Iris Xe work share (`0`–`100%`; `N`-column split for `M <= 192`, GT-L3-resident `M`-row split for `M > 192`) |
+| `QWEN4_XE_NO_ARENA` | unset | Set `1` to skip persistent `HOST_CACHED` Vulkan weight arenas (for `userptr`/reflink testing) |
+| `QWEN4_XE_REFLINK_DIR` | unset | Same-Btrfs scratch directory for `O_TMPFILE` + `FICLONE` `MAP_SHARED` reflinks during `hw-xe` / `hw-xe-moe` |
+| `QWEN4_XE_Q8_DECODE` | unset | Set `1` to force legacy single-row `m = 1` Vulkan `Q8_0` dispatch (test-only) |
+| `QWEN4_XE_CACHE_WEIGHTS` | unset | Set `1` to enable transient `64 MiB` Vulkan `userptr` import caching when arenas are disabled |
+| `QWEN4_WEBUI_DIR` | unset | Override Web UI static directory when `--webui-dir` is omitted |
+| `QWEN4_PROFILE` | unset | Set `1` to print per-pass `HC / GDN / QSA / MoE / head` millisecond timings to `stderr` |

@@ -10,18 +10,19 @@ All runtime C sources live flat under `src/` (10 modules); CLI, server, and veri
 
 | Path | Role |
 |---|---|
-| `src/hw_caps.h` | Dynamic CPU heterogeneity (`cpu_capacity` / `cpuinfo_max_freq`), OpenMP performance-core pinning, and physical-RAM cache budget discovery (zero hardcoded core IDs or RAM caps) |
+| `src/hw_caps.h` | Dynamic CPU heterogeneity (`cpu_capacity` / `cpuinfo_max_freq`, hybrid P+E auto-discovery), OpenMP affinity & `GOMP_SPINCOUNT` setup, `2 MiB` THP (`MADV_HUGEPAGE`) helpers, and physical-RAM cache budget discovery |
 | `src/zhouyi.{h,c}` | `/dev/aipu` v3 driver layer (`QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, `BUF_CACHE_FLUSH`/`INVALID`, ASID0 validation, 128-B TCB chain builder, cross-thread polling, quarantine & timeout pinning) |
 | `src/zhouyi_tec.{h,c}` | Pure-C Zhouyi X2 VLIW 128-bit TEC machine-code assembler & 32-B DMA descriptor generator (`ZHOUYI_KERN_F16`, `ZHOUYI_KERN_Q2K`, `ZHOUYI_KERN_Q8F`) |
 | `src/npu_prefill.{h,c}` | 13-task `q4m`/`q2k`/`q8f` launch planners (`4/4/4/1`), zero-copy ASID0 `720`-bundle expert arena, `168` resident dense `Q8_0` slots, L2-group burst C-unpacker, and async `pthread` NPU worker |
-| `src/gguf.{h,c}` | Multi-shard GGUF v3 `MAP_SHARED` reader, canonical GGML type table, alignment/bounds validator, and `gguf_model_set` name resolver |
-| `src/quant.{h,c}`, `src/quant_sve.c` | Armv9.2 SVE2/NEON `4x2`/`3x2`/`2x2` `Q8_0`, `1x2`/`4x1`/`2x1` `Q2_K` & `Q4_K`, zero-copy indexed `matmul_q2k_q8k_indexed`, L2-blocked `BF16`, NPU packers, and `q2h` 2-bit + top-256 `Q8_0` rescored draft head |
+| `src/xe_backend.{h,c}`, `src/xe_{moe,q8_0}.comp` | Opt-in Iris Xe Vulkan backend (`ENABLE_XE=1`): persistent unified-RAM `HOST_CACHED` MoE & dense `Q8_0` arenas, `subgroupAdd` (`GL_KHR_shader_subgroup_arithmetic`) phase-specialised SPIR-V shaders, descriptor delta caching, and GT-L3-aware hybrid `N`-col / `M`-row cooperative execution |
+| `src/gguf.{h,c}` | Multi-shard GGUF v3 `MAP_SHARED` reader, optional Btrfs `FICLONE` reflink helper, canonical GGML type table, alignment/bounds validator, and `gguf_model_set` name resolver |
+| `src/quant.{h,c}`, `src/quant_sve.c`, `src/quant_x86.c`, `src/quant_simd.{h,c}` | Armv9.2 SVE2/NEON and x86_64 AVX-VNNI/AVX2/F16C kernels (`q8_mx4`, `q2k_hsum8_weighted`, `q4k_quad`, `4x8` transposed `BF16`, `q2h_pair`), capacity-weighted `qwen4_omp_range`, NPU packers, and `q2h` 2-bit + top-256 `Q8_0` rescored draft head |
 | `src/tokenizer.{h,c}` | Standalone GPT-2/Qwen4 BPE tokenizer (`parse_special=false` anti-injection + control-token lookup) |
-| `src/layers.{h,c}` | 4-stream Hyper-Connections, Block-1 PLE + 4-way Engram cache, 30x CoW 2 MiB recurrent-slab Gated Delta-Net, 10x register-tiled 8:1 GQA Causal QSA + `O(N)` quickselect Indexer + `attention_populate_kv`, Top-8 Router, fused Shared Expert, $O(1)$ Expert Cache |
-| `src/engine.{h,c}` | 40-block `qwen4exp` forward pass, persistent workspaces, cooperative NPU/CPU MoE, multi-offset in-pass checkpoint export (`forward_pass_run_multi_ex`), and matmul-free partial rollback |
-| `src/speculative.{h,c}` | Standalone MTP (`blk.40` NextN), Ranked Adaptive N-Gram (`6/127`), lazy divergent-tail branched KV cache (`vllm#75424`), and reasoning-aware eviction (`vllm#75697`) |
-| `tools/engine_main.c` | Standalone CLI (`--check-model`, `--prompt`, `--prompt-file`, `--npu`/`--no-npu`, `--mtp-model`, `--spec-type`) |
-| `tools/engine_server.c` | Multi-threaded OpenAI HTTP/1.1 + SSE server with a persistent OpenMP inference worker thread, tool-call ID token-replay cache, and vendored Llama Chat Web UI (`webui/`) |
+| `src/layers.{h,c}` | 4-stream Hyper-Connections (`--compact-hc` load-time `BF16 -> Q8_0`), Block-1 PLE + `4,096`-entry deduplicated Engram cache, 30x CoW 2 MiB recurrent-slab Gated Delta-Net, 10x register-tiled 8:1 GQA Causal QSA + `O(N)` quickselect Indexer + `attention_populate_kv`, 2-branch `tree2` operators, Top-8 Router, fused Shared Expert, $O(1)$ Expert Cache |
+| `src/engine.{h,c}` | 40-block `qwen4exp` forward pass, persistent THP workspaces, cooperative NPU/Xe/CPU MoE & dense dispatch, multi-offset in-pass checkpoint export (`forward_pass_run_multi_ex`), 2-branch `tree2` greedy verify, and matmul-free partial rollback |
+| `src/speculative.{h,c}` | Standalone MTP (`blk.40` NextN, fused `T = 2` deferred catchup+draft, `Q2_K` draft `gate/up`), $O(1)$ bigram-indexed Ranked Adaptive N-Gram (`6/127`) + neural-anchored `3/4`-gram suffix extension, lazy divergent-tail branched KV cache (`vllm#75424`), and reasoning-aware eviction (`vllm#75697`) |
+| `tools/engine_main.c` | Standalone CLI (`--check-model`, `--prompt`, `--prompt-file`, `--npu`/`--xe`/`--cpu-only`, `--compact-hc`, `--mtp-model`, `--spec-type`) |
+| `tools/engine_server.c` | Multi-threaded OpenAI HTTP/1.1 + SSE server with a single-pool OpenMP inference worker thread, `--xe`/`--npu`/`--cpu-only`/`--compact-hc`, tool-call ID token-replay cache, and vendored Llama Chat Web UI (`webui/`) |
 | `tools/check_cpu.c`, `gguf_inspect.c`, `m1_devtest.c`, `m2_replay.c`, `m4_pack.c`, `npu_prefill_test.c` | Offline unit/shard suites (`make check-offline`, `make check-shards`) and opt-in `/dev/aipu` hardware targets (`make hw-m1`, `make hw-m2-replay`, `make hw-prefill`) |
 
 ---
