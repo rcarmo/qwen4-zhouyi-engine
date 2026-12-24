@@ -147,6 +147,10 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--ctx-size <N>`, `-c <N>` | server | `131072` | Session KV and prefix-cache token capacity (`512`–`1048576`) |
 | `--mtp-model <path>`, `--spec-draft-model`, `-md` | both | none | Path to the `blk.40` `Q8_0` MTP sidecar GGUF |
 | `--mtp-draft-max <N>` | both | `2` | Maximum MTP draft depth per verification pass (`1`–`127`) |
+| `--mmproj <path>`, `-mm <path>` | both | none | Path to `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`585.7 MiB`, `qwen3vl_merger`). Enables OpenAI `image_url` / base64 image inputs and sets `vision: true` on `/props` and `/v1/models` |
+| `--compact-mmproj` / `--compact-mmproj-q2k` | both | off | Compact `--mmproj` weights in RAM to zero-padded `Q4_K` (`254.3 MiB`) or `Q2_K` (`148.3 MiB`) and release GGUF page cache. Default `Q8_0` preserves fine-print OCR accuracy and avoids load-time requantisation |
+| `--image <path>` | CLI | none | Encode a local image (PNG/JPEG/BMP/GIF/TGA/PPM) with `--mmproj` and inject its 3D `IMRoPE` visual tokens into `engine_main` |
+| `--warmup-file <path>` | server | none | Pre-evaluate a text or JSON chat prompt at server startup and retain its prefix checkpoint |
 | `--spec-type <list>` | both | `ngram-simple,draft-mtp` | Comma-separated drafters (`ngram-simple`, `draft-mtp`, or `none`) |
 | `--ngram-n <N>` / `--ngram-m <M>` | both | `6` / `127` | N-gram match length and maximum adaptive draft span |
 | `--no-ngram-adaptive` / `--no-ngram-rank` | both | adaptive + ranked | Disable the `8/12/31/63/127` adaptive ladder or backwards-span ranking |
@@ -192,6 +196,8 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_XE_HEAD_MIN_ROWS` | `32` | Minimum logit rows before cooperative Iris Xe + CPU `output.weight` dispatch (`<= 0` disables) |
 | `QWEN4_XE_DENSE_PCT` / `QSA_PCT` / `OUT_PCT` / `HC_PCT` | `50` / `60` / `45` / `50` | Iris Xe work share (`0`–`100%`; `N`-column split for `M <= 192`, GT-L3-resident `M`-row split for `M > 192`) |
 | `QWEN4_XE_NO_ARENA` | unset | Set `1` to skip persistent `HOST_CACHED` Vulkan weight arenas (for `userptr`/reflink testing) |
+| `QWEN4_VISION_MAX_PIXELS` | `524288` (`512` merged tokens) | Maximum resized pixel budget (`65536`–`4194304`) per image in `engine_server` |
+| `QWEN4_COMPACT_MMPROJ` | unset | Set `1` for load-time `Q4_K` (`254.3 MiB`) vision projector compaction when `--compact-mmproj` is omitted |
 | `QWEN4_XE_REFLINK_DIR` | unset | Same-Btrfs scratch directory for `O_TMPFILE` + `FICLONE` `MAP_SHARED` reflinks during `hw-xe` / `hw-xe-moe` |
 | `QWEN4_XE_Q8_DECODE` | unset | Set `1` to force legacy single-row `m = 1` Vulkan `Q8_0` dispatch (test-only) |
 | `QWEN4_XE_CACHE_WEIGHTS` | unset | Set `1` to enable transient `64 MiB` Vulkan `userptr` import caching when arenas are disabled |

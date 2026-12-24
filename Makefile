@@ -43,10 +43,11 @@ SHARD2 ?= $(MODEL_DIR)/$(CIX_CHECKPOINT)-00002-of-00003.gguf
 SHARD3 ?= $(MODEL_DIR)/$(CIX_CHECKPOINT)-00003-of-00003.gguf
 SHARDS ?= "$(SHARD1)" "$(SHARD2)" "$(SHARD3)"
 MTP_MODEL ?= $(if $(wildcard $(MODEL_DIR)/mtp-Qwen4-35B-A3B-Q8_0.gguf),$(MODEL_DIR)/mtp-Qwen4-35B-A3B-Q8_0.gguf,$(HOME)/models/Qwen4-35B-A3B/mtp-Qwen4-35B-A3B-Q8_0.gguf)
+MMPROJ_MODEL ?= $(if $(wildcard $(MODEL_DIR)/mmproj-Qwen4-35B-A3B-Q8_0.gguf),$(MODEL_DIR)/mmproj-Qwen4-35B-A3B-Q8_0.gguf,)
 CIX_CPU_PORT ?= 9932
 CIX_CPU_CTX ?= 131072
 
-CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c
+CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c
 QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o $(OBJDIR)/quant_x86.o $(OBJDIR)/quant_simd.o
 ifeq ($(ENABLE_XE),1)
 XE_OBJS := $(OBJDIR)/xe_backend.o
