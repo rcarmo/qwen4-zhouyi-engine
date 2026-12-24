@@ -155,6 +155,11 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--ngram-n <N>` / `--ngram-m <M>` | both | `6` / `127` | N-gram match length and maximum adaptive draft span |
 | `--no-ngram-adaptive` / `--no-ngram-rank` | both | adaptive + ranked | Disable the `8/12/31/63/127` adaptive ladder or backwards-span ranking |
 | `--reasoning-effort <lvl>` | server | `high` | Default template effort (`off`, `low`, `high`, `xhigh`) when omitted by the client |
+| `--default-temp <F>`, `--temp <F>` | server | mode-aware (`0.6` / `0.7`) | Override default sampling temperature when omitted by an HTTP client (`0.6` thinking, `0.7` non-thinking; explicit `"temperature": 0` requests stay deterministic) |
+| `--presence-penalty <F>` | both | mode-aware (`0.4` / `1.5`) on server; `0.0` CLI | Default presence penalty over `penalty_last_n` (`64`), exempting EOS, `</think>`, and `</tool_call>` |
+| `--dry-multiplier <F>` | both | `0.8` on server; `0.0` CLI | Exponential DRY suffix-repetition penalty multiplier (`dry_base = 1.75`, `dry_allowed_length = 2`, `dry_penalty_last_n = 256`; set `0` to disable) |
+| `--no-think-loop-break` | server | loop-break enabled | Disable automatic `</think>` injection when `<think>` enters a `3x` phrase cycle or `4x` 8-gram intention loop (use `--think-loop-break` to enable on `engine_main`) |
+| `--top-k <N>` / `--top-p <F>` / `--min-p <F>` | CLI | `20` / `0.95` / `0.0` | Standalone `engine_main` stochastic sampling cut-offs (`--repeat-penalty`, `--frequency-penalty`, and `--seed` also supported) |
 | `--host <ip>` / `--port <N>` | server | `0.0.0.0` / `9932` | HTTP bind address and TCP port |
 | `--alias <id>`, `--model-id <id>` | server | `qwen4-35b-a3b` | Model identifier advertised by `/v1/models` and `/props` |
 | `--api-key <key>` | server | none | Require `Authorization: Bearer <key>` on HTTP API calls |

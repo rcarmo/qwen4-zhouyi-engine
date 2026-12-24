@@ -564,6 +564,7 @@ typedef struct {
     int id_vision_start;
     int id_vision_end;
     int id_image_pad;
+    int id_endoftext;
 } qwen4_special_ids;
 
 static int init_special_ids(const qwen_tokenizer *tok, qwen4_special_ids *sp) {
@@ -576,6 +577,7 @@ static int init_special_ids(const qwen_tokenizer *tok, qwen4_special_ids *sp) {
     sp->id_vision_start = tokenizer_lookup(tok, (const uint8_t *) "<|vision_start|>", 16);
     sp->id_vision_end   = tokenizer_lookup(tok, (const uint8_t *) "<|vision_end|>",   14);
     sp->id_image_pad    = tokenizer_lookup(tok, (const uint8_t *) "<|image_pad|>",    13);
+    sp->id_endoftext    = tokenizer_lookup(tok, (const uint8_t *) "<|endoftext|>",    13);
     return (sp->id_im_start >= 0 && sp->id_im_end >= 0 &&
             sp->id_think_start >= 0 && sp->id_think_end >= 0 &&
             sp->id_tool_start >= 0 && sp->id_tool_end >= 0) ? 0 : -1;
@@ -2108,6 +2110,10 @@ struct server_ctx {
     int                enable_ngram;
     int                enable_mtp;
     int                mtp_draft_max;
+    float              default_temp;          /* < 0: mode-aware (0.6 think / 0.7 non-think) */
+    float              default_presence_pen;  /* < 0: mode-aware (0.4 think / 1.5 non-think) */
+    float              default_dry_mult;      /* default 0.8 (0 disables default DRY) */
+    int                think_loop_break;      /* default 1 */
     qwen4_ngram_config ngram_cfg;
     uint64_t           req_seq;
     char               active_req_id[64];
@@ -2375,8 +2381,12 @@ static void parse_stop_sequences(const jval *req, stream_gen_state *st) {
 }
 
 static void fill_sampling_params(const server_ctx *srv, const jval *req,
-                                 size_t prompt_len, qwen4_generate_params *gp) {
+                                 size_t prompt_len, int is_chat, int starts_in_think,
+                                 qwen4_generate_params *gp) {
     qwen4_generate_params_default(gp, srv->tokenizer.eos_id);
+    if (srv->sp.id_endoftext >= 0 && srv->sp.id_endoftext != gp->eos_id) {
+        gp->eos_id_alt = srv->sp.id_endoftext;
+    }
     double raw_max = jobj_num(req, "max_completion_tokens",
                               jobj_num(req, "max_tokens",
                                        jobj_num(req, "n_predict", -1.0)));
@@ -2392,17 +2402,45 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     if (max_toks <= 0 || max_toks > room) max_toks = room;
     if (max_toks < 1) max_toks = 1;
 
-    gp->max_tokens       = max_toks;
-    gp->temperature      = (float) jobj_num(req, "temperature", 0.0);
-    gp->top_k            = (int) jobj_num(req, "top_k", 20.0);
-    gp->top_p            = (float) jobj_num(req, "top_p", 0.95);
-    gp->min_p            = (float) jobj_num(req, "min_p", 0.0);
-    gp->seed             = (uint64_t) jobj_num(req, "seed", (double) (1000003ULL + srv->req_seq));
-    gp->enable_ngram     = srv->enable_ngram;
-    gp->enable_mtp       = srv->enable_mtp && srv->mtp_ready;
-    gp->mtp_draft_max    = srv->mtp_draft_max;
-    gp->use_prefix_cache = jobj_bool(req, "cache_prompt", 1);
-    gp->ngram            = srv->ngram_cfg;
+    /* Mode-aware defaults when client omits `temperature` (prevents accidental greedy lock-in
+     * on `pi` / OpenAI SDKs, while keeping explicit `"temperature": 0` 100% deterministic). */
+    const jval *temp_val = jobj_get(req, "temperature");
+    const int explicit_zero_temp = (temp_val && temp_val->type == J_NUM && temp_val->nval <= 0.0);
+    const float mode_temp = (srv->default_temp >= 0.0f)
+                          ? srv->default_temp
+                          : (starts_in_think ? 0.6f : 0.7f);
+    const float mode_top_p = starts_in_think ? 0.95f : 0.80f;
+    const float mode_pres  = explicit_zero_temp ? 0.0f
+                           : ((srv->default_presence_pen >= 0.0f)
+                              ? srv->default_presence_pen
+                              : (starts_in_think ? 0.4f : 1.5f));
+    const float mode_dry   = explicit_zero_temp ? 0.0f : srv->default_dry_mult;
+
+    gp->max_tokens         = max_toks;
+    gp->temperature        = (float) jobj_num(req, "temperature", (double) mode_temp);
+    gp->top_k              = (int) jobj_num(req, "top_k", 20.0);
+    gp->top_p              = (float) jobj_num(req, "top_p", (double) mode_top_p);
+    gp->min_p              = (float) jobj_num(req, "min_p", 0.0);
+    gp->repeat_penalty     = (float) jobj_num(req, "repeat_penalty",
+                                              jobj_num(req, "repetition_penalty", 1.0));
+    gp->frequency_penalty  = (float) jobj_num(req, "frequency_penalty", 0.0);
+    gp->presence_penalty   = (float) jobj_num(req, "presence_penalty", (double) mode_pres);
+    gp->penalty_last_n     = (int) jobj_num(req, "repeat_last_n",
+                                            jobj_num(req, "penalty_last_n", 64.0));
+    gp->dry_multiplier     = (float) jobj_num(req, "dry_multiplier", (double) mode_dry);
+    gp->dry_base           = (float) jobj_num(req, "dry_base", 1.75);
+    gp->dry_allowed_length = (int) jobj_num(req, "dry_allowed_length", 2.0);
+    gp->dry_penalty_last_n = (int) jobj_num(req, "dry_penalty_last_n", 256.0);
+    gp->think_loop_break   = jobj_bool(req, "think_loop_break", is_chat ? srv->think_loop_break : 0);
+    gp->think_start_id     = srv->sp.id_think_start;
+    gp->think_end_id       = srv->sp.id_think_end;
+    gp->starts_in_think    = is_chat ? starts_in_think : 0;
+    gp->seed               = (uint64_t) jobj_num(req, "seed", (double) (1000003ULL + srv->req_seq));
+    gp->enable_ngram       = srv->enable_ngram;
+    gp->enable_mtp         = srv->enable_mtp && srv->mtp_ready;
+    gp->mtp_draft_max      = srv->mtp_draft_max;
+    gp->use_prefix_cache   = jobj_bool(req, "cache_prompt", 1);
+    gp->ngram              = srv->ngram_cfg;
 
     /* `vllm#75697` reasoning_reuse + tool_call_end_token_ids protocol support */
     const char *rreuse = jobj_str(req, "reasoning_reuse");
@@ -2502,7 +2540,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
 
     qwen4_generate_params gp;
     srv->req_seq++;
-    fill_sampling_params(srv, req, prompt_tv.len, &gp);
+    fill_sampling_params(srv, req, prompt_tv.len, is_chat, starts_in_think, &gp);
     if (gp.reasoning_reuse == QWEN4_REASONING_REUSE_AUTO && is_chat) {
         gp.reasoning_reuse = inferred_reuse;
     }
@@ -2767,9 +2805,9 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         "\"temperature\":0.6,\"dynatemp_range\":0.0,\"dynatemp_exponent\":1.0,"
         "\"top_k\":20,\"top_p\":0.95,\"min_p\":0.0,\"top_n_sigma\":-1.0,"
         "\"xtc_probability\":0.0,\"xtc_threshold\":0.1,\"typ_p\":1.0,\"typical_p\":1.0,"
-        "\"repeat_last_n\":64,\"repeat_penalty\":1.0,\"presence_penalty\":0.0,"
-        "\"frequency_penalty\":0.0,\"dry_multiplier\":0.0,\"dry_base\":1.75,"
-        "\"dry_allowed_length\":2,\"dry_penalty_last_n\":64,"
+        "\"repeat_last_n\":64,\"repeat_penalty\":1.0,\"presence_penalty\":0.4,"
+        "\"frequency_penalty\":0.0,\"dry_multiplier\":%.2f,\"dry_base\":1.75,"
+        "\"dry_allowed_length\":2,\"dry_penalty_last_n\":256,"
         "\"dry_sequence_breakers\":[\"\\n\",\":\",\"\\\"\",\"*\"],"
         "\"mirostat\":0,\"mirostat_tau\":5.0,\"mirostat_eta\":0.1,"
         "\"stop\":[],\"n_keep\":0,\"n_discard\":0,\"ignore_eos\":false,\"stream\":true,"
@@ -2785,6 +2823,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         srv->session.capacity,
         spec_on ? "true" : "false",
         srv->is_processing ? "true" : "false",
+        (double) srv->default_dry_mult,
         spec_max);
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_append_str(&b, ",\"model_ftype\":\"Q2_K - Medium\",\"model_path\":");
@@ -3606,6 +3645,10 @@ int main(int argc, char **argv) {
     int ngram_adaptive = 1;
     int ngram_rank = 1;
     int mtp_draft_max = 2;
+    float default_temp = -1.0f;
+    float default_presence_pen = -1.0f;
+    float default_dry_mult = 0.8f;
+    int think_loop_break = 1;
     const char *paths[3] = {NULL, NULL, NULL};
     int npaths = 0;
 
@@ -3655,6 +3698,14 @@ int main(int argc, char **argv) {
             ngram_rank = 0;
         } else if (strcmp(argv[i], "--mtp-draft-max") == 0 && i + 1 < argc) {
             mtp_draft_max = atoi(argv[++i]);
+        } else if ((strcmp(argv[i], "--default-temp") == 0 || strcmp(argv[i], "--temp") == 0) && i + 1 < argc) {
+            default_temp = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
+            default_presence_pen = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--dry-multiplier") == 0 && i + 1 < argc) {
+            default_dry_mult = strtof(argv[++i], NULL);
+        } else if (strcmp(argv[i], "--no-think-loop-break") == 0) {
+            think_loop_break = 0;
         } else if ((strcmp(argv[i], "--ctx-size") == 0 || strcmp(argv[i], "-c") == 0) && i + 1 < argc) {
             setenv("QWEN4_CTX_SIZE", argv[++i], 1);
         } else if (strcmp(argv[i], "--npu") == 0) {
@@ -3673,6 +3724,7 @@ int main(int argc, char **argv) {
                    "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                    "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
                    "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--warmup-file <file>]\n"
+                   "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                    "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                    "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
                    "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
@@ -3697,6 +3749,7 @@ int main(int argc, char **argv) {
                 "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                 "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
                 "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--warmup-file <file>]\n"
+                "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                 "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                 "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
                 "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
@@ -3720,6 +3773,10 @@ int main(int argc, char **argv) {
     srv->enable_ngram       = 1;
     srv->enable_mtp         = (mtp_model && mtp_model[0]) ? 1 : 0;
     srv->mtp_draft_max      = mtp_draft_max;
+    srv->default_temp       = default_temp;
+    srv->default_presence_pen = default_presence_pen;
+    srv->default_dry_mult   = default_dry_mult >= 0.0f ? default_dry_mult : 0.0f;
+    srv->think_loop_break   = think_loop_break;
     qwen4_ngram_config_default(&srv->ngram_cfg);
     srv->ngram_cfg.size_ngram = (uint16_t) ngram_n;
     srv->ngram_cfg.size_mgram = (uint16_t) ngram_m;

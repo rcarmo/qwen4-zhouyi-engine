@@ -1000,6 +1000,69 @@ static int test_e2_e3_ngram_and_adaptive(void) {
                     "clearing IMRoPE at image start restores 0 delta");
         qwen4_attention_state_free(ast);
     }
+
+    /* Anti-loop mitigations: dual EOS, repeat/frequency/presence, DRY, and <think> circuit-breaker */
+    {
+        qwen4_generate_params gp;
+        qwen4_generate_params_default(&gp, 248046);
+        ASSERT_TRUE(gp.eos_id == 248046 && gp.eos_id_alt == 248044,
+                    "default params pair <|im_end|> (248046) with <|endoftext|> (248044)");
+        ASSERT_TRUE(qwen4_params_has_penalties(&gp) == 0,
+                    "default params keep zero penalties for fast greedy path");
+
+        float logits[128];
+        for (int i = 0; i < 128; i++) logits[i] = 4.0f;
+        logits[12] = -2.0f;
+        gp.repeat_penalty = 2.0f;
+        gp.presence_penalty = 1.5f;
+        gp.frequency_penalty = 0.25f;
+        gp.penalty_last_n = 16;
+        gp.eos_id = 90;
+        gp.eos_id_alt = 91;
+        gp.think_end_id = 92;
+        gp.tool_call_end_ids[0] = 93;
+        gp.n_tool_call_end_ids = 1;
+        gp.dry_multiplier = 0.8f;
+        gp.dry_base = 1.75f;
+        gp.dry_allowed_length = 2;
+        gp.dry_penalty_last_n = 64;
+        ASSERT_TRUE(qwen4_params_has_penalties(&gp) == 1, "active penalties detected");
+
+        /* History: [10, 20, 30, 40, 12, 90, 91, 92, 93, 10, 20, 30] -> suffix [10,20,30] (len=3) precedes 40! */
+        const int hist[12] = { 10, 20, 30, 40, 12, 90, 91, 92, 93, 10, 20, 30 };
+        qwen4_apply_sampling_penalties(logits, 128, hist, 12, &gp);
+        /* Token 90..93 are protected exit tokens -> untouched at 4.0f */
+        ASSERT_TRUE(logits[90] == 4.0f && logits[91] == 4.0f &&
+                    logits[92] == 4.0f && logits[93] == 4.0f,
+                    "EOS, </think>, and </tool_call> are never suppressed by penalties or DRY");
+        /* Token 12 appeared once with negative logit -2.0: (-2.0 * 2.0) - (0.25 + 1.5) = -5.75 */
+        ASSERT_TRUE(fabsf(logits[12] - (-5.75f)) < 1e-5f,
+                    "negative logit multiplied by repeat_penalty then subtracted by freq+pres");
+        /* Token 40 appeared once (4.0 / 2.0 - 1.75 = 0.25) AND follows len=3 DRY match (-0.8 * 1.75^1 = -1.40) -> -1.15 */
+        ASSERT_TRUE(fabsf(logits[40] - (-1.15f)) < 1e-5f,
+                    "DRY exponential tail penalty subtracts mult * base^(L - allowed)");
+
+        int non_loop[80];
+        for (int i = 0; i < 80; i++) non_loop[i] = i * 3 + 1;
+        ASSERT_TRUE(qwen4_detect_token_loop(non_loop, 80) == 0,
+                    "distinct reasoning trace does not trigger loop detector");
+
+        int exact_cycle[30];
+        for (int r = 0; r < 3; r++)
+            for (int k = 0; k < 10; k++) exact_cycle[r * 10 + k] = 100 + k;
+        ASSERT_TRUE(qwen4_detect_token_loop(exact_cycle, 30) == 1,
+                    "3x 10-token exact phrase cycle triggers <think> circuit-breaker");
+
+        int churn_seq[80];
+        for (int i = 0; i < 80; i++) churn_seq[i] = 500 + i;
+        const int anchor[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        memcpy(churn_seq +  4, anchor, sizeof(anchor));
+        memcpy(churn_seq + 22, anchor, sizeof(anchor));
+        memcpy(churn_seq + 47, anchor, sizeof(anchor));
+        memcpy(churn_seq + 72, anchor, sizeof(anchor));
+        ASSERT_TRUE(qwen4_detect_token_loop(churn_seq, 80) == 1,
+                    "4x non-contiguous 8-gram tool-intention churn triggers <think> circuit-breaker");
+    }
     return 0;
 }
 

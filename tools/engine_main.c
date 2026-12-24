@@ -87,6 +87,16 @@ typedef struct {
     int         ngram_rank;
     int         mtp_draft_max;
     int         repeat_warm;
+    float       temperature;
+    int         top_k;
+    float       top_p;
+    float       min_p;
+    float       repeat_penalty;
+    float       frequency_penalty;
+    float       presence_penalty;
+    float       dry_multiplier;
+    int         think_loop_break;
+    uint64_t    seed;
 } cli_spec_opts;
 
 static int generate_speculative(const char *prompt, int max_tokens,
@@ -332,6 +342,18 @@ static int generate_speculative(const char *prompt, int max_tokens,
     qwen4_generate_params gparams;
     qwen4_generate_params_default(&gparams, tokenizer.eos_id);
     gparams.max_tokens        = max_tokens;
+    gparams.temperature       = sopts->temperature;
+    gparams.top_k             = sopts->top_k;
+    gparams.top_p             = sopts->top_p;
+    gparams.min_p             = sopts->min_p;
+    gparams.repeat_penalty    = sopts->repeat_penalty;
+    gparams.frequency_penalty = sopts->frequency_penalty;
+    gparams.presence_penalty  = sopts->presence_penalty;
+    gparams.dry_multiplier    = sopts->dry_multiplier;
+    gparams.think_loop_break  = sopts->think_loop_break;
+    gparams.think_start_id    = tokenizer_lookup(&tokenizer, (const uint8_t *) "<think>", 7);
+    gparams.think_end_id      = tokenizer_lookup(&tokenizer, (const uint8_t *) "</think>", 8);
+    if (sopts->seed != 0) gparams.seed = sopts->seed;
     gparams.enable_ngram      = want_ngram;
     gparams.enable_mtp        = want_mtp && mtp_ok;
     gparams.mtp_draft_max     = sopts->mtp_draft_max;
@@ -622,14 +644,24 @@ int main(int argc, char **argv) {
     int max_tokens = 16;
     int use_spec_cli = 0;
     cli_spec_opts sopts = {
-        .mtp_model      = NULL,
-        .spec_type      = NULL,
-        .ngram_n        = 6,
-        .ngram_m        = 127,
-        .ngram_adaptive = 1,
-        .ngram_rank     = 1,
-        .mtp_draft_max  = 2,
-        .repeat_warm    = 0,
+        .mtp_model         = NULL,
+        .spec_type         = NULL,
+        .ngram_n           = 6,
+        .ngram_m           = 127,
+        .ngram_adaptive    = 1,
+        .ngram_rank        = 1,
+        .mtp_draft_max     = 2,
+        .repeat_warm       = 0,
+        .temperature       = 0.0f,
+        .top_k             = 20,
+        .top_p             = 0.95f,
+        .min_p             = 0.0f,
+        .repeat_penalty    = 1.0f,
+        .frequency_penalty = 0.0f,
+        .presence_penalty  = 0.0f,
+        .dry_multiplier    = 0.0f,
+        .think_loop_break  = 0,
+        .seed              = 0,
     };
     const char *paths[GGUF_MAX_SHARDS] = {0};
     int npaths = 0;
@@ -676,6 +708,36 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--repeat-warm") == 0 && i + 1 < argc) {
             sopts.repeat_warm = atoi(argv[++i]);
             use_spec_cli = 1;
+        } else if ((strcmp(argv[i], "--temp") == 0 || strcmp(argv[i], "--temperature") == 0) && i + 1 < argc) {
+            sopts.temperature = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            sopts.top_k = atoi(argv[++i]);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            sopts.top_p = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) {
+            sopts.min_p = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--repeat-penalty") == 0 && i + 1 < argc) {
+            sopts.repeat_penalty = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) {
+            sopts.frequency_penalty = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
+            sopts.presence_penalty = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--dry-multiplier") == 0 && i + 1 < argc) {
+            sopts.dry_multiplier = strtof(argv[++i], NULL);
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--think-loop-break") == 0) {
+            sopts.think_loop_break = 1;
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            sopts.seed = (uint64_t) strtoull(argv[++i], NULL, 10);
+            use_spec_cli = 1;
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
         } else if (strcmp(argv[i], "--xe") == 0) {
@@ -693,6 +755,7 @@ int main(int argc, char **argv) {
                    "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
                    "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
                    "     [--mmproj <mmproj.gguf>] [--image <img.jpg>] [--compact-mmproj]\n"
+                   "     [--temp F] [--top-k N] [--top-p F] [--presence-penalty F] [--dry-multiplier F]\n"
                    "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
                    "     [--ngram-n N] [--ngram-m M] [--no-ngram-adaptive] [--no-ngram-rank]\n"
                    "     <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",

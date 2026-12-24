@@ -158,18 +158,31 @@ void   qwen4_ngram_observe(const qwen4_ngram_config *cfg,
 typedef struct {
     int      max_tokens;
     int      eos_id;
+    int      eos_id_alt;        /* secondary EOS (e.g. 248044 <|endoftext|>), -1 if unused */
     int      stop_on_eos;
-    float    temperature;      /* <= 0.0f -> exact greedy argmax */
-    int      top_k;            /* <= 0 -> disabled */
-    float    top_p;            /* >= 1.0f or <= 0.0f -> disabled */
-    float    min_p;            /* <= 0.0f -> disabled */
+    float    temperature;       /* <= 0.0f -> greedy argmax (after penalties when active) */
+    int      top_k;             /* <= 0 -> disabled */
+    float    top_p;             /* >= 1.0f or <= 0.0f -> disabled */
+    float    min_p;             /* <= 0.0f -> disabled */
+    float    repeat_penalty;    /* 1.0f -> disabled (>1 penalises repeated tokens multiplicatively) */
+    float    frequency_penalty; /* 0.0f -> disabled (subtracts frequency_penalty * count) */
+    float    presence_penalty;  /* 0.0f -> disabled (subtracts presence_penalty if count > 0) */
+    int      penalty_last_n;    /* window for repeat/frequency/presence penalties (default 64) */
+    float    dry_multiplier;    /* 0.0f -> disabled (subtracts dry_multiplier * dry_base^(L - allowed)) */
+    float    dry_base;          /* default 1.75f */
+    int      dry_allowed_length;/* default 2 */
+    int      dry_penalty_last_n;/* default 256 */
+    int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
+    int      think_start_id;    /* <think> token ID (248068) or -1 */
+    int      think_end_id;      /* </think> token ID (248069) or -1 */
+    int      starts_in_think;   /* 1 when prompt ends inside an open <think> block */
     uint64_t seed;
 
-    int      enable_ngram;     /* 1: try ranked/adaptive n-gram drafter first */
-    int      enable_mtp;       /* 1: fall back to MTP drafter when ready */
-    int      mtp_draft_max;    /* default 2 (confidence-gated 2-step MTP2) */
-    float    mtp_p_min;        /* default 0.0f */
-    int      use_prefix_cache; /* 1: reuse QSA KV + GDN/PLE checkpoints across calls */
+    int      enable_ngram;      /* 1: try ranked/adaptive n-gram drafter first */
+    int      enable_mtp;        /* 1: fall back to MTP drafter when ready */
+    int      mtp_draft_max;     /* default 2 (confidence-gated 2-step MTP2) */
+    float    mtp_p_min;         /* default 0.0f */
+    int      use_prefix_cache;  /* 1: reuse QSA KV + GDN/PLE checkpoints across calls */
     qwen4_reasoning_reuse reasoning_reuse;
     int      tool_call_end_ids[4];
     int      n_tool_call_end_ids; /* -1: forced tool call (always tool call), 0: no tools, >0: end markers */
@@ -198,6 +211,7 @@ typedef struct {
     uint64_t mtp_accepted;
     uint64_t zero_replay_rejects;
     uint64_t tail_replays;
+    uint64_t think_loop_breaks;
     uint64_t engram_hits_delta;
     uint64_t engram_misses_delta;
     uint64_t npu_dense_jobs_delta;
@@ -268,6 +282,11 @@ typedef struct {
 } qwen4_session;
 
 void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id);
+int  qwen4_params_has_penalties(const qwen4_generate_params *params);
+void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
+                                    const int *history, size_t n_history,
+                                    const qwen4_generate_params *params);
+int  qwen4_detect_token_loop(const int *tokens, size_t n_tokens);
 int  qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_ctx *mtp);
 void qwen4_session_reset(qwen4_session *sess);
 void qwen4_session_cleanup(qwen4_session *sess);
