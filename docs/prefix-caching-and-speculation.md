@@ -59,3 +59,24 @@ Adapted from [`vllm-project/vllm#75697`](https://github.com/vllm-project/vllm/pu
    - `DFlash2` (`395M` dense parameters, `412 MiB` `Q8_0` + `244 MiB` selector across 5 GQA+conv layers tapping blocks `[19, 23, 27, 31, 35]`) verifies `T = 8` parallel tokens per step.
    - On a 256-expert Top-8 MoE over `43 GB/s` LPDDR5, each extra verify row activates ~5–6 distinct experts/layer (`+25.8 ms/row`: measured `T = 1` `87.7 ms`, `T = 2` `113.7 ms`, `T = 3` `139.4 ms`, `T = 7` `264.9 ms`, `T = 8` $\approx$ `292 ms`).
    - Even assuming RadixArk's unpublished `sglang-day0-qwen4` tap and GB300 acceptance lengths (`AL = 3.01` MT-Bench, `4.66` pooled), `T = 8` (`~310 ms`/step) yields `9.7–15.0 tok/s` vs **`15.07–17.80 tok/s`** for `MTP2` + Ranked N-Gram, while reading `6x` more drafter body weights (`412 MiB` vs `68 MiB`) and losing `blk.40`'s terminal-layer `16 MiB` KV-only prefill shortcut.
+
+---
+
+## 5. Anti-Loop Sampling, Exponential DRY & `<think>` Circuit-Breaker (`src/speculative.{h,c}`)
+
+`Qwen4-35B-A3B` combines 30 fixed-state Gated Delta-Net recurrent layers with 4-token key-pooled QSA (`QwenLM/Qwen4#23`). On the `ggml-org` `Q2_K` build (uniform 2-bit `ffn_gate_exps`/`ffn_up_exps` and uncalibrated `IQ4_NL` PLE), unpenalised greedy decoding or short repeated `<think>` intentions (`"Let me write the tool call."`, `"OK. Here goes."`) can lock into periodic cycles or suppress `</think>` (`248069`).
+
+`qwen4_session_generate_multimodal()` and `engine_server` prevent and break repetition loops with zero impact on `check-shards` greedy parity:
+
+1. **Dual EOS Termination (`[248046, 248044]`):** Matches upstream `generation_config.json` by stopping immediately on either `<|im_end|>` (`248046`) or `<|endoftext|>` (`248044`).
+2. **Protected Structural Exit Tokens (`is_protected_exit_tok`):** `eos_id`, `eos_id_alt`, `</think>` (`248069`), and `</tool_call>` (`248059`) are exempt from `repeat_penalty`, `frequency_penalty`, `presence_penalty`, and `DRY` so multi-turn histories containing previous `</think>` or `</tool_call>` tags never penalise terminating the active thought or tool block.
+3. **OpenAI / `llama.cpp` Window Penalties + Exponential DRY (`qwen4_apply_sampling_penalties`):**
+   - Applies `repeat_penalty` (`v <= 0 ? v * rep : v / rep`), `frequency_penalty`, and `presence_penalty` over `penalty_last_n` (default `64`).
+   - Scans `dry_penalty_last_n` (default `256`) for trailing suffix matches of length `L >= dry_allowed_length` (default `2`) and subtracts `dry_multiplier * dry_base^(L - allowed)` (`dry_base = 1.75`) from any token that previously extended that suffix.
+   - When `dry_multiplier > 0` and the trailing bigram already repeats in `dry_penalty_last_n`, suppresses copy-based N-Gram drafting for that step so neural `MTP2` proposes non-repeating continuations instead of copying up to 127 loop tokens.
+4. **Mode-Aware Server Defaults vs Explicit `temperature: 0` (`fill_sampling_params`):**
+   - Omitted `temperature` defaults to `temperature = 0.6, top_p = 0.95, top_k = 20, presence_penalty = 0.4, dry_multiplier = 0.8` when thinking is active, and `temperature = 0.7, top_p = 0.80, top_k = 20, presence_penalty = 1.5, dry_multiplier = 0.8` when thinking is `off` (configurable via `--default-temp`, `--presence-penalty`, `--dry-multiplier`).
+   - Explicit `"temperature": 0` without penalty parameters keeps `fast_greedy = 1` (`forward_pass_run_greedy_ex` + `tree2`) with zero logit-buffer overhead.
+5. **Automatic `<think>` Loop Circuit-Breaker (`qwen4_detect_token_loop`):**
+   - Enabled by default on chat turns (`think_loop_break = 1`, disable via `--no-think-loop-break` or `"think_loop_break": false`).
+   - Detects both exact `3x` phrase cycles (`P in [8..96]`, or `4x` for `P in [2..7]` with `P * reps >= 24`) and `4x` non-contiguous 8-gram tool-intention churn inside `<think>...</think>`, then injects `</think>` (`248069`) on the next step (`forced_end_think = 1`) so generation transitions cleanly into `<tool_call>` or the final answer.
