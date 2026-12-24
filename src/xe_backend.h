@@ -24,6 +24,7 @@ int qwen4_xe_setup_moe_arena(const uint8_t *src_gate, size_t gate_bytes,
                              const uint8_t **out_gate, const uint8_t **out_up, const uint8_t **out_down);
 int qwen4_xe_setup_dense_spans(size_t count, const uint8_t *const *srcs,
                                const size_t *span_bytes, const uint8_t **outs);
+void qwen4_xe_release_arena_containing(const void *ptr);
 void qwen4_xe_release_moe_arenas(void);
 
 /* Batched Q8_0 GEMM [m, n, k] on Iris Xe with optional overlapped CPU callback. */

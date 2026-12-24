@@ -3,6 +3,9 @@
 #endif
 #include "vision.h"
 #include "quant.h"
+#if defined(QWEN4_HAVE_XE)
+#include "xe_backend.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -68,29 +71,41 @@ static inline __m256 vis_exp256_ps(__m256 x) {
     y = _mm256_mul_ps(y, _mm256_castsi256_ps(_mm256_slli_epi32(emm0, 23)));
     return _mm256_andnot_ps(_mm256_cmp_ps(orig, x_lo, _CMP_LT_OQ), y);
 }
+
+static inline float hsum256_ps(__m256 v) {
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    h = _mm_hadd_ps(h, h);
+    h = _mm_hadd_ps(h, h);
+    return _mm_cvtss_f32(h);
+}
 #endif
 
 static void gelu_tanh_inplace(float *buf, size_t n) {
+    const size_t n_blk = (n + 255u) / 256u;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n >= 4096u)
+#pragma omp parallel if (!omp_in_parallel() && n >= 4096u)
 #endif
-    for (size_t blk = 0; blk < (n + 255u) / 256u; blk++) {
-        size_t i = blk * 256u;
-        size_t end = (i + 256u <= n) ? (i + 256u) : n;
+    {
+        size_t b_beg = 0, b_end = n_blk;
+#ifdef _OPENMP
+        qwen4_omp_range(n_blk, omp_get_thread_num(), omp_get_num_threads(), &b_beg, &b_end);
+#endif
+        for (size_t blk = b_beg; blk < b_end; blk++) {
+            size_t i = blk * 256u;
+            size_t end = (i + 256u <= n) ? (i + 256u) : n;
 #if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
-        const __m256 vc_a  = _mm256_set1_ps(0.044715f);
-        const __m256 vs2p2 = _mm256_set1_ps(-1.59576912160573071176f); /* -2 * sqrt(2/pi) */
-        const __m256 vone  = _mm256_set1_ps(1.0f);
-        for (; i + 8u <= end; i += 8u) {
-            __m256 vx = _mm256_loadu_ps(buf + i);
-            __m256 x2 = _mm256_mul_ps(vx, vx);
-            __m256 u2 = _mm256_mul_ps(vs2p2, _mm256_mul_ps(vx, _mm256_fmadd_ps(vc_a, x2, vone)));
-            /* 0.5 * x * (1 + tanh(u)) == x / (1 + exp(-2*u)) */
-            __m256 g  = _mm256_div_ps(vx, _mm256_add_ps(vone, vis_exp256_ps(u2)));
-            _mm256_storeu_ps(buf + i, g);
-        }
+            const __m256 vc_a  = _mm256_set1_ps(0.044715f);
+            const __m256 vs2p2 = _mm256_set1_ps(-1.59576912160573071176f);
+            const __m256 vone  = _mm256_set1_ps(1.0f);
+            for (; i + 8u <= end; i += 8u) {
+                __m256 vx = _mm256_loadu_ps(buf + i);
+                __m256 x2 = _mm256_mul_ps(vx, vx);
+                __m256 u2 = _mm256_mul_ps(vs2p2, _mm256_mul_ps(vx, _mm256_fmadd_ps(vc_a, x2, vone)));
+                _mm256_storeu_ps(buf + i, _mm256_div_ps(vx, _mm256_add_ps(vone, vis_exp256_ps(u2))));
+            }
 #endif
-        for (; i < end; i++) buf[i] = gelu_tanh_f32(buf[i]);
+            for (; i < end; i++) buf[i] = gelu_tanh_f32(buf[i]);
+        }
     }
 }
 
@@ -100,26 +115,117 @@ static void layernorm_rows(const float *src, float *dst,
     if (dim == 0) return;
     const float inv_dim = 1.0f / (float) dim;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 8u)
+#pragma omp parallel if (!omp_in_parallel() && n_rows >= 8u)
 #endif
-    for (size_t r = 0; r < n_rows; r++) {
-        const float *x = src + r * dim;
-        float *y = dst + r * dim;
-        double mean = 0.0;
-        for (size_t i = 0; i < dim; i++) mean += (double) x[i];
-        mean *= (double) inv_dim;
-        double var = 0.0;
-        for (size_t i = 0; i < dim; i++) {
-            double d = (double) x[i] - mean;
-            var += d * d;
+    {
+        size_t r_beg = 0, r_end = n_rows;
+#ifdef _OPENMP
+        qwen4_omp_range(n_rows, omp_get_thread_num(), omp_get_num_threads(), &r_beg, &r_end);
+#endif
+        for (size_t r = r_beg; r < r_end; r++) {
+            const float *x = src + r * dim;
+            float *y = dst + r * dim;
+            double mean = 0.0;
+            for (size_t i = 0; i < dim; i++) mean += (double) x[i];
+            mean *= (double) inv_dim;
+            double var = 0.0;
+            for (size_t i = 0; i < dim; i++) {
+                double d = (double) x[i] - mean;
+                var += d * d;
+            }
+            float inv_std = 1.0f / sqrtf((float)(var * (double) inv_dim) + eps);
+            float mf = (float) mean;
+            for (size_t i = 0; i < dim; i++) {
+                float v = (x[i] - mf) * inv_std;
+                if (w) v *= w[i];
+                if (b) v += b[i];
+                y[i] = v;
+            }
         }
-        float inv_std = 1.0f / sqrtf((float)(var * (double) inv_dim) + eps);
-        float mf = (float) mean;
-        for (size_t i = 0; i < dim; i++) {
-            float v = (x[i] - mf) * inv_std;
-            if (w) v *= w[i];
-            if (b) v += b[i];
-            y[i] = v;
+    }
+}
+
+/* Fused single-pass LayerNorm + immediate L1 Q8_0 quantisation (saves full DRAM write+read). */
+static void layernorm_to_q8_rows(const float *src, const float *w, const float *b,
+                                 uint8_t *dst_q8, size_t n_rows, size_t dim, float eps) {
+    const float inv_dim = 1.0f / (float) dim;
+    const size_t q8_row = (dim / 32u) * 34u;
+#ifdef _OPENMP
+#pragma omp parallel if (!omp_in_parallel() && n_rows >= 4u)
+#endif
+    {
+        size_t r_beg = 0, r_end = n_rows;
+#ifdef _OPENMP
+        qwen4_omp_range(n_rows, omp_get_thread_num(), omp_get_num_threads(), &r_beg, &r_end);
+#endif
+        float row_l1[4608];
+        for (size_t r = r_beg; r < r_end; r++) {
+            const float *x = src + r * dim;
+            double mean = 0.0;
+            for (size_t i = 0; i < dim; i++) mean += (double) x[i];
+            mean *= (double) inv_dim;
+            double var = 0.0;
+            for (size_t i = 0; i < dim; i++) {
+                double d = (double) x[i] - mean;
+                var += d * d;
+            }
+            float inv_std = 1.0f / sqrtf((float)(var * (double) inv_dim) + eps);
+            float mf = (float) mean;
+            for (size_t i = 0; i < dim; i++) {
+                row_l1[i] = (x[i] - mf) * inv_std * w[i] + b[i];
+            }
+            q8_0_quant_row(row_l1, dst_q8 + r * q8_row, dim);
+        }
+    }
+}
+
+/* Fused Bias + AVX2 GELU + optional zero-pad + L1 Q8_0 quantisation in a single pass. */
+static void bias_gelu_to_q8_padded_rows(const float *src, const float *bias,
+                                        uint8_t *dst_q8, size_t n_rows,
+                                        size_t k_src, size_t k_pad) {
+    const size_t q8_row = (k_pad / 32u) * 34u;
+#ifdef _OPENMP
+#pragma omp parallel if (!omp_in_parallel() && n_rows >= 4u)
+#endif
+    {
+        size_t r_beg = 0, r_end = n_rows;
+#ifdef _OPENMP
+        qwen4_omp_range(n_rows, omp_get_thread_num(), omp_get_num_threads(), &r_beg, &r_end);
+#endif
+        float row_l1[4608];
+        for (size_t r = r_beg; r < r_end; r++) {
+            const float *x = src + r * k_src;
+            size_t i = 0;
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
+            const __m256 vc_a  = _mm256_set1_ps(0.044715f);
+            const __m256 vs2p2 = _mm256_set1_ps(-1.59576912160573071176f);
+            const __m256 vone  = _mm256_set1_ps(1.0f);
+            for (; i + 8u <= k_src; i += 8u) {
+                __m256 vx = _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(bias + i));
+                __m256 x2 = _mm256_mul_ps(vx, vx);
+                __m256 u2 = _mm256_mul_ps(vs2p2, _mm256_mul_ps(vx, _mm256_fmadd_ps(vc_a, x2, vone)));
+                _mm256_storeu_ps(row_l1 + i, _mm256_div_ps(vx, _mm256_add_ps(vone, vis_exp256_ps(u2))));
+            }
+#endif
+            for (; i < k_src; i++) row_l1[i] = gelu_tanh_f32(x[i] + bias[i]);
+            for (; i < k_pad; i++) row_l1[i] = 0.0f;
+            q8_0_quant_row(row_l1, dst_q8 + r * q8_row, k_pad);
+        }
+    }
+}
+
+static void quant_f32_to_q8_rows(const float *src, uint8_t *dst_q8, size_t n_rows, size_t dim) {
+    const size_t q8_row = (dim / 32u) * 34u;
+#ifdef _OPENMP
+#pragma omp parallel if (!omp_in_parallel() && n_rows >= 8u)
+#endif
+    {
+        size_t r_beg = 0, r_end = n_rows;
+#ifdef _OPENMP
+        qwen4_omp_range(n_rows, omp_get_thread_num(), omp_get_num_threads(), &r_beg, &r_end);
+#endif
+        for (size_t r = r_beg; r < r_end; r++) {
+            q8_0_quant_row(src + r * dim, dst_q8 + r * q8_row, dim);
         }
     }
 }
@@ -127,16 +233,87 @@ static void layernorm_rows(const float *src, float *dst,
 static void add_bias_rows(float *mat, const float *bias, size_t n_rows, size_t dim) {
     if (!bias) return;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 16u)
+#pragma omp parallel if (!omp_in_parallel() && n_rows >= 8u)
 #endif
-    for (size_t r = 0; r < n_rows; r++) {
-        float *row = mat + r * dim;
-        for (size_t i = 0; i < dim; i++) row[i] += bias[i];
+    {
+        size_t r_beg = 0, r_end = n_rows;
+#ifdef _OPENMP
+        qwen4_omp_range(n_rows, omp_get_thread_num(), omp_get_num_threads(), &r_beg, &r_end);
+#endif
+        for (size_t r = r_beg; r < r_end; r++) {
+            float *row = mat + r * dim;
+            for (size_t i = 0; i < dim; i++) row[i] += bias[i];
+        }
     }
 }
 
-static int vis_linear(const float *A, const void *B, uint32_t w_type, size_t k_pad,
-                      const float *bias, float *C, size_t M, size_t N, size_t K) {
+static void add_bias_residual_rows(float *hidden, const float *cur, const float *bias,
+                                   size_t n_rows, size_t dim) {
+#ifdef _OPENMP
+#pragma omp parallel if (!omp_in_parallel() && n_rows >= 8u)
+#endif
+    {
+        size_t r_beg = 0, r_end = n_rows;
+#ifdef _OPENMP
+        qwen4_omp_range(n_rows, omp_get_thread_num(), omp_get_num_threads(), &r_beg, &r_end);
+#endif
+        for (size_t r = r_beg; r < r_end; r++) {
+            float *h = hidden + r * dim;
+            const float *c = cur + r * dim;
+            for (size_t i = 0; i < dim; i++) h[i] += c[i] + bias[i];
+        }
+    }
+}
+
+#if defined(QWEN4_HAVE_XE)
+typedef struct {
+    const uint8_t *aq8;
+    const uint8_t *bq8;
+    float         *c;
+    size_t         m, n_total, k, xe_n;
+} vis_xe_ncol_job;
+
+static int vis_xe_ncol_cpu_cb(void *opaque) {
+    vis_xe_ncol_job *j = (vis_xe_ncol_job *) opaque;
+    if (j->xe_n >= j->n_total) return 0;
+    const size_t q8_row = (j->k / 32u) * 34u;
+    return matmul_q8_0_prequant_cols_cpu(j->aq8, j->bq8 + j->xe_n * q8_row,
+                                         j->c + j->xe_n, j->m, j->n_total - j->xe_n,
+                                         j->n_total, j->k);
+}
+#endif
+
+/* Cooperative Iris Xe + 12-core CPU prequantised Q8_0 GEMM (reads each weight byte ONCE!). */
+static int vis_q8_prequant_gemm(const uint8_t *aq8, const uint8_t *w_q8,
+                                float *C, size_t M, size_t N, size_t K) {
+#if defined(QWEN4_HAVE_XE)
+    if (qwen4_xe_is_enabled() && M >= 64u && N >= 256u && (N & 3u) == 0u && (K & 63u) == 0u) {
+        size_t pct = 40u; /* Measured minimum (2,633 ms vs 5,688 ms baseline) on 4P+8E + Iris Xe */
+        const char *ep = getenv("QWEN4_XE_VIS_PCT");
+        if (ep && *ep) {
+            long v = strtol(ep, NULL, 10);
+            if (v >= 0 && v <= 100) pct = (size_t) v;
+        }
+        if (pct > 0u) {
+            size_t xe_n = (pct >= 100u) ? N : (((N * pct / 100u + 3u) / 4u) * 4u);
+            if (xe_n >= 64u && xe_n <= N) {
+                vis_xe_ncol_job job = {
+                    .aq8 = aq8, .bq8 = w_q8, .c = C,
+                    .m = M, .n_total = N, .k = K, .xe_n = xe_n
+                };
+                if (qwen4_xe_dense_q8_0_ncol_coop(aq8, w_q8, C, M, xe_n, N, K,
+                                                  vis_xe_ncol_cpu_cb, &job) == 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+#endif
+    return matmul_q8_0_prequant_cpu(aq8, w_q8, C, M, N, K);
+}
+
+static int vis_linear_fallback(const float *A, const void *B, uint32_t w_type, size_t k_pad,
+                               const float *bias, float *C, size_t M, size_t N, size_t K) {
     int rc;
     if (k_pad > K) {
         float *a_pad = calloc(M * k_pad, sizeof(float));
@@ -217,8 +394,25 @@ static int compact_matrix_to_qk(uint32_t dst_type, const void **io_w, uint32_t *
 
 void qwen4_vision_free(qwen4_vision_ctx *ctx) {
     if (!ctx) return;
+#if defined(QWEN4_HAVE_XE)
+    for (int i = 0; i < ctx->n_xe_arenas; i++) {
+        if (ctx->xe_arena_anchors[i]) {
+            qwen4_xe_release_arena_containing(ctx->xe_arena_anchors[i]);
+        }
+    }
+#endif
     free(ctx->patch_w_sum);
     free(ctx->owned_q2k_slab);
+    free(ctx->owned_ffn_down_q8);
+    free(ctx->ws_patch_in);
+    free(ctx->ws_hidden);
+    free(ctx->ws_cur);
+    free(ctx->ws_qkv);
+    free(ctx->ws_attn_out);
+    free(ctx->ws_ffn_buf);
+    free(ctx->ws_kv_pack);
+    free(ctx->ws_rope_cs);
+    free(ctx->ws_aq8);
     gguf_set_close(&ctx->gguf_set);
     memset(ctx, 0, sizeof(*ctx));
 }
@@ -363,7 +557,6 @@ int qwen4_vision_load(qwen4_vision_ctx *ctx, const char *mmproj_path, int compac
     }
 
     if (compact_q2k) {
-        /* compact_q2k == 2 -> Q2_K (~148 MiB); compact_q2k == 1 -> Q4_K (~254 MiB, >0.99 cosine) */
         uint32_t dt = (compact_q2k == 2) ? GGML_T_Q2_K : GGML_T_Q4_K;
         size_t per_blk = qk_padded_bytes(dt, (size_t)(3 * ctx->n_embd), (size_t) ctx->n_embd) +
                          qk_padded_bytes(dt, (size_t) ctx->n_embd, (size_t) ctx->n_embd) +
@@ -401,6 +594,124 @@ int qwen4_vision_load(qwen4_vision_ctx *ctx, const char *mmproj_path, int compac
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
         if (sh0->fd >= 0 && sh0->file_size > 0)
             (void) posix_fadvise(sh0->fd, 0, (off_t) sh0->file_size, POSIX_FADV_DONTNEED);
+#endif
+    } else {
+        /* Pad F16 `ffn_down.weight` ([4304, 1152]) to 64-aligned Q8_0 ([4352, 1152]):
+         * saves ~123 MiB RAM (>0.99998 cosine) and unlocks both 52.8 GB/s `q8_mx4_vnni`
+         * and cooperative Iris Xe `xe_q8_0.comp` execution across all 110 ViT+merger matrices! */
+        const size_t k_src = (size_t) ctx->n_ffn;             /* 4304 */
+        const size_t k_pad = (k_src + 63u) & ~63u;            /* 4352 */
+        const size_t q8_row = (k_pad / 32u) * 34u;            /* 4624 B */
+        const size_t per_blk_q8 = (size_t) ctx->n_embd * q8_row;
+        uint8_t *fd_slab = NULL;
+        if (posix_memalign((void **) &fd_slab, 64u, (size_t) ctx->n_blocks * per_blk_q8) != 0 || !fd_slab)
+            goto fail;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void) madvise(fd_slab, (size_t) ctx->n_blocks * per_blk_q8, MADV_HUGEPAGE);
+#endif
+        ctx->owned_ffn_down_q8 = fd_slab;
+        int fd_fail = 0;
+        for (int il = 0; il < ctx->n_blocks; il++) {
+            qwen4_vis_block_t *b = &ctx->blocks[il];
+            if (b->ffn_down_type == GGML_T_Q8_0 && (b->ffn_down_k_pad & 63u) == 0u) continue;
+            const size_t src_rb = ggml_weight_row_bytes(b->ffn_down_type, k_src);
+            uint8_t *dst_blk = fd_slab + (size_t) il * per_blk_q8;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:fd_fail)
+#endif
+            for (int r = 0; r < ctx->n_embd; r++) {
+                float row_f32[4608];
+                memset(row_f32, 0, k_pad * sizeof(float));
+                if (ggml_dequant_row_f32(b->ffn_down_type,
+                                         (const uint8_t *) b->ffn_down_w + (size_t) r * src_rb,
+                                         row_f32, k_src) != 0) {
+                    fd_fail = 1;
+                    continue;
+                }
+                q8_0_quant_row(row_f32, dst_blk + (size_t) r * q8_row, k_pad);
+            }
+            if (fd_fail) goto fail;
+#if defined(__linux__) && defined(MADV_DONTNEED)
+            {
+                long pg = sysconf(_SC_PAGESIZE);
+                if (pg > 0) {
+                    uintptr_t p0 = ((uintptr_t) b->ffn_down_w + (size_t) pg - 1u) & ~((size_t) pg - 1u);
+                    uintptr_t p1 = ((uintptr_t) b->ffn_down_w + (size_t) ctx->n_embd * src_rb) & ~((size_t) pg - 1u);
+                    if (p1 > p0) (void) madvise((void *) p0, p1 - p0, MADV_DONTNEED);
+                }
+            }
+#endif
+            b->ffn_down_w     = dst_blk;
+            b->ffn_down_type  = GGML_T_Q8_0;
+            b->ffn_down_k_pad = k_pad;
+        }
+
+#if defined(QWEN4_HAVE_XE)
+        /* Upload Q8_0 ViT + merger matrices into unified-RAM HOST_CACHED Iris Xe arenas
+         * (default 40% Xe / 60% 12-core CPU split; set QWEN4_XE_VIS_PCT=0 to disable). */
+        const char *evp = getenv("QWEN4_XE_VIS_PCT");
+        if (qwen4_xe_is_enabled() && (!evp || !*evp || atoi(evp) > 0)) {
+            int all_uploaded = 1;
+            for (int b0 = 0; b0 < ctx->n_blocks; b0 += 9) {
+                int b1 = (b0 + 9 <= ctx->n_blocks) ? (b0 + 9) : ctx->n_blocks;
+                const uint8_t *srcs[36];
+                size_t lens[36];
+                const uint8_t *outs[36];
+                size_t cnt = 0;
+                for (int il = b0; il < b1; il++) {
+                    qwen4_vis_block_t *b = &ctx->blocks[il];
+                    srcs[cnt] = (const uint8_t *) b->qkv_w;
+                    lens[cnt++] = (size_t)(3 * ctx->n_embd) * (b->qkv_k_pad / 32u) * 34u;
+                    srcs[cnt] = (const uint8_t *) b->out_w;
+                    lens[cnt++] = (size_t) ctx->n_embd * (b->out_k_pad / 32u) * 34u;
+                    srcs[cnt] = (const uint8_t *) b->ffn_up_w;
+                    lens[cnt++] = (size_t) ctx->n_ffn * (b->ffn_up_k_pad / 32u) * 34u;
+                    srcs[cnt] = (const uint8_t *) b->ffn_down_w;
+                    lens[cnt++] = (size_t) ctx->n_embd * (b->ffn_down_k_pad / 32u) * 34u;
+                }
+                if (qwen4_xe_setup_dense_spans(cnt, srcs, lens, outs) == 0) {
+                    ctx->xe_arena_anchors[ctx->n_xe_arenas++] = outs[0];
+                    size_t idx = 0;
+                    for (int il = b0; il < b1; il++) {
+                        qwen4_vis_block_t *b = &ctx->blocks[il];
+                        b->qkv_w      = outs[idx++];
+                        b->out_w      = outs[idx++];
+                        b->ffn_up_w   = outs[idx++];
+                        b->ffn_down_w = outs[idx++];
+                    }
+                } else {
+                    all_uploaded = 0;
+                }
+            }
+            {
+                const uint8_t *msrcs[2] = {
+                    (const uint8_t *) ctx->mm0_w,
+                    (const uint8_t *) ctx->mm2_w
+                };
+                size_t mlens[2] = {
+                    merged_dim * (ctx->mm0_k_pad / 32u) * 34u,
+                    (size_t) ctx->proj_dim * (ctx->mm2_k_pad / 32u) * 34u
+                };
+                const uint8_t *mouts[2] = { NULL, NULL };
+                if (qwen4_xe_setup_dense_spans(2u, msrcs, mlens, mouts) == 0) {
+                    ctx->xe_arena_anchors[ctx->n_xe_arenas++] = mouts[0];
+                    ctx->mm0_w = mouts[0];
+                    ctx->mm2_w = mouts[1];
+                } else {
+                    all_uploaded = 0;
+                }
+            }
+            if (all_uploaded) {
+                /* `ffn_down_w` now lives inside unified HOST_CACHED Vulkan arenas; free heap copy
+                 * and evict duplicate GGUF page cache (~575 MiB freed, leaving only ~11 MiB F32 norms/pos)! */
+                free(ctx->owned_ffn_down_q8);
+                ctx->owned_ffn_down_q8 = NULL;
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+                if (sh0->fd >= 0 && sh0->file_size > 0)
+                    (void) posix_fadvise(sh0->fd, 0, (off_t) sh0->file_size, POSIX_FADV_DONTNEED);
+#endif
+            }
+        }
 #endif
     }
 
@@ -445,7 +756,6 @@ static inline double bicubic_kernel_pillow(double x) {
     return 0.0;
 }
 
-/* Pillow-compatible separable anti-aliased bicubic RGB8 resampler (22-bit fixed point). */
 static uint8_t *resize_rgb8_pillow_bicubic(const uint8_t *src, int sw, int sh, int dw, int dh) {
     uint8_t *dst = malloc((size_t) dw * (size_t) dh * 3u);
     if (!dst) return NULL;
@@ -457,7 +767,6 @@ static uint8_t *resize_rgb8_pillow_bicubic(const uint8_t *src, int sw, int sh, i
     uint8_t *horiz = malloc((size_t) dw * (size_t) sh * 3u);
     if (!horiz) { free(dst); return NULL; }
 
-    /* Horizontal pass: sw -> dw */
     {
         double scale = (double) sw / (double) dw;
         double fscale = scale < 1.0 ? 1.0 : scale;
@@ -519,7 +828,6 @@ static uint8_t *resize_rgb8_pillow_bicubic(const uint8_t *src, int sw, int sh, i
         free(kk); free(xmin_a); free(klen_a);
     }
 
-    /* Vertical pass: sh -> dh */
     {
         double scale = (double) sh / (double) dh;
         double fscale = scale < 1.0 ? 1.0 : scale;
@@ -578,7 +886,275 @@ static uint8_t *resize_rgb8_pillow_bicubic(const uint8_t *src, int sw, int sh, i
     return dst;
 }
 
-int qwen4_vision_encode_rgb8(const qwen4_vision_ctx *ctx,
+static int vis_ensure_ws(qwen4_vision_ctx *ctx, size_t n_pos) {
+    if (n_pos <= ctx->ws_pos_cap) return 0;
+    size_t cap = ctx->ws_pos_cap ? ctx->ws_pos_cap : 1024u;
+    while (cap < n_pos) cap *= 2u;
+    const size_t n_embd = (size_t) ctx->n_embd; /* 1152 */
+    const size_t max_ff = (size_t) ctx->n_ffn > 4608u ? (size_t) ctx->n_ffn : 4608u;
+    const size_t max_q8_row = (4608u / 32u) * 34u;
+
+    float   *pi = realloc(ctx->ws_patch_in, cap * 768u * sizeof(float));
+    float   *hi = realloc(ctx->ws_hidden,   cap * n_embd * sizeof(float));
+    float   *cu = realloc(ctx->ws_cur,      cap * n_embd * sizeof(float));
+    float   *qk = realloc(ctx->ws_qkv,      cap * 3u * n_embd * sizeof(float));
+    float   *ao = realloc(ctx->ws_attn_out, cap * n_embd * sizeof(float));
+    float   *ff = realloc(ctx->ws_ffn_buf,  cap * max_ff * sizeof(float));
+    float   *kv = realloc(ctx->ws_kv_pack,  2u * cap * n_embd * sizeof(float));
+    float   *rc = realloc(ctx->ws_rope_cs,  cap * (size_t) ctx->d_head * sizeof(float));
+    uint8_t *aq = realloc(ctx->ws_aq8,      cap * max_q8_row);
+    if (pi) ctx->ws_patch_in = pi;
+    if (hi) ctx->ws_hidden   = hi;
+    if (cu) ctx->ws_cur      = cu;
+    if (qk) ctx->ws_qkv      = qk;
+    if (ao) ctx->ws_attn_out = ao;
+    if (ff) ctx->ws_ffn_buf  = ff;
+    if (kv) ctx->ws_kv_pack  = kv;
+    if (rc) ctx->ws_rope_cs  = rc;
+    if (aq) ctx->ws_aq8      = aq;
+    if (!pi || !hi || !cu || !qk || !ao || !ff || !kv || !rc || !aq) return -1;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (cap * 3u * n_embd * sizeof(float) >= (2u << 20))
+        (void) madvise(ctx->ws_qkv, cap * 3u * n_embd * sizeof(float), MADV_HUGEPAGE);
+    if (cap * max_ff * sizeof(float) >= (2u << 20))
+        (void) madvise(ctx->ws_ffn_buf, cap * max_ff * sizeof(float), MADV_HUGEPAGE);
+    if (2u * cap * n_embd * sizeof(float) >= (2u << 20))
+        (void) madvise(ctx->ws_kv_pack, 2u * cap * n_embd * sizeof(float), MADV_HUGEPAGE);
+#endif
+    ctx->ws_pos_cap = cap;
+    return 0;
+}
+
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
+static inline __m128 vis_hsum4_ps(__m256 s0, __m256 s1, __m256 s2, __m256 s3) {
+    __m256 h01 = _mm256_hadd_ps(s0, s1), h23 = _mm256_hadd_ps(s2, s3);
+    __m256 hall = _mm256_hadd_ps(h01, h23);
+    return _mm_add_ps(_mm256_castps256_ps128(hall), _mm256_extractf128_ps(hall, 1));
+}
+
+static inline __m128 dot72_4q_f32(const float *q0, const float *q1,
+                                  const float *q2, const float *q3,
+                                  const float *kj, __m128 vscale) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (int d = 0; d < 72; d += 8) {
+        __m256 vk = _mm256_loadu_ps(kj + d);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), vk, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), vk, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), vk, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), vk, a3);
+    }
+    return _mm_mul_ps(vis_hsum4_ps(a0, a1, a2, a3), vscale);
+}
+#endif
+
+static inline float dot72_f32(const float *a, const float *b) {
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
+    __m256 s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a +  0), _mm256_loadu_ps(b +  0),
+                                _mm256_mul_ps(_mm256_loadu_ps(a +  8), _mm256_loadu_ps(b +  8)));
+    __m256 s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 16), _mm256_loadu_ps(b + 16),
+                                _mm256_mul_ps(_mm256_loadu_ps(a + 24), _mm256_loadu_ps(b + 24)));
+    __m256 s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 32), _mm256_loadu_ps(b + 32),
+                                _mm256_mul_ps(_mm256_loadu_ps(a + 40), _mm256_loadu_ps(b + 40)));
+    __m256 s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + 48), _mm256_loadu_ps(b + 48),
+                                _mm256_mul_ps(_mm256_loadu_ps(a + 56), _mm256_loadu_ps(b + 56)));
+    __m256 sa = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    sa = _mm256_fmadd_ps(_mm256_loadu_ps(a + 64), _mm256_loadu_ps(b + 64), sa);
+    return hsum256_ps(sa);
+#else
+    float s = 0.0f;
+    for (int d = 0; d < 72; d++) s += a[d] * b[d];
+    return s;
+#endif
+}
+
+/* L1-tiled 8x64 online-softmax FlashAttention partitioned across 4P+8E via qwen4_omp_range. */
+static void vis_flash_attn(float *qkv, const float *rope_cs, float *kv_pack, float *attn_out,
+                           size_t n_pos, size_t n_heads, size_t d_head, float kq_scale) {
+    const size_t n_embd  = n_heads * d_head; /* 1152 */
+    const size_t half_dh = d_head / 2u;      /* 36   */
+    float *k_all = kv_pack;
+    float *v_all = kv_pack + n_heads * n_pos * d_head;
+
+    /* Pass 1: apply 2D Vision RoPE to Q & K and pack K_all / V_all into head-major [16, n_pos, 72] */
+#ifdef _OPENMP
+#pragma omp parallel if (!omp_in_parallel() && n_pos >= 8u)
+#endif
+    {
+        size_t p_beg = 0, p_end = n_pos;
+#ifdef _OPENMP
+        qwen4_omp_range(n_pos, omp_get_thread_num(), omp_get_num_threads(), &p_beg, &p_end);
+#endif
+        for (size_t p = p_beg; p < p_end; p++) {
+            const float *cs_c = rope_cs + p * d_head;
+            const float *cs_s = cs_c + half_dh;
+            float *qp = qkv + p * 3u * n_embd;
+            const float *kp = qp + n_embd;
+            const float *vp = qp + 2u * n_embd;
+            for (size_t h = 0; h < n_heads; h++) {
+                float *qh = qp + h * d_head;
+                const float *kh_src = kp + h * d_head;
+                float *kh_dst = k_all + (h * n_pos + p) * d_head;
+                float *vh_dst = v_all + (h * n_pos + p) * d_head;
+                for (size_t i = 0; i < half_dh; i++) {
+                    float c = cs_c[i], s = cs_s[i];
+                    float q0 = qh[i], q1 = qh[i + half_dh];
+                    float k0 = kh_src[i], k1 = kh_src[i + half_dh];
+                    qh[i]              = q0 * c - q1 * s;
+                    qh[i + half_dh]    = q0 * s + q1 * c;
+                    kh_dst[i]          = k0 * c - k1 * s;
+                    kh_dst[i + half_dh]= k0 * s + k1 * c;
+                }
+                memcpy(vh_dst, vp + h * d_head, d_head * sizeof(float));
+            }
+        }
+    }
+
+    /* Pass 2: 8x64 online-softmax FlashAttention across `16 * ceil(n_pos / 8)` fine tiles */
+    const size_t q_blk_sz = 8u;
+    const size_t k_blk_sz = 64u;
+    const size_t n_qblks  = (n_pos + q_blk_sz - 1u) / q_blk_sz;
+    const size_t n_tiles  = n_heads * n_qblks;
+
+#ifdef _OPENMP
+#pragma omp parallel if (!omp_in_parallel())
+#endif
+    {
+        size_t t_beg = 0, t_end = n_tiles;
+#ifdef _OPENMP
+        qwen4_omp_range(n_tiles, omp_get_thread_num(), omp_get_num_threads(), &t_beg, &t_end);
+#endif
+        for (size_t tile = t_beg; tile < t_end; tile++) {
+            const size_t h  = tile / n_qblks;
+            const size_t qb = tile % n_qblks;
+            const size_t p0 = qb * q_blk_sz;
+            const size_t qn = (p0 + q_blk_sz <= n_pos) ? q_blk_sz : (n_pos - p0);
+            const float *kh_base = k_all + h * n_pos * 72u;
+            const float *vh_base = v_all + h * n_pos * 72u;
+
+            float q_loc[8][72];
+            float o_acc[8][72];
+            float m_run[8], l_run[8];
+            for (size_t r = 0; r < qn; r++) {
+                memcpy(q_loc[r], qkv + (p0 + r) * 3u * n_embd + h * 72u, 72u * sizeof(float));
+                memset(o_acc[r], 0, 72u * sizeof(float));
+                m_run[r] = -INFINITY;
+                l_run[r] = 0.0f;
+            }
+
+            for (size_t j0 = 0; j0 < n_pos; j0 += k_blk_sz) {
+                const size_t bk = (j0 + k_blk_sz <= n_pos) ? k_blk_sz : (n_pos - j0);
+                float s_blk[8][64];
+                float b_max[8];
+                for (size_t r = 0; r < qn; r++) b_max[r] = m_run[r];
+
+                /* Compute S[qn, bk] against L1-resident K_blk (18 KiB) */
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
+                if (qn == 8u) {
+                    const __m128 vsc = _mm_set1_ps(kq_scale);
+                    __m128 vm03 = _mm_loadu_ps(b_max + 0);
+                    __m128 vm47 = _mm_loadu_ps(b_max + 4);
+                    for (size_t j = 0; j < bk; j++) {
+                        const float *kj = kh_base + (j0 + j) * 72u;
+                        __m128 s03 = dot72_4q_f32(q_loc[0], q_loc[1], q_loc[2], q_loc[3], kj, vsc);
+                        __m128 s47 = dot72_4q_f32(q_loc[4], q_loc[5], q_loc[6], q_loc[7], kj, vsc);
+                        vm03 = _mm_max_ps(vm03, s03);
+                        vm47 = _mm_max_ps(vm47, s47);
+                        float t03[4], t47[4];
+                        _mm_storeu_ps(t03, s03);
+                        _mm_storeu_ps(t47, s47);
+                        s_blk[0][j] = t03[0]; s_blk[1][j] = t03[1]; s_blk[2][j] = t03[2]; s_blk[3][j] = t03[3];
+                        s_blk[4][j] = t47[0]; s_blk[5][j] = t47[1]; s_blk[6][j] = t47[2]; s_blk[7][j] = t47[3];
+                    }
+                    _mm_storeu_ps(b_max + 0, vm03);
+                    _mm_storeu_ps(b_max + 4, vm47);
+                } else
+#endif
+                {
+                    for (size_t j = 0; j < bk; j++) {
+                        const float *kj = kh_base + (j0 + j) * 72u;
+                        for (size_t r = 0; r < qn; r++) {
+                            float sc = dot72_f32(q_loc[r], kj) * kq_scale;
+                            s_blk[r][j] = sc;
+                            if (sc > b_max[r]) b_max[r] = sc;
+                        }
+                    }
+                }
+
+                /* Online-softmax rescale + V_blk accumulation */
+                for (size_t r = 0; r < qn; r++) {
+                    float m_new = b_max[r];
+                    float alpha = isfinite(m_run[r]) ? expf(m_run[r] - m_new) : 0.0f;
+                    m_run[r] = m_new;
+                    float l_new = l_run[r] * alpha;
+
+#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
+                    __m256 valpha = _mm256_set1_ps(alpha);
+                    __m256 o0 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] +  0), valpha);
+                    __m256 o1 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] +  8), valpha);
+                    __m256 o2 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 16), valpha);
+                    __m256 o3 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 24), valpha);
+                    __m256 o4 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 32), valpha);
+                    __m256 o5 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 40), valpha);
+                    __m256 o6 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 48), valpha);
+                    __m256 o7 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 56), valpha);
+                    __m256 o8 = _mm256_mul_ps(_mm256_loadu_ps(o_acc[r] + 64), valpha);
+
+                    __m256 vm = _mm256_set1_ps(m_new);
+                    __m256 vlsum = _mm256_setzero_ps();
+                    size_t j = 0;
+                    for (; j + 8u <= bk; j += 8u) {
+                        __m256 ve = vis_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(s_blk[r] + j), vm));
+                        _mm256_storeu_ps(s_blk[r] + j, ve);
+                        vlsum = _mm256_add_ps(vlsum, ve);
+                    }
+                    l_new += hsum256_ps(vlsum);
+                    for (; j < bk; j++) {
+                        float e = expf(s_blk[r][j] - m_new);
+                        s_blk[r][j] = e;
+                        l_new += e;
+                    }
+                    for (j = 0; j < bk; j++) {
+                        __m256 vw = _mm256_set1_ps(s_blk[r][j]);
+                        const float *vj = vh_base + (j0 + j) * 72u;
+                        o0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj +  0), o0);
+                        o1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj +  8), o1);
+                        o2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 16), o2);
+                        o3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 24), o3);
+                        o4 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 32), o4);
+                        o5 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 40), o5);
+                        o6 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 48), o6);
+                        o7 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 56), o7);
+                        o8 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vj + 64), o8);
+                    }
+                    _mm256_storeu_ps(o_acc[r] +  0, o0); _mm256_storeu_ps(o_acc[r] +  8, o1);
+                    _mm256_storeu_ps(o_acc[r] + 16, o2); _mm256_storeu_ps(o_acc[r] + 24, o3);
+                    _mm256_storeu_ps(o_acc[r] + 32, o4); _mm256_storeu_ps(o_acc[r] + 40, o5);
+                    _mm256_storeu_ps(o_acc[r] + 48, o6); _mm256_storeu_ps(o_acc[r] + 56, o7);
+                    _mm256_storeu_ps(o_acc[r] + 64, o8);
+#else
+                    for (int d = 0; d < 72; d++) o_acc[r][d] *= alpha;
+                    for (size_t j = 0; j < bk; j++) {
+                        float e = expf(s_blk[r][j] - m_new);
+                        l_new += e;
+                        const float *vj = vh_base + (j0 + j) * 72u;
+                        for (int d = 0; d < 72; d++) o_acc[r][d] += e * vj[d];
+                    }
+#endif
+                    l_run[r] = l_new;
+                }
+            }
+
+            for (size_t r = 0; r < qn; r++) {
+                float inv_l = l_run[r] > 0.0f ? (1.0f / l_run[r]) : 0.0f;
+                float *dst_oh = attn_out + (p0 + r) * n_embd + h * 72u;
+                for (int d = 0; d < 72; d++) dst_oh[d] = o_acc[r][d] * inv_l;
+            }
+        }
+    }
+}
+
+int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
                              const uint8_t *rgb, int width, int height,
                              int64_t min_pixels, int64_t max_pixels,
                              float **out_embd, int *out_nx, int *out_ny) {
@@ -602,29 +1178,34 @@ int qwen4_vision_encode_rgb8(const qwen4_vision_ctx *ctx,
     const int hp = rh / ps;
     const int nx = wp / mr;
     const int ny = hp / mr;
-    const size_t n_pos = (size_t) wp * (size_t) hp;
+    const size_t n_pos    = (size_t) wp * (size_t) hp;
     const size_t n_merged = (size_t) nx * (size_t) ny;
-    const size_t n_embd = (size_t) ctx->n_embd;     /* 1152 */
-    const size_t n_ffn  = (size_t) ctx->n_ffn;      /* 4304 */
-    const size_t n_heads = (size_t) ctx->n_heads;   /* 16   */
-    const size_t d_head  = (size_t) ctx->d_head;    /* 72   */
+    const size_t n_embd   = (size_t) ctx->n_embd;   /* 1152 */
+    const size_t n_ffn    = (size_t) ctx->n_ffn;    /* 4304 */
+    const size_t n_heads  = (size_t) ctx->n_heads;  /* 16   */
+    const size_t d_head   = (size_t) ctx->d_head;   /* 72   */
 
-    float *patch_in = malloc(n_pos * 768u * sizeof(float));
-    float *hidden   = malloc(n_pos * n_embd * sizeof(float));
-    float *cur      = malloc(n_pos * n_embd * sizeof(float));
-    float *qkv      = malloc(n_pos * 3u * n_embd * sizeof(float));
-    float *attn_out = malloc(n_pos * n_embd * sizeof(float));
-    float *ffn_buf  = malloc(n_pos * (n_ffn > 4608u ? n_ffn : 4608u) * sizeof(float));
-    float *rope_cs  = malloc(n_pos * d_head * sizeof(float)); /* [n_pos, 36 cos + 36 sin] */
-    float *result   = malloc(n_merged * (size_t) ctx->proj_dim * sizeof(float));
+    if (vis_ensure_ws(ctx, n_pos) != 0) {
+        free(resized);
+        return -1;
+    }
+    float   *patch_in = ctx->ws_patch_in;
+    float   *hidden   = ctx->ws_hidden;
+    float   *cur      = ctx->ws_cur;
+    float   *qkv      = ctx->ws_qkv;
+    float   *attn_out = ctx->ws_attn_out;
+    float   *ffn_buf  = ctx->ws_ffn_buf;
+    float   *kv_pack  = ctx->ws_kv_pack;
+    float   *rope_cs  = ctx->ws_rope_cs;
+    uint8_t *aq8      = ctx->ws_aq8;
 
-    int rc = -1;
-    if (!patch_in || !hidden || !cur || !qkv || !attn_out || !ffn_buf || !rope_cs || !result) {
-        goto cleanup;
+    float *result = malloc(n_merged * (size_t) ctx->proj_dim * sizeof(float));
+    if (!result) {
+        free(resized);
+        return -1;
     }
 
-    /* 1. Extract 16x16 RGB patches directly in 2x2 spatial-merge order (ty, tx, dy, dx)
-     *    and build 2D Vision RoPE tables (base = 10000.0, d_head/2 = 36 -> 18 y + 18 x). */
+    /* 1. Extract 16x16 RGB patches in 2x2 spatial-merge order + precompute 2D Vision RoPE */
     {
         float inv_freq[18];
         const double theta_scale = pow(10000.0, -2.0 / (double)(d_head / 2u));
@@ -642,7 +1223,7 @@ int qwen4_vision_encode_rgb8(const qwen4_vision_ctx *ctx,
         };
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_merged >= 16u)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_merged >= 8u)
 #endif
         for (int m = 0; m < nx * ny; m++) {
             int ty = m / nx;
@@ -664,17 +1245,16 @@ int qwen4_vision_encode_rgb8(const qwen4_vision_ctx *ctx,
                         }
                     }
 
-                    /* Vision RoPE cache: [cos_y(0..17), cos_x(0..17), sin_y(0..17), sin_x(0..17)] */
                     float *cs = rope_cs + p * d_head;
                     int quarter = (int)(d_head / 4u); /* 18 */
                     int half    = (int)(d_head / 2u); /* 36 */
                     for (int k = 0; k < quarter; k++) {
                         float ty_ang = (float) py * inv_freq[k];
                         float tx_ang = (float) px * inv_freq[k];
-                        cs[k]                   = cosf(ty_ang);
-                        cs[quarter + k]         = cosf(tx_ang);
-                        cs[half + k]            = sinf(ty_ang);
-                        cs[half + quarter + k]  = sinf(tx_ang);
+                        cs[k]                  = cosf(ty_ang);
+                        cs[quarter + k]        = cosf(tx_ang);
+                        cs[half + k]           = sinf(ty_ang);
+                        cs[half + quarter + k] = sinf(tx_ang);
                     }
                 }
             }
@@ -683,9 +1263,9 @@ int qwen4_vision_encode_rgb8(const qwen4_vision_ctx *ctx,
     free(resized);
     resized = NULL;
 
-    /* 2. Patch linear projection [n_pos, 768] @ patch_w_sum^T + patch_b + ALIGN_CORNERS bilinear pos_embd */
+    /* 2. Patch linear projection + ALIGN_CORNERS bilinear 48x48 pos_embd */
     if (matmul_f32(patch_in, ctx->patch_w_sum, hidden, n_pos, n_embd, 768u) != 0)
-        goto cleanup;
+        goto fail;
 
     {
         const int gs = ctx->pos_grid; /* 48 */
@@ -726,198 +1306,104 @@ int qwen4_vision_encode_rgb8(const qwen4_vision_ctx *ctx,
 
     /* 3. 27 Vision Transformer layers */
     const float kq_scale = 1.0f / sqrtf((float) d_head);
-    const size_t half_dh = d_head / 2u; /* 36 */
+    const int fast_q8_path = (!ctx->compact_q2k &&
+                              ctx->blocks[0].qkv_type == GGML_T_Q8_0 &&
+                              ctx->blocks[0].out_type == GGML_T_Q8_0 &&
+                              ctx->blocks[0].ffn_up_type == GGML_T_Q8_0 &&
+                              ctx->blocks[0].ffn_down_type == GGML_T_Q8_0);
+
     for (int il = 0; il < ctx->n_blocks; il++) {
         const qwen4_vis_block_t *blk = &ctx->blocks[il];
 
-        layernorm_rows(hidden, cur, blk->ln1_w, blk->ln1_b, n_pos, n_embd, ctx->ln_eps);
-        if (vis_linear(cur, blk->qkv_w, blk->qkv_type, blk->qkv_k_pad,
-                       blk->qkv_b, qkv, n_pos, 3u * n_embd, n_embd) != 0)
-            goto cleanup;
-
-        /* Apply 2D Vision RoPE in-place on Q and K across all patches & heads */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_pos >= 16u)
-#endif
-        for (size_t p = 0; p < n_pos; p++) {
-            const float *cs_c = rope_cs + p * d_head;
-            const float *cs_s = cs_c + half_dh;
-            float *qp = qkv + p * 3u * n_embd;
-            float *kp = qp + n_embd;
-            for (size_t h = 0; h < n_heads; h++) {
-                float *qh = qp + h * d_head;
-                float *kh = kp + h * d_head;
-                for (size_t i = 0; i < half_dh; i++) {
-                    float c = cs_c[i], s = cs_s[i];
-                    float q0 = qh[i], q1 = qh[i + half_dh];
-                    float k0 = kh[i], k1 = kh[i + half_dh];
-                    qh[i]           = q0 * c - q1 * s;
-                    qh[i + half_dh] = q0 * s + q1 * c;
-                    kh[i]           = k0 * c - k1 * s;
-                    kh[i + half_dh] = k0 * s + k1 * c;
-                }
-            }
+        if (fast_q8_path) {
+            layernorm_to_q8_rows(hidden, blk->ln1_w, blk->ln1_b, aq8, n_pos, n_embd, ctx->ln_eps);
+            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->qkv_w, qkv,
+                                     n_pos, 3u * n_embd, n_embd) != 0)
+                goto fail;
+            add_bias_rows(qkv, blk->qkv_b, n_pos, 3u * n_embd);
+        } else {
+            layernorm_rows(hidden, cur, blk->ln1_w, blk->ln1_b, n_pos, n_embd, ctx->ln_eps);
+            if (vis_linear_fallback(cur, blk->qkv_w, blk->qkv_type, blk->qkv_k_pad,
+                                    blk->qkv_b, qkv, n_pos, 3u * n_embd, n_embd) != 0)
+                goto fail;
         }
 
-        /* Full bidirectional multi-head self-attention (L2-resident contiguous K_h & V_h per head) */
-        {
-            int attn_fail = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) reduction(|:attn_fail)
-#endif
-            for (size_t h = 0; h < n_heads; h++) {
-                float *kh_pack = malloc(n_pos * d_head * sizeof(float));
-                float *vh_pack = malloc(n_pos * d_head * sizeof(float));
-                float *scores  = malloc(n_pos * sizeof(float));
-                if (!kh_pack || !vh_pack || !scores) {
-                    free(kh_pack); free(vh_pack); free(scores);
-                    attn_fail = 1;
-                    continue;
-                }
-                for (size_t j = 0; j < n_pos; j++) {
-                    memcpy(kh_pack + j * d_head, qkv + j * 3u * n_embd + n_embd + h * d_head,
-                           d_head * sizeof(float));
-                    memcpy(vh_pack + j * d_head, qkv + j * 3u * n_embd + 2u * n_embd + h * d_head,
-                           d_head * sizeof(float));
-                }
-                for (size_t p = 0; p < n_pos; p++) {
-                    const float *qh = qkv + p * 3u * n_embd + h * d_head;
-                    float max_s = -INFINITY;
-#if defined(__x86_64__) && defined(__AVX2__) && defined(__FMA__)
-                    __m256 q0 = _mm256_loadu_ps(qh +  0), q1 = _mm256_loadu_ps(qh +  8), q2 = _mm256_loadu_ps(qh + 16);
-                    __m256 q3 = _mm256_loadu_ps(qh + 24), q4 = _mm256_loadu_ps(qh + 32), q5 = _mm256_loadu_ps(qh + 40);
-                    __m256 q6 = _mm256_loadu_ps(qh + 48), q7 = _mm256_loadu_ps(qh + 56), q8 = _mm256_loadu_ps(qh + 64);
-                    for (size_t j = 0; j < n_pos; j++) {
-                        const float *kh = kh_pack + j * 72u;
-                        __m256 s0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(kh +  0), _mm256_mul_ps(q1, _mm256_loadu_ps(kh +  8)));
-                        __m256 s1 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(kh + 16), _mm256_mul_ps(q3, _mm256_loadu_ps(kh + 24)));
-                        __m256 s2 = _mm256_fmadd_ps(q4, _mm256_loadu_ps(kh + 32), _mm256_mul_ps(q5, _mm256_loadu_ps(kh + 40)));
-                        __m256 s3 = _mm256_fmadd_ps(q6, _mm256_loadu_ps(kh + 48), _mm256_mul_ps(q7, _mm256_loadu_ps(kh + 56)));
-                        __m256 sa = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
-                        sa = _mm256_fmadd_ps(q8, _mm256_loadu_ps(kh + 64), sa);
-                        __m128 h128 = _mm_add_ps(_mm256_castps256_ps128(sa), _mm256_extractf128_ps(sa, 1));
-                        h128 = _mm_hadd_ps(h128, h128); h128 = _mm_hadd_ps(h128, h128);
-                        float sc = _mm_cvtss_f32(h128) * kq_scale;
-                        scores[j] = sc;
-                        if (sc > max_s) max_s = sc;
-                    }
-                    __m256 vmax = _mm256_set1_ps(max_s), vsum = _mm256_setzero_ps();
-                    size_t j = 0;
-                    for (; j + 8u <= n_pos; j += 8u) {
-                        __m256 ve = vis_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(scores + j), vmax));
-                        _mm256_storeu_ps(scores + j, ve);
-                        vsum = _mm256_add_ps(vsum, ve);
-                    }
-                    __m128 hs = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
-                    hs = _mm_hadd_ps(hs, hs); hs = _mm_hadd_ps(hs, hs);
-                    float sum_e = _mm_cvtss_f32(hs);
-                    for (; j < n_pos; j++) {
-                        float e = expf(scores[j] - max_s);
-                        scores[j] = e;
-                        sum_e += e;
-                    }
-                    float inv_s = 1.0f / sum_e;
-                    __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps(), o2 = _mm256_setzero_ps();
-                    __m256 o3 = _mm256_setzero_ps(), o4 = _mm256_setzero_ps(), o5 = _mm256_setzero_ps();
-                    __m256 o6 = _mm256_setzero_ps(), o7 = _mm256_setzero_ps(), o8 = _mm256_setzero_ps();
-                    for (j = 0; j < n_pos; j++) {
-                        __m256 vw = _mm256_set1_ps(scores[j] * inv_s);
-                        const float *vh = vh_pack + j * 72u;
-                        o0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh +  0), o0);
-                        o1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh +  8), o1);
-                        o2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 16), o2);
-                        o3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 24), o3);
-                        o4 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 32), o4);
-                        o5 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 40), o5);
-                        o6 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 48), o6);
-                        o7 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 56), o7);
-                        o8 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + 64), o8);
-                    }
-                    float *oh = attn_out + p * n_embd + h * 72u;
-                    _mm256_storeu_ps(oh +  0, o0); _mm256_storeu_ps(oh +  8, o1); _mm256_storeu_ps(oh + 16, o2);
-                    _mm256_storeu_ps(oh + 24, o3); _mm256_storeu_ps(oh + 32, o4); _mm256_storeu_ps(oh + 40, o5);
-                    _mm256_storeu_ps(oh + 48, o6); _mm256_storeu_ps(oh + 56, o7); _mm256_storeu_ps(oh + 64, o8);
-#else
-                    for (size_t j = 0; j < n_pos; j++) {
-                        const float *kh = kh_pack + j * d_head;
-                        float dot = 0.0f;
-                        for (size_t d = 0; d < d_head; d++) dot += qh[d] * kh[d];
-                        float sc = dot * kq_scale;
-                        scores[j] = sc;
-                        if (sc > max_s) max_s = sc;
-                    }
-                    float sum_e = 0.0f;
-                    for (size_t j = 0; j < n_pos; j++) {
-                        float e = expf(scores[j] - max_s);
-                        scores[j] = e;
-                        sum_e += e;
-                    }
-                    float inv_s = 1.0f / sum_e;
-                    float *oh = attn_out + p * n_embd + h * d_head;
-                    for (size_t d = 0; d < d_head; d++) oh[d] = 0.0f;
-                    for (size_t j = 0; j < n_pos; j++) {
-                        float w = scores[j] * inv_s;
-                        const float *vh = vh_pack + j * d_head;
-                        for (size_t d = 0; d < d_head; d++) oh[d] += w * vh[d];
-                    }
-#endif
-                }
-                free(kh_pack);
-                free(vh_pack);
-                free(scores);
-            }
-            if (attn_fail) goto cleanup;
+        vis_flash_attn(qkv, rope_cs, kv_pack, attn_out, n_pos, n_heads, d_head, kq_scale);
+
+        if (fast_q8_path) {
+            quant_f32_to_q8_rows(attn_out, aq8, n_pos, n_embd);
+            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->out_w, cur,
+                                     n_pos, n_embd, n_embd) != 0)
+                goto fail;
+            add_bias_residual_rows(hidden, cur, blk->out_b, n_pos, n_embd);
+
+            layernorm_to_q8_rows(hidden, blk->ln2_w, blk->ln2_b, aq8, n_pos, n_embd, ctx->ln_eps);
+            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->ffn_up_w, ffn_buf,
+                                     n_pos, n_ffn, n_embd) != 0)
+                goto fail;
+            bias_gelu_to_q8_padded_rows(ffn_buf, blk->ffn_up_b, aq8,
+                                        n_pos, n_ffn, blk->ffn_down_k_pad);
+            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->ffn_down_w, cur,
+                                     n_pos, n_embd, blk->ffn_down_k_pad) != 0)
+                goto fail;
+            add_bias_residual_rows(hidden, cur, blk->ffn_down_b, n_pos, n_embd);
+        } else {
+            if (vis_linear_fallback(attn_out, blk->out_w, blk->out_type, blk->out_k_pad,
+                                    blk->out_b, cur, n_pos, n_embd, n_embd) != 0)
+                goto fail;
+            for (size_t i = 0; i < n_pos * n_embd; i++) hidden[i] += cur[i];
+
+            layernorm_rows(hidden, cur, blk->ln2_w, blk->ln2_b, n_pos, n_embd, ctx->ln_eps);
+            if (vis_linear_fallback(cur, blk->ffn_up_w, blk->ffn_up_type, blk->ffn_up_k_pad,
+                                    blk->ffn_up_b, ffn_buf, n_pos, n_ffn, n_embd) != 0)
+                goto fail;
+            gelu_tanh_inplace(ffn_buf, n_pos * n_ffn);
+            if (vis_linear_fallback(ffn_buf, blk->ffn_down_w, blk->ffn_down_type, blk->ffn_down_k_pad,
+                                    blk->ffn_down_b, cur, n_pos, n_embd, n_ffn) != 0)
+                goto fail;
+            for (size_t i = 0; i < n_pos * n_embd; i++) hidden[i] += cur[i];
         }
-
-        if (vis_linear(attn_out, blk->out_w, blk->out_type, blk->out_k_pad,
-                       blk->out_b, cur, n_pos, n_embd, n_embd) != 0)
-            goto cleanup;
-        for (size_t i = 0; i < n_pos * n_embd; i++) hidden[i] += cur[i];
-
-        layernorm_rows(hidden, cur, blk->ln2_w, blk->ln2_b, n_pos, n_embd, ctx->ln_eps);
-        if (vis_linear(cur, blk->ffn_up_w, blk->ffn_up_type, blk->ffn_up_k_pad,
-                       blk->ffn_up_b, ffn_buf, n_pos, n_ffn, n_embd) != 0)
-            goto cleanup;
-        gelu_tanh_inplace(ffn_buf, n_pos * n_ffn);
-        if (vis_linear(ffn_buf, blk->ffn_down_w, blk->ffn_down_type, blk->ffn_down_k_pad,
-                       blk->ffn_down_b, cur, n_pos, n_embd, n_ffn) != 0)
-            goto cleanup;
-        for (size_t i = 0; i < n_pos * n_embd; i++) hidden[i] += cur[i];
     }
 
     /* 4. Post-LayerNorm on [n_pos, 1152], then 2x2 merger [n_merged, 4608] -> GELU -> [n_merged, 2048] */
-    layernorm_rows(hidden, cur, ctx->post_ln_w, ctx->post_ln_b, n_pos, n_embd, ctx->ln_eps);
     {
-        const size_t merged_dim = n_embd * 4u; /* 4608: 4 patches per 2x2 block already contiguous in `cur`! */
-        if (vis_linear(cur, ctx->mm0_w, ctx->mm0_type, ctx->mm0_k_pad,
-                       ctx->mm0_b, ffn_buf, n_merged, merged_dim, merged_dim) != 0)
-            goto cleanup;
-        gelu_tanh_inplace(ffn_buf, n_merged * merged_dim);
-        if (vis_linear(ffn_buf, ctx->mm2_w, ctx->mm2_type, ctx->mm2_k_pad,
-                       ctx->mm2_b, result, n_merged, (size_t) ctx->proj_dim, merged_dim) != 0)
-            goto cleanup;
+        const size_t merged_dim = n_embd * 4u; /* 4608 */
+        if (!ctx->compact_q2k && ctx->mm0_type == GGML_T_Q8_0 && ctx->mm2_type == GGML_T_Q8_0) {
+            /* Each 2x2 block is 4 contiguous 1152-float rows in `cur` -> 4 * 36 = 144 contiguous Q8_0 blocks! */
+            layernorm_to_q8_rows(hidden, ctx->post_ln_w, ctx->post_ln_b, aq8, n_pos, n_embd, ctx->ln_eps);
+            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) ctx->mm0_w, ffn_buf,
+                                     n_merged, merged_dim, merged_dim) != 0)
+                goto fail;
+            bias_gelu_to_q8_padded_rows(ffn_buf, ctx->mm0_b, aq8,
+                                        n_merged, merged_dim, merged_dim);
+            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) ctx->mm2_w, result,
+                                     n_merged, (size_t) ctx->proj_dim, merged_dim) != 0)
+                goto fail;
+            add_bias_rows(result, ctx->mm2_b, n_merged, (size_t) ctx->proj_dim);
+        } else {
+            layernorm_rows(hidden, cur, ctx->post_ln_w, ctx->post_ln_b, n_pos, n_embd, ctx->ln_eps);
+            if (vis_linear_fallback(cur, ctx->mm0_w, ctx->mm0_type, ctx->mm0_k_pad,
+                                    ctx->mm0_b, ffn_buf, n_merged, merged_dim, merged_dim) != 0)
+                goto fail;
+            gelu_tanh_inplace(ffn_buf, n_merged * merged_dim);
+            if (vis_linear_fallback(ffn_buf, ctx->mm2_w, ctx->mm2_type, ctx->mm2_k_pad,
+                                    ctx->mm2_b, result, n_merged, (size_t) ctx->proj_dim, merged_dim) != 0)
+                goto fail;
+        }
     }
 
     *out_embd = result;
     *out_nx = nx;
     *out_ny = ny;
-    result = NULL;
-    rc = 0;
+    return 0;
 
-cleanup:
+fail:
     free(resized);
-    free(patch_in);
-    free(hidden);
-    free(cur);
-    free(qkv);
-    free(attn_out);
-    free(ffn_buf);
-    free(rope_cs);
     free(result);
-    return rc;
+    return -1;
 }
 
-int qwen4_vision_encode_memory(const qwen4_vision_ctx *ctx,
+int qwen4_vision_encode_memory(qwen4_vision_ctx *ctx,
                                const uint8_t *img_bytes, size_t img_len,
                                int64_t min_pixels, int64_t max_pixels,
                                float **out_embd, int *out_nx, int *out_ny) {
@@ -933,7 +1419,7 @@ int qwen4_vision_encode_memory(const qwen4_vision_ctx *ctx,
     return rc;
 }
 
-int qwen4_vision_encode_file(const qwen4_vision_ctx *ctx,
+int qwen4_vision_encode_file(qwen4_vision_ctx *ctx,
                              const char *image_path,
                              int64_t min_pixels, int64_t max_pixels,
                              float **out_embd, int *out_nx, int *out_ny) {
