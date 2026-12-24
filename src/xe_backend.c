@@ -70,7 +70,7 @@ struct qwen4_xe_ctx {
     VkCommandPool command_pool;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline, q8_batch_pipeline[3], moe_pipeline[3];
+    VkPipeline pipeline, q8_batch_pipeline[5], moe_pipeline[3];
     VkDescriptorPool descriptor_pool;
     VkDescriptorSet set;
     VkCommandBuffer cmd;
@@ -550,7 +550,7 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         else free(ctx->moe_host);
         xe_release_import(ctx, &ctx->moe_scratch);
         for (unsigned p = 0; p < 3; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
-        for (unsigned p = 0; p < 3; ++p) if (ctx->q8_batch_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline[p], NULL);
+        for (unsigned p = 0; p < 5; ++p) if (ctx->q8_batch_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline[p], NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
         if (ctx->pipeline_layout) vkDestroyPipelineLayout(ctx->device, ctx->pipeline_layout, NULL);
@@ -830,7 +830,7 @@ unlock:
 
 int qwen4_xe_setup_dense_spans(size_t count, const uint8_t *const *srcs,
                                const size_t *span_bytes, const uint8_t **outs) {
-    if (!g_xe_enabled || count == 0 || count > 16u || !srcs || !span_bytes || !outs) return 1;
+    if (!g_xe_enabled || count == 0 || count > 256u || !srcs || !span_bytes || !outs) return 1;
     const char *no_arena = getenv("QWEN4_XE_NO_ARENA");
     if (no_arena && strcmp(no_arena, "1") == 0) return 1;
     for (size_t i = 0; i < count; i++) {
@@ -844,7 +844,7 @@ int qwen4_xe_setup_dense_spans(size_t count, const uint8_t *const *srcs,
 
     size_t align = ctx->limits.minStorageBufferOffsetAlignment;
     if (align < 64u) align = 64u;
-    size_t offs[16];
+    size_t offs[256];
     size_t total = 0;
     for (size_t i = 0; i < count; i++) {
         size_t aln = 0;
@@ -876,6 +876,32 @@ int qwen4_xe_setup_dense_spans(size_t count, const uint8_t *const *srcs,
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
     return rc;
+}
+
+void qwen4_xe_release_arena_containing(const void *ptr) {
+    if (!ptr) return;
+    pthread_mutex_lock(&g_xe_lock);
+    if (g_xe && !g_xe->unresolved) {
+        uintptr_t p = (uintptr_t) ptr;
+        xe_arena **pp = &g_xe->arenas;
+        while (*pp) {
+            xe_arena *a = *pp;
+            uintptr_t base = (uintptr_t) a->mapped;
+            if (p >= base && p < base + a->bytes) {
+                *pp = a->next;
+                xe_invalidate_descriptors(g_xe);
+                if (g_xe->arena_bytes >= a->bytes) g_xe->arena_bytes -= a->bytes;
+                if (g_xe->arena_count > 0) g_xe->arena_count--;
+                if (a->mapped && a->memory) vkUnmapMemory(g_xe->device, a->memory);
+                if (a->buffer) vkDestroyBuffer(g_xe->device, a->buffer, NULL);
+                if (a->memory) vkFreeMemory(g_xe->device, a->memory, NULL);
+                free(a);
+                break;
+            }
+            pp = &a->next;
+        }
+    }
+    pthread_mutex_unlock(&g_xe_lock);
 }
 
 static inline uint32_t xe_f16_to_f32_bits(uint16_t h) {
@@ -1033,8 +1059,13 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     pthread_mutex_lock(&g_xe_lock);
     qwen4_xe_ctx *ctx = xe_get_ctx();
     if (!ctx || !ctx->packed_dot || ctx->quarantined) goto unlock;
-    const uint32_t wg_x = (npairs == 64u) ? (uint32_t)(n / 2u) : (uint32_t)(n / 4u);
-    const uint32_t wg_y = (npairs == 32u || npairs == 64u) ? 1u : (uint32_t)((m + 31u) / 32u);
+    const uint32_t q8_phase = (npairs == 32u) ? 1u
+                            : (npairs == 64u) ? 2u
+                            : (npairs <  32u) ? 4u
+                            : (npairs >  64u && npairs <= 96u) ? 5u
+                            : 3u;
+    const uint32_t wg_x = (q8_phase == 2u || q8_phase == 5u) ? (uint32_t)(n / 2u) : (uint32_t)(n / 4u);
+    const uint32_t wg_y = (q8_phase != 3u) ? 1u : (uint32_t)((m + 31u) / 32u);
     if (wg_x > ctx->limits.maxComputeWorkGroupCount[0] ||
         wg_y > ctx->limits.maxComputeWorkGroupCount[1] ||
         n > 65535u || npairs > 65535u ||
@@ -1055,7 +1086,6 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     g_q8b_attempts++;
     if (in_arena) g_q8b_arena_hits++;
 
-    const uint32_t q8_phase = (npairs == 32u) ? 1u : ((npairs == 64u) ? 2u : 3u);
     const uint32_t pipe_idx = q8_phase - 1u;
     if (!ctx->q8_batch_pipeline[pipe_idx]) {
         VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(q8_phase) };

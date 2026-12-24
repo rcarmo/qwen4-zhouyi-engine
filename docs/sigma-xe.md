@@ -197,6 +197,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_XE_DENSE_PCT` / `QSA_PCT` / `OUT_PCT` / `HC_PCT` | `50` / `60` / `45` / `50` | Iris Xe work share (`0`–`100%`; `N`-column split for `M <= 192`, GT-L3-resident `M`-row split for `M > 192`) |
 | `QWEN4_XE_NO_ARENA` | unset | Set `1` to skip persistent `HOST_CACHED` Vulkan weight arenas (for `userptr`/reflink testing) |
 | `QWEN4_VISION_MAX_PIXELS` | `524288` (`512` merged tokens) | Maximum resized pixel budget (`65536`–`4194304`) per image in `engine_server` |
+| `QWEN4_XE_VIS_PCT` | `40` | Iris Xe `N`-column share (`0`–`100%`) for cooperative ViT + merger `Q8_0` execution (`PHASE = 4/5` register-hoisted `xe_q8_0.comp`; `0` disables ViT Vulkan arenas and runs on 12-core CPU) |
 | `QWEN4_COMPACT_MMPROJ` | unset | Set `1` for load-time `Q4_K` (`254.3 MiB`) vision projector compaction when `--compact-mmproj` is omitted |
 | `QWEN4_XE_REFLINK_DIR` | unset | Same-Btrfs scratch directory for `O_TMPFILE` + `FICLONE` `MAP_SHARED` reflinks during `hw-xe` / `hw-xe-moe` |
 | `QWEN4_XE_Q8_DECODE` | unset | Set `1` to force legacy single-row `m = 1` Vulkan `Q8_0` dispatch (test-only) |
