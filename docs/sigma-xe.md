@@ -166,7 +166,9 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--api-key <key>` | server | none | Require `Authorization: Bearer <key>` on HTTP API calls |
 | `--webui` / `--no-webui` | server | enabled | Enable or disable static Web UI serving (`--ui` / `--no-ui` aliases) |
 | `--webui-dir <dir>`, `--path <dir>` | server | auto-detected | Directory containing Web UI assets (`webui/` and `webui/_gzip/`) |
-| `--ui-agent` / `--no-ui-agent` | server | enabled | Advertise `ui_agent: true/false` in `/props` |
+| `--ui-agent` / `--no-ui-agent` | server | enabled | Advertise `ui_agent: true/false` in `/props` (browser-only Web UI agent tools when `--agent` is omitted) |
+| `--agent`, `-ag` / `--no-agent`, `-no-ag` | server | off | Enable `GET /tools` and `POST /tools` (JSON and SSE `stream: true`) exposing `bash`, `read`, `write`, and `edit` (with line-numbered `+/-` diff summaries), confined to `--agent-sandbox` via `O_NOFOLLOW` path traversal checks and Linux Landlock LSM (`landlock_restrict_self`) |
+| `--agent-sandbox <dir>` | server | `<workspace>/tmp/qwen4-zhouyi-engine/agent-sandbox` | Safe directory where `--agent` `write`, `edit`, and Landlock-sandboxed `bash` commands are permitted to create or modify files |
 | `--prompt <text>` / `--prompt-file <path>` | CLI | — | Input prompt string or file for `engine_main` |
 | `--max-tokens <N>` | CLI | `16` | Tokens to generate in `engine_main` (`1`–`4096`) |
 | `--repeat-warm <K>` | CLI | `0` | Run `K` warm prefix-cached passes after the initial pass |
@@ -210,4 +212,6 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_XE_Q8_DECODE` | unset | Set `1` to force legacy single-row `m = 1` Vulkan `Q8_0` dispatch (test-only) |
 | `QWEN4_XE_CACHE_WEIGHTS` | unset | Set `1` to enable transient `64 MiB` Vulkan `userptr` import caching when arenas are disabled |
 | `QWEN4_WEBUI_DIR` | unset | Override Web UI static directory when `--webui-dir` is omitted |
+| `QWEN4_AGENT` / `LLAMA_ARG_AGENT` | unset | Set `1` or `true` to enable `--agent` built-in server tools |
+| `QWEN4_AGENT_SANDBOX` | `<workspace>/tmp/qwen4-zhouyi-engine/agent-sandbox` | Override the canonical `--agent` write-sandbox directory |
 | `QWEN4_PROFILE` | unset | Set `1` to print per-pass `HC / GDN / QSA / MoE / head` millisecond timings to `stderr` |

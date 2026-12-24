@@ -48,6 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "agent_tools.h"
 #include "xe_backend.h"
 #include "engine.h"
 #include "gguf.h"
@@ -2106,6 +2107,8 @@ struct server_ctx {
     char               webui_dir[PATH_MAX];
     int                webui_enabled;
     int                ui_agent;
+    int                agent_enabled;
+    qwen4_agent_sandbox agent_sandbox;
 
     int                enable_ngram;
     int                enable_mtp;
@@ -3203,7 +3206,7 @@ static int is_api_path(const char *path, int accepts_html) {
     if (strncmp(path, "/v1/", 4) == 0) return 1;
     if (strcmp(path, "/health") == 0 || strcmp(path, "/props") == 0 ||
         strcmp(path, "/slots") == 0 || strcmp(path, "/tools") == 0 ||
-        strncmp(path, "/tools/", 7) == 0 ||
+        strncmp(path, "/tools/", 7) == 0 || strcmp(path, "/cors-proxy") == 0 ||
         strcmp(path, "/tokenize") == 0 || strcmp(path, "/detokenize") == 0 ||
         strcmp(path, "/chat/completions") == 0 || strcmp(path, "/completions") == 0) {
         return 1;
@@ -3212,6 +3215,281 @@ static int is_api_path(const char *path, int accepts_html) {
         return 1;
     }
     return 0;
+}
+
+static void copy_header_value(const char *hdr_buf, size_t hdr_len, const char *name,
+                              char *out, size_t out_cap) {
+    out[0] = '\0';
+    const char *v = find_header_ci(hdr_buf, hdr_len, name);
+    if (!v) return;
+    const char *eol = strstr(v, "\r\n");
+    size_t n = eol ? (size_t)(eol - v) : strlen(v);
+    while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
+    if (n >= out_cap) n = out_cap - 1u;
+    memcpy(out, v, n);
+    out[n] = '\0';
+}
+
+/* Block cross-site browser CSRF on `/tools` when `--api-key` is unset, while allowing
+ * same-origin Web UI (`http://<Host>`) and loopback origins. */
+static int origin_allowed_for_tools(const server_ctx *srv, const char *origin, const char *host_hdr) {
+    if (srv->api_key && srv->api_key[0]) return 1; /* already authenticated via Bearer token */
+    if (!origin || !origin[0]) return 1;           /* non-browser CLI/SDK client */
+    const char *oh = NULL;
+    if (strncasecmp(origin, "http://", 7) == 0) oh = origin + 7;
+    else if (strncasecmp(origin, "https://", 8) == 0) oh = origin + 8;
+    else return 0;
+
+    size_t oh_len = strcspn(oh, "/");
+    if (oh_len == 0) return 0;
+
+    /* Allow loopback origins (`localhost`, `127.0.0.1`, `[::1]`) */
+    if ((oh_len == 9 && strncasecmp(oh, "localhost", 9) == 0) ||
+        (oh_len > 10 && strncasecmp(oh, "localhost:", 10) == 0) ||
+        (oh_len == 9 && strncmp(oh, "127.0.0.1", 9) == 0) ||
+        (oh_len > 10 && strncmp(oh, "127.0.0.1:", 10) == 0) ||
+        (oh_len >= 5 && strncmp(oh, "[::1]", 5) == 0)) {
+        return 1;
+    }
+
+    /* Allow exact match against the request's `Host` header (e.g. `192.168.1.70:9932`, `sigma.local:9932`) */
+    if (host_hdr && host_hdr[0] && strlen(host_hdr) == oh_len &&
+        strncasecmp(oh, host_hdr, oh_len) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int fd;
+    int disconnected;
+} tool_sse_ctx;
+
+static int tool_sse_send_chunk(const char *chunk, size_t len, void *user) {
+    tool_sse_ctx *tc = (tool_sse_ctx *) user;
+    if (!tc || tc->disconnected || len == 0) return tc ? tc->disconnected : 1;
+    jbuf b;
+    jbuf_init(&b);
+    jbuf_append_str(&b, "data: {\"chunk\":");
+    jbuf_append_json_str_n(&b, chunk, len);
+    jbuf_append_str(&b, "}\n\n");
+    int rc = 0;
+    if (!b.data || send_all(tc->fd, b.data, b.len) != 0) {
+        tc->disconnected = 1;
+        rc = 1;
+    }
+    jbuf_free(&b);
+    return rc;
+}
+
+static int tool_sse_should_stop(void *user) {
+    tool_sse_ctx *tc = (tool_sse_ctx *) user;
+    if (!tc || tc->disconnected) return 1;
+    char peek_b;
+    ssize_t r = recv(tc->fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) {
+        tc->disconnected = 1;
+        return 1;
+    }
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        tc->disconnected = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static void handle_tools_get(const server_ctx *srv, int client_fd) {
+    if (!srv->agent_enabled) {
+        if (srv->ui_agent) {
+            send_json_response(client_fd, 200, "OK", "[]", 2);
+        } else {
+            send_openai_error(client_fd, 403, "Forbidden", "feature_disabled",
+                              "this feature is disabled (pass --agent to enable)");
+        }
+        return;
+    }
+    char *json = qwen4_agent_tools_list_json();
+    if (!json) {
+        send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "out of memory");
+        return;
+    }
+    send_json_response(client_fd, 200, "OK", json, strlen(json));
+    free(json);
+}
+
+static void handle_tools_post(const server_ctx *srv, int client_fd,
+                              const char *body, size_t body_len,
+                              const char *origin_hdr, const char *host_hdr,
+                              const char *cwd_hdr, const char *resp_type_hdr,
+                              const char *runtime_hdr) {
+    if (!srv->agent_enabled) {
+        send_openai_error(client_fd, 403, "Forbidden", "feature_disabled",
+                          "this feature is disabled (pass --agent to enable)");
+        return;
+    }
+    if (!origin_allowed_for_tools(srv, origin_hdr, host_hdr)) {
+        send_openai_error(client_fd, 403, "Forbidden", "permission_error",
+                          "Cross-origin /tools request rejected");
+        return;
+    }
+    if (runtime_hdr && runtime_hdr[0]) {
+        send_openai_error(client_fd, 403, "Forbidden", "permission_error",
+                          "x-tool-runtime override is not allowed when write sandboxing is active");
+        return;
+    }
+
+    jval *req = json_parse(body ? body : "", body_len);
+    if (!req || req->type != J_OBJ) {
+        jval_free(req);
+        send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                          "Invalid JSON body for POST /tools");
+        return;
+    }
+
+    const char *tool_name = jobj_str(req, "tool");
+    const jval *params    = jobj_get(req, "params");
+    const int   stream    = jobj_bool(req, "stream", 0);
+    if (!tool_name || !tool_name[0]) {
+        jval_free(req);
+        send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                          "Missing 'tool' string in POST /tools");
+        return;
+    }
+
+    /* Internal Web UI home/cwd probe (`requestServerHome` -> `file_glob_search` on `~`):
+     * point Web UI's default home straight at the write-sandbox root! */
+    if (!stream && strcmp(tool_name, "file_glob_search") == 0) {
+        jbuf gb;
+        jbuf_init(&gb);
+        jbuf_append_str(&gb, "{\"base\":");
+        jbuf_append_json_str(&gb, srv->agent_sandbox.root);
+        jbuf_append_str(&gb, ",\"entries\":[]}");
+        jval_free(req);
+        if (gb.data) send_json_response(client_fd, 200, "OK", gb.data, gb.len);
+        jbuf_free(&gb);
+        return;
+    }
+
+    if (!qwen4_agent_tool_is_known(tool_name)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "unknown tool '%s'", tool_name);
+        jval_free(req);
+        send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error", msg);
+        return;
+    }
+    if (stream && !qwen4_agent_tool_supports_stream(tool_name)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "tool '%s' does not support stream = true", tool_name);
+        jval_free(req);
+        send_openai_error(client_fd, 404, "Not Found", "invalid_request_error", msg);
+        return;
+    }
+
+    qwen4_agent_call call;
+    memset(&call, 0, sizeof(call));
+    call.cwd       = (cwd_hdr && cwd_hdr[0]) ? cwd_hdr : NULL;
+    call.resp_type = (resp_type_hdr && resp_type_hdr[0]) ? resp_type_hdr : NULL;
+
+    if (params && params->type == J_OBJ) {
+        call.path    = jobj_str(params, "path");
+        call.content = jobj_str(params, "content");
+        call.command = jobj_str(params, "command");
+        call.timeout_sec = (int) jobj_num(params, "timeout", 0.0);
+        int off = (int) jobj_num(params, "offset", jobj_num(params, "start_line", 1.0));
+        int lim = (int) jobj_num(params, "limit", 0.0);
+        int end_line = (int) jobj_num(params, "end_line", -1.0);
+        if (lim <= 0 && end_line >= off && off > 0) {
+            lim = end_line - off + 1;
+        }
+        call.offset = off;
+        call.limit  = lim;
+    }
+
+    if (stream) {
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        if (send_all(client_fd, sse_hdr, strlen(sse_hdr)) != 0) {
+            jval_free(req);
+            return;
+        }
+        tool_sse_ctx tctx = { .fd = client_fd, .disconnected = 0 };
+        char *err_msg = NULL;
+        char *unused_json = qwen4_agent_exec_bash(&srv->agent_sandbox, &call,
+                                                  tool_sse_send_chunk, tool_sse_should_stop, &tctx,
+                                                  &err_msg);
+        free(unused_json);
+        if (!tctx.disconnected) {
+            jbuf done_b;
+            jbuf_init(&done_b);
+            jbuf_append_str(&done_b, "data: {\"done\":true");
+            if (err_msg) {
+                jbuf_append_str(&done_b, ",\"error\":");
+                jbuf_append_json_str(&done_b, err_msg);
+            }
+            jbuf_append_str(&done_b, "}\n\n");
+            if (done_b.data) (void) send_all(client_fd, done_b.data, done_b.len);
+            jbuf_free(&done_b);
+        }
+        free(err_msg);
+        jval_free(req);
+        return;
+    }
+
+    char *resp_json = NULL;
+    if (strcmp(tool_name, "bash") == 0 || strcmp(tool_name, "exec_shell_command") == 0) {
+        resp_json = qwen4_agent_exec_bash(&srv->agent_sandbox, &call, NULL, NULL, NULL, NULL);
+    } else if (strcmp(tool_name, "read") == 0 || strcmp(tool_name, "read_file") == 0) {
+        resp_json = qwen4_agent_exec_read(&srv->agent_sandbox, &call);
+    } else if (strcmp(tool_name, "write") == 0 || strcmp(tool_name, "write_file") == 0) {
+        resp_json = qwen4_agent_exec_write(&srv->agent_sandbox, &call);
+    } else if (strcmp(tool_name, "edit") == 0 || strcmp(tool_name, "edit_file") == 0) {
+        qwen4_agent_edit_op *ops = NULL;
+        size_t n_ops = 0;
+        const jval *edits_arr = (params && params->type == J_OBJ) ? jobj_get(params, "edits") : NULL;
+        if (edits_arr && edits_arr->type == J_ARR && edits_arr->count > 0) {
+            ops = calloc(edits_arr->count, sizeof(*ops));
+            if (ops) {
+                for (size_t i = 0; i < edits_arr->count; i++) {
+                    const jval *it = edits_arr->items[i];
+                    if (!it || it->type != J_OBJ) { n_ops = 0; break; }
+                    const char *ot = jobj_str(it, "oldText");
+                    if (!ot) ot = jobj_str(it, "old_text");
+                    const char *nt = jobj_str(it, "newText");
+                    if (!nt) nt = jobj_str(it, "new_text");
+                    ops[n_ops].old_text = ot;
+                    ops[n_ops].new_text = nt ? nt : "";
+                    n_ops++;
+                }
+            }
+        } else if (params && params->type == J_OBJ) {
+            const char *ot = jobj_str(params, "oldText");
+            if (!ot) ot = jobj_str(params, "old_text");
+            const char *nt = jobj_str(params, "newText");
+            if (!nt) nt = jobj_str(params, "new_text");
+            if (ot) {
+                ops = calloc(1, sizeof(*ops));
+                if (ops) {
+                    ops[0].old_text = ot;
+                    ops[0].new_text = nt ? nt : "";
+                    n_ops = 1;
+                }
+            }
+        }
+        resp_json = qwen4_agent_exec_edit(&srv->agent_sandbox, call.cwd, call.path, ops, n_ops);
+        free(ops);
+    }
+
+    jval_free(req);
+    if (!resp_json) {
+        send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "out of memory");
+        return;
+    }
+    send_json_response(client_fd, 200, "OK", resp_json, strlen(resp_json));
+    free(resp_json);
 }
 
 static void handle_client(server_ctx *srv, int client_fd) {
@@ -3261,7 +3539,7 @@ static void handle_client(server_ctx *srv, int client_fd) {
         const char *cors =
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Conversation-Id\r\n"
+            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Conversation-Id, X-Tool-Cwd, X-Resp-Type, X-Tool-Runtime\r\n"
             "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
             "Content-Length: 0\r\n"
             "Connection: close\r\n\r\n";
@@ -3341,6 +3619,12 @@ static void handle_client(server_ctx *srv, int client_fd) {
         }
         body[content_len] = '\0';
     }
+    char origin_hdr[256], host_hdr[256], cwd_hdr[PATH_MAX], resp_type_hdr[64], runtime_hdr[128];
+    copy_header_value(hdr_buf, hdr_len, "Origin", origin_hdr, sizeof(origin_hdr));
+    copy_header_value(hdr_buf, hdr_len, "Host", host_hdr, sizeof(host_hdr));
+    copy_header_value(hdr_buf, hdr_len, "X-Tool-Cwd", cwd_hdr, sizeof(cwd_hdr));
+    copy_header_value(hdr_buf, hdr_len, "X-Resp-Type", resp_type_hdr, sizeof(resp_type_hdr));
+    copy_header_value(hdr_buf, hdr_len, "X-Tool-Runtime", runtime_hdr, sizeof(runtime_hdr));
     free(hdr_buf);
 
     if (strcmp(path, "/props") == 0) {
@@ -3355,7 +3639,25 @@ static void handle_client(server_ctx *srv, int client_fd) {
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/slots") == 0) {
         handle_slots(srv, client_fd);
     } else if (strcmp(method, "GET") == 0 && strcmp(path, "/tools") == 0) {
-        send_json_response(client_fd, 200, "OK", "[]", 2);
+        handle_tools_get(srv, client_fd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/tools") == 0) {
+        handle_tools_post(srv, client_fd, body ? body : "", content_len,
+                          origin_hdr, host_hdr, cwd_hdr, resp_type_hdr, runtime_hdr);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/tools/tasks/events") == 0) {
+        if (!srv->agent_enabled) {
+            send_openai_error(client_fd, 403, "Forbidden", "feature_disabled", "this feature is disabled");
+        } else {
+            const char *ev =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Connection: close\r\n\r\n"
+                "data: {\"type\":\"snapshot\",\"tasks\":[]}\n\n";
+            (void) send_all(client_fd, ev, strlen(ev));
+        }
+    } else if (strncmp(path, "/tools/", 7) == 0 || strcmp(path, "/cors-proxy") == 0) {
+        send_openai_error(client_fd, 403, "Forbidden", "feature_disabled", "this feature is disabled");
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/streams/lookup") == 0) {
         send_json_response(client_fd, 200, "OK", "[]", 2);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions/control") == 0) {
@@ -3638,8 +3940,17 @@ int main(int argc, char **argv) {
     int compact_mmproj = 0;
     const char *spec_type = NULL;
     const char *webui_arg = NULL;
+    const char *agent_sandbox_arg = NULL;
     int enable_webui = 1;
     int ui_agent = 1;
+    int agent_enabled = 0;
+    {
+        const char *ea = getenv("LLAMA_ARG_AGENT");
+        if (!ea || !ea[0]) ea = getenv("QWEN4_AGENT");
+        if (ea && (strcmp(ea, "1") == 0 || strcasecmp(ea, "true") == 0)) {
+            agent_enabled = 1;
+        }
+    }
     int use_npu = 0, use_xe = 0, cpu_only = 0;
     int ngram_n = 6;
     int ngram_m = 127;
@@ -3675,6 +3986,13 @@ int main(int argc, char **argv) {
             ui_agent = 1;
         } else if (strcmp(argv[i], "--no-ui-agent") == 0) {
             ui_agent = 0;
+        } else if (strcmp(argv[i], "--agent") == 0 || strcmp(argv[i], "-ag") == 0) {
+            agent_enabled = 1;
+            ui_agent = 1;
+        } else if (strcmp(argv[i], "--no-agent") == 0 || strcmp(argv[i], "-no-ag") == 0) {
+            agent_enabled = 0;
+        } else if (strcmp(argv[i], "--agent-sandbox") == 0 && i + 1 < argc) {
+            agent_sandbox_arg = argv[++i];
         } else if ((strcmp(argv[i], "--mtp-model") == 0 ||
                     strcmp(argv[i], "--spec-draft-model") == 0 ||
                     strcmp(argv[i], "-md") == 0) && i + 1 < argc) {
@@ -3725,6 +4043,7 @@ int main(int argc, char **argv) {
             printf("usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
                    "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                    "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
+                   "          [--agent | --no-agent] [--agent-sandbox <dir>]\n"
                    "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
                    "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--ple <engram.gguf>] [--warmup-file <file>]\n"
                    "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
@@ -3750,6 +4069,7 @@ int main(int argc, char **argv) {
                 "usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
                 "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                 "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
+                "          [--agent | --no-agent] [--agent-sandbox <dir>]\n"
                 "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
                 "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--ple <engram.gguf>] [--warmup-file <file>]\n"
                 "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
@@ -3772,7 +4092,18 @@ int main(int argc, char **argv) {
     srv->model_path_primary = paths[0];
     srv->api_key            = api_key;
     srv->default_effort     = default_effort;
-    srv->ui_agent           = ui_agent;
+    srv->ui_agent           = agent_enabled ? 1 : ui_agent;
+    srv->agent_enabled      = agent_enabled;
+    if (agent_enabled) {
+        if (qwen4_agent_sandbox_init(&srv->agent_sandbox, agent_sandbox_arg) != 0) {
+            fprintf(stderr, "engine_server: failed to initialize --agent write sandbox\n");
+            pthread_mutex_destroy(&srv->infer_lock);
+            free(srv);
+            return 1;
+        }
+        fprintf(stderr, "engine_server: --agent enabled (tools=bash,read,write,edit, sandbox=%s, landlock_abi=%d)\n",
+                srv->agent_sandbox.root, srv->agent_sandbox.landlock_abi);
+    }
     srv->enable_ngram       = 1;
     srv->enable_mtp         = (mtp_model && mtp_model[0]) ? 1 : 0;
     srv->mtp_draft_max      = mtp_draft_max;

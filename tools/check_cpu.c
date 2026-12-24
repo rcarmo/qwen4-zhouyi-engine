@@ -23,8 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include "agent_tools.h"
 #include "engine.h"
 #include "gguf.h"
 #include "hw_caps.h"
@@ -1066,6 +1068,190 @@ static int test_e2_e3_ngram_and_adaptive(void) {
     return 0;
 }
 
+static int stream_accum_cb(const char *chunk, size_t len, void *user) {
+    (void) chunk;
+    size_t *tot = (size_t *) user;
+    *tot += len;
+    return 0;
+}
+
+static int test_f1_agent_tools_sandbox(void) {
+    const char *run_dir = getenv("QWEN4_RUN_DIR");
+    if (!run_dir || !run_dir[0]) run_dir = getenv("TMPDIR");
+    ASSERT_TRUE(run_dir && run_dir[0], "QWEN4_RUN_DIR or TMPDIR set for sandbox test");
+
+    /* 1. Reject unsafe top-level roots */
+    qwen4_agent_sandbox bad_sb;
+    ASSERT_TRUE(qwen4_agent_sandbox_init(&bad_sb, "/") != 0, "reject '/' as write sandbox");
+    ASSERT_TRUE(qwen4_agent_sandbox_init(&bad_sb, "/etc") != 0, "reject '/etc' as write sandbox");
+
+    /* 2. Initialize isolated sandbox + sibling outside fixture inside QWEN4_RUN_DIR */
+    char base_tpl[PATH_MAX];
+    snprintf(base_tpl, sizeof(base_tpl), "%s/agent-ut-XXXXXX", run_dir);
+    ASSERT_TRUE(mkdtemp(base_tpl) != NULL, "mkdtemp inside QWEN4_RUN_DIR");
+
+    char sb_dir[PATH_MAX + 32], outside_dir[PATH_MAX + 32], outside_file[PATH_MAX + 64];
+    snprintf(sb_dir, sizeof(sb_dir), "%s/sandbox", base_tpl);
+    snprintf(outside_dir, sizeof(outside_dir), "%s/outside", base_tpl);
+    snprintf(outside_file, sizeof(outside_file), "%s/outside/secret.txt", base_tpl);
+    ASSERT_TRUE(mkdir(outside_dir, 0755) == 0, "mkdir outside_dir");
+    {
+        FILE *fp = fopen(outside_file, "wb");
+        ASSERT_TRUE(fp != NULL, "create outside_file");
+        fputs("DO_NOT_TOUCH\n", fp);
+        fclose(fp);
+    }
+
+    qwen4_agent_sandbox sb;
+    ASSERT_TRUE(qwen4_agent_sandbox_init(&sb, sb_dir) == 0, "init sandbox");
+
+    char *list_json = qwen4_agent_tools_list_json();
+    ASSERT_TRUE(list_json != NULL &&
+                strstr(list_json, "\"tool\":\"bash\"") &&
+                strstr(list_json, "\"tool\":\"read\"") &&
+                strstr(list_json, "\"tool\":\"write\"") &&
+                strstr(list_json, "\"tool\":\"edit\""),
+                "GET /tools JSON exposes bash, read, write, edit");
+    free(list_json);
+
+    /* 3. Write + Read pagination + Edit with +/- diff summary */
+    const char *src_code =
+        "#include <stdio.h>\n"
+        "\n"
+        "int add(int a, int b) {\n"
+        "    return a + b;\n"
+        "}\n"
+        "\n"
+        "int main(void) {\n"
+        "    printf(\"%d\\n\", add(1, 2));\n"
+        "    return 0;\n"
+        "}\n";
+    qwen4_agent_call wcall = { .path = "src/demo.c", .content = src_code };
+    char *wres = qwen4_agent_exec_write(&sb, &wcall);
+    ASSERT_TRUE(wres && strstr(wres, "\"plain_text_response\"") &&
+                strstr(wres, "10 lines) to src/demo.c"),
+                "write creates nested parent dirs and reports byte/line summary");
+    free(wres);
+
+    qwen4_agent_call rcall = { .path = "src/demo.c", .offset = 3, .limit = 3 };
+    char *rres = qwen4_agent_exec_read(&sb, &rcall);
+    ASSERT_TRUE(rres && strstr(rres, "int add(int a, int b)") &&
+                strstr(rres, "[5 more lines in file. Use offset=6 to continue.]"),
+                "read supports 1-based offset/limit pagination footer");
+    free(rres);
+
+    /* Disjoint 2-hunk edit -> line-numbered +/- diff summary */
+    qwen4_agent_edit_op edits_ok[2] = {
+        { .old_text = "    return a + b;",
+          .new_text = "    int sum = a + b;\n    return sum;" },
+        { .old_text = "    printf(\"%d\\n\", add(1, 2));",
+          .new_text = "    printf(\"sum=%d\\n\", add(20, 22));" },
+    };
+    char *eres = qwen4_agent_exec_edit(&sb, NULL, "src/demo.c", edits_ok, 2);
+    ASSERT_TRUE(eres && strstr(eres, "Successfully replaced 2 block(s) in src/demo.c (+3 -2 lines).") &&
+                strstr(eres, "-    4     return a + b;") &&
+                strstr(eres, "+    4     int sum = a + b;") &&
+                strstr(eres, "+    5     return sum;") &&
+                strstr(eres, "-    8     printf(") &&
+                strstr(eres, "+    9     printf("),
+                "edit returns PiClaw-style line-numbered +/- diff summary");
+    free(eres);
+
+    /* Reject overlapping edits and non-unique oldText */
+    qwen4_agent_edit_op edits_overlap[2] = {
+        { .old_text = "int sum = a + b;\n    return sum;", .new_text = "return a + b;" },
+        { .old_text = "return sum;\n}", .new_text = "return 0;\n}" },
+    };
+    char *eov = qwen4_agent_exec_edit(&sb, NULL, "src/demo.c", edits_overlap, 2);
+    ASSERT_TRUE(eov && strstr(eov, "\"error\"") && strstr(eov, "overlap"),
+                "edit rejects overlapping hunks");
+    free(eov);
+
+    qwen4_agent_edit_op edits_dup[1] = {
+        { .old_text = "return", .new_text = "return /*dup*/" },
+    };
+    char *edup = qwen4_agent_exec_edit(&sb, NULL, "src/demo.c", edits_dup, 1);
+    ASSERT_TRUE(edup && strstr(edup, "\"error\"") && strstr(edup, "must be unique"),
+                "edit rejects non-unique oldText");
+    free(edup);
+
+    /* 4. Path traversal (`..`) and symlink escape (`O_NOFOLLOW`) must fail closed */
+    qwen4_agent_call wtrav = { .path = "../outside/secret.txt", .content = "PWNED\n" };
+    char *tres = qwen4_agent_exec_write(&sb, &wtrav);
+    ASSERT_TRUE(tres && strstr(tres, "\"error\"") && strstr(tres, "write sandbox violation"),
+                "write blocks ../ traversal outside sandbox");
+    free(tres);
+
+    char sym_file[PATH_MAX + 32], sym_dir[PATH_MAX + 32];
+    snprintf(sym_file, sizeof(sym_file), "%s/link_file.txt", sb.root);
+    snprintf(sym_dir,  sizeof(sym_dir),  "%s/link_dir", sb.root);
+    ASSERT_TRUE(symlink(outside_file, sym_file) == 0, "create file symlink inside sandbox");
+    ASSERT_TRUE(symlink(outside_dir,  sym_dir)  == 0, "create dir symlink inside sandbox");
+
+    qwen4_agent_call wsym1 = { .path = "link_file.txt", .content = "PWNED\n" };
+    char *sres1 = qwen4_agent_exec_write(&sb, &wsym1);
+    ASSERT_TRUE(sres1 && strstr(sres1, "\"error\"") && strstr(sres1, "symlink"),
+                "write blocks leaf symlink escape");
+    free(sres1);
+
+    qwen4_agent_call wsym2 = { .path = "link_dir/escaped.txt", .content = "PWNED\n" };
+    char *sres2 = qwen4_agent_exec_write(&sb, &wsym2);
+    ASSERT_TRUE(sres2 && strstr(sres2, "\"error\"") && strstr(sres2, "write sandbox violation"),
+                "write blocks intermediate directory symlink escape");
+    free(sres2);
+
+    qwen4_agent_edit_op esym_op[1] = { { .old_text = "DO_NOT_TOUCH", .new_text = "PWNED" } };
+    char *sres3 = qwen4_agent_exec_edit(&sb, NULL, "link_file.txt", esym_op, 1);
+    ASSERT_TRUE(sres3 && strstr(sres3, "\"error\""), "edit blocks symlink escape");
+    free(sres3);
+
+    /* 5. Bash tool: in-sandbox write + here-doc + /dev/null allowed, outside write Landlock-blocked */
+    size_t streamed = 0;
+    qwen4_agent_call b_ok = {
+        .command = "cat <<'EOF' > hello_sh.txt 2>/dev/null\nsandboxed-ok\nEOF\ncat hello_sh.txt",
+        .timeout_sec = 10,
+    };
+    char *bres_ok = qwen4_agent_exec_bash(&sb, &b_ok, stream_accum_cb, NULL, &streamed, NULL);
+    ASSERT_TRUE(bres_ok && strstr(bres_ok, "sandboxed-ok") && streamed >= 12u,
+                "bash allows in-sandbox writes, here-docs ($TMPDIR), /dev/null, and streaming");
+    free(bres_ok);
+
+    if (sb.landlock_abi > 0) {
+        char cmd_escape[PATH_MAX + 128];
+        snprintf(cmd_escape, sizeof(cmd_escape), "echo PWNED > '%s'", outside_file);
+        qwen4_agent_call b_esc = { .command = cmd_escape, .timeout_sec = 10 };
+        char *bres_esc = qwen4_agent_exec_bash(&sb, &b_esc, NULL, NULL, NULL, NULL);
+        ASSERT_TRUE(bres_esc && strstr(bres_esc, "Command exited with code"),
+                    "Landlock kernel-blocks bash redirection outside sandbox");
+        free(bres_esc);
+    }
+
+    /* Verify outside_file is still 100% intact ("DO_NOT_TOUCH\n") */
+    {
+        char check_buf[64] = {0};
+        FILE *fp = fopen(outside_file, "rb");
+        ASSERT_TRUE(fp != NULL, "reopen outside_file");
+        size_t nr = fread(check_buf, 1, sizeof(check_buf) - 1u, fp);
+        fclose(fp);
+        ASSERT_TRUE(nr == 13u && strcmp(check_buf, "DO_NOT_TOUCH\n") == 0,
+                    "outside_file remained untouched across all escape attempts");
+    }
+
+    /* 6. Bash timeout kills runaway process group cleanly */
+    qwen4_agent_call b_to = { .command = "sleep 15", .timeout_sec = 1 };
+    char *bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
+    ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
+                "bash timeout terminates process group cleanly");
+    free(bres_to);
+
+    /* Clean up scratch directory */
+    char rm_cmd[PATH_MAX + 32];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", base_tpl);
+    int sys_rc = system(rm_cmd);
+    (void) sys_rc;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     qwen4_setup_omp_topology(argv, "300000");
     (void) qwen4_pin_perf_cpus();
@@ -1087,6 +1273,9 @@ int main(int argc, char **argv) {
 
     if (test_e2_e3_ngram_and_adaptive() != 0) return 1;
     printf("  PASS [E2/E3] ranked n-gram span selection, adaptive ladder & MTP fallback\n");
+
+    if (test_f1_agent_tools_sandbox() != 0) return 1;
+    printf("  PASS [F1] --agent bash/read/write/edit diff summaries, O_NOFOLLOW & Landlock write sandbox\n");
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--shards") == 0) {
