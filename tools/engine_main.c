@@ -564,6 +564,17 @@ int main(int argc, char **argv) {
             cpu_only = 1;
         } else if (strcmp(argv[i], "--compact-hc") == 0) {
             setenv("QWEN4_COMPACT_HC", "1", 1);
+        } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            free(owned_prompt);
+            printf("usage:\n"
+                   "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
+                   "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
+                   "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
+                   "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
+                   "     [--ngram-n N] [--ngram-m M] [--no-ngram-adaptive] [--no-ngram-rank]\n"
+                   "     <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+                   argv[0], argv[0]);
+            return 0;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             char *end = NULL;
             errno = 0;
@@ -607,7 +618,11 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "usage:\n"
             "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
-            "  %s --prompt \"text\" [--max-tokens N] [--npu | --xe | --cpu-only] [--mtp-model <mtp.gguf>] [--spec-type ngram-simple,draft-mtp] <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
+            "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
+            "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
+            "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
+            "     [--ngram-n N] [--ngram-m M] [--no-ngram-adaptive] [--no-ngram-rank]\n"
+            "     <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
             argv[0], argv[0]);
     return 2;
 }
