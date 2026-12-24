@@ -47,7 +47,7 @@ MMPROJ_MODEL ?= $(if $(wildcard $(MODEL_DIR)/mmproj-Qwen4-35B-A3B-Q8_0.gguf),$(M
 CIX_CPU_PORT ?= 9932
 CIX_CPU_CTX ?= 131072
 
-CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c
+CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c src/agent_tools.c
 QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o $(OBJDIR)/quant_x86.o $(OBJDIR)/quant_simd.o
 ifeq ($(ENABLE_XE),1)
 XE_OBJS := $(OBJDIR)/xe_backend.o
