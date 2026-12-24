@@ -70,7 +70,7 @@ struct qwen4_xe_ctx {
     VkCommandPool command_pool;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
-    VkPipeline pipeline, q8_batch_pipeline[5], moe_pipeline[3];
+    VkPipeline pipeline, q8_batch_pipeline[5], moe_pipeline[4];
     VkDescriptorPool descriptor_pool;
     VkDescriptorSet set;
     VkCommandBuffer cmd;
@@ -549,7 +549,7 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         if (ctx->moe_host_native && ctx->moe_scratch.memory) vkUnmapMemory(ctx->device, ctx->moe_scratch.memory);
         else free(ctx->moe_host);
         xe_release_import(ctx, &ctx->moe_scratch);
-        for (unsigned p = 0; p < 3; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
+        for (unsigned p = 0; p < 4; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
         for (unsigned p = 0; p < 5; ++p) if (ctx->q8_batch_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline[p], NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
@@ -1290,7 +1290,7 @@ void qwen4_xe_release_moe_arenas(void) {
 /* One submit per MoE block. Uses pre-populated coherent unified-RAM arenas when
  * available (zero userptr pins or dirty-page marks), or transient host imports. */
 static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
-                        size_t experts, const qwen4_xe_route *route, size_t count,
+                        size_t experts, const qwen4_xe_route *route, size_t count, int q4k_gu,
                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg,
                         const size_t *slots, const float *mix) {
     if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > QWEN4_XE_MOE_MAX_ROWS ||
@@ -1325,7 +1325,8 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         tiles[tile_count++] = (qwen4_xe_route){(uint32_t)i, (uint32_t)(j-i)};
         i = j;
     }
-    const size_t spans[8] = {rows * 8 * 292, experts * 512 * 8 * 84, experts * 512 * 8 * 84,
+    const size_t gu_row_bytes = q4k_gu ? (8u * 144u) : (8u * 84u);
+    const size_t spans[8] = {rows * 8 * 292, experts * 512 * gu_row_bytes, experts * 512 * gu_row_bytes,
                              experts * 2048 * 2 * 144, (count + tile_count) * sizeof(*route),
                              count * 512 * sizeof(float), count * 2 * 292, count * 2048 * sizeof(float)};
     if (ctx->limits.maxComputeWorkGroupCount[0] < 2048 ||
@@ -1343,7 +1344,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     }
     g_moe_attempts++;
     if (in_arena[0] && in_arena[1] && in_arena[2]) g_moe_arena_hits++;
-    for (uint32_t phase = 0; phase < 3; ++phase) if (!ctx->moe_pipeline[phase]) {
+    for (uint32_t phase = 0; phase < 4; ++phase) if (!ctx->moe_pipeline[phase]) {
         VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(phase) };
         VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
             .dataSize = sizeof(phase), .pData = &phase };
@@ -1403,15 +1404,16 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->moe_timestamps, 0);
     }
     const uint32_t workgroups[] = {256, 2, 512};
-    for (uint32_t phase = 0; phase < 3; ++phase) {
+    for (uint32_t step = 0; step < 3; ++step) {
+        uint32_t phase = (step == 0 && q4k_gu) ? 3u : step;
         vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->moe_pipeline[phase]);
         uint32_t params[] = { phase, (uint32_t)count };
         vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
-        vkCmdDispatch(ctx->cmd, workgroups[phase], (uint32_t)(phase == 1 ? count : tile_count), 1);
+        vkCmdDispatch(ctx->cmd, workgroups[step], (uint32_t)(step == 1 ? count : tile_count), 1);
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = phase == 2 ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT };
+            .dstAccessMask = step == 2 ? VK_ACCESS_HOST_READ_BIT : VK_ACCESS_SHADER_READ_BIT };
         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            phase == 2 ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            step == 2 ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
     if (ctx->moe_timestamps)
         vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->moe_timestamps, 1);
@@ -1483,17 +1485,28 @@ unlock:
     return rc;
 }
 
+int qwen4_xe_moe_group_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
+                          const qwen4_xe_route *route, size_t count, int q4k_gu, float *out, qwen4_xe_moe_timing *timing) {
+    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, NULL, NULL, NULL, NULL);
+}
+
 int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
                        const qwen4_xe_route *route, size_t count, float *out, qwen4_xe_moe_timing *timing) {
-    return xe_moe_group(input, rows, weights, experts, route, count, out, timing, NULL, NULL, NULL, NULL);
+    return xe_moe_group(input, rows, weights, experts, route, count, 0, out, timing, NULL, NULL, NULL, NULL);
 }
 
 /* The supplied work must execute batched CPU-only projections; callbacks
  * running single-row Xe operations or mutating mappings are not permitted. */
+int qwen4_xe_moe_block_ex(const uint8_t *input, size_t rows, const uint8_t *const *weights, size_t experts,
+                          const qwen4_xe_route *route, size_t count, int q4k_gu, const size_t *slots, const float *mix,
+                          float *out, float *parts, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
+    (void)parts;
+    if (rows < 2 || rows > QWEN4_XE_MOE_MAX_ROWS || count != rows*8 || !slots || !mix || !out || !work) return 1;
+    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, work, arg, slots, mix);
+}
+
 int qwen4_xe_moe_block(const uint8_t *input, size_t rows, const uint8_t *const *weights, size_t experts,
                        const qwen4_xe_route *route, size_t count, const size_t *slots, const float *mix,
                        float *out, float *parts, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
-    (void)parts;
-    if (rows < 2 || rows > QWEN4_XE_MOE_MAX_ROWS || count != rows*8 || !slots || !mix || !out || !work) return 1;
-    return xe_moe_group(input, rows, weights, experts, route, count, out, timing, work, arg, slots, mix);
+    return qwen4_xe_moe_block_ex(input, rows, weights, experts, route, count, 0, slots, mix, out, parts, timing, work, arg);
 }

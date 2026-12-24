@@ -205,7 +205,7 @@ fail:
 }
 #endif
 
-int gguf_open(gguf_file *f, const char *path) {
+static int gguf_open_internal(gguf_file *f, const char *path, int random_ro) {
     if (!f || !path) {
         errno = EINVAL;
         return -1;
@@ -224,11 +224,21 @@ int gguf_open(gguf_file *f, const char *path) {
         f->base = NULL;
         goto fail;
     }
-    qwen4_advise_huge((void *) f->base, f->file_size);
+    if (random_ro) {
+#if defined(__linux__)
+        (void) madvise((void *) f->base, f->file_size, MADV_RANDOM);
+#ifdef MADV_NOHUGEPAGE
+        (void) madvise((void *) f->base, f->file_size, MADV_NOHUGEPAGE);
+#endif
+        (void) posix_fadvise(f->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+    } else {
+        qwen4_advise_huge((void *) f->base, f->file_size);
+    }
 
 #if defined(QWEN4_HAVE_XE)
     /* Parse and validate the same snapshot that inference will read. */
-    size_t shared_bytes = gguf_try_shared_reflink(f);
+    size_t shared_bytes = random_ro ? 0u : gguf_try_shared_reflink(f);
 #endif
     const uint8_t *base = (const uint8_t *) f->base;
     const uint8_t *p = base;
@@ -328,7 +338,9 @@ int gguf_open(gguf_file *f, const char *path) {
         if (gguf_validate_tensor_span(f, &f->tensors[i]) != 0) goto fail;
     }
 #if defined(QWEN4_HAVE_XE)
-    qwen4_xe_track_mapping(f->base, f->file_size, shared_bytes);
+    if (!random_ro) {
+        qwen4_xe_track_mapping(f->base, f->file_size, shared_bytes);
+    }
 #endif
     return 0;
 
@@ -336,6 +348,14 @@ fail:
     gguf_close(f);
     errno = EINVAL;
     return -1;
+}
+
+int gguf_open(gguf_file *f, const char *path) {
+    return gguf_open_internal(f, path, 0);
+}
+
+int gguf_open_random_ro(gguf_file *f, const char *path) {
+    return gguf_open_internal(f, path, 1);
 }
 
 void gguf_close(gguf_file *f) {

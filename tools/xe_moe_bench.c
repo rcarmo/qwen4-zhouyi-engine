@@ -100,6 +100,66 @@ done:
     return rc;
 }
 
+static int measure_q4k_gu_parity(forward_pass_ctx *ctx) {
+    /* Verify PHASE=3 (Q4_K gate+up SwiGLU) against CPU Q4_K MoE using arena-resident Q4_K blocks. */
+    const size_t rows = 32u, n = rows * QWEN4_N_EMBD;
+    float *input = malloc(n * sizeof(float));
+    float *cpu   = malloc(n * sizeof(float));
+    float *gpu   = malloc(n * sizeof(float));
+    int rc = -1;
+    if (!input || !cpu || !gpu) goto done;
+    for (size_t t = 0; t < rows; ++t)
+        if (engine_embed_token(ctx, 100 + (int)t, input + t * QWEN4_N_EMBD) != 0) goto done;
+
+    qwen4_block_ctx saved = ctx->blocks[1];
+    ctx->blocks[1].gate_exps       = saved.down_exps;
+    ctx->blocks[1].up_exps         = ctx->blocks[36].down_exps;
+    ctx->blocks[1].gate_exp_type   = GGML_T_Q4_K;
+    ctx->blocks[1].up_exp_type     = GGML_T_Q4_K;
+    ctx->blocks[1].gate_exp_stride = 512u * (QWEN4_N_EMBD / 256u) * 144u;
+    ctx->blocks[1].up_exp_stride   = 512u * (QWEN4_N_EMBD / 256u) * 144u;
+
+    int cpu_rc = engine_run_block_moe(ctx, 1, input, rows, cpu);
+    const qwen4_block_ctx q4blk = ctx->blocks[1];
+    ctx->blocks[1] = saved;
+    if (cpu_rc != 0) goto done;
+
+    float scores[32u * QWEN4_N_EXPERTS], route_weights[32u * QWEN4_TOP_K];
+    int ids[32u * QWEN4_TOP_K];
+    uint8_t q8[32u * INPUT_BYTES];
+    if (expert_router_select_rows(&q4blk.router, input, rows, scores, ids, route_weights)) goto done;
+    for (size_t t = 0; t < rows; ++t) q8k_quant_row(input + t * QWEN4_N_EMBD, q8 + t * INPUT_BYTES, QWEN4_N_EMBD);
+
+    qwen4_xe_route route[32u * QWEN4_TOP_K];
+    size_t slots[32u * QWEN4_TOP_K];
+    size_t cnt = 0;
+    unsigned max_e = 0;
+    for (unsigned e = 0; e < QWEN4_N_EXPERTS; ++e) {
+        for (size_t i = 0; i < rows * QWEN4_TOP_K; ++i) if ((unsigned)ids[i] == e) {
+            route[cnt] = (qwen4_xe_route){(uint32_t)(i / QWEN4_TOP_K), e};
+            slots[cnt++] = i;
+            max_e = e;
+        }
+    }
+    const uint8_t *weights[3] = { q4blk.gate_exps, q4blk.up_exps, q4blk.down_exps };
+    shared_job job = { &q4blk, input, rows, gpu };
+    qwen4_xe_moe_timing timing = {0};
+    if (qwen4_xe_moe_block_ex(q8, rows, weights, max_e + 1u, route, cnt, 1, slots, route_weights,
+                              gpu, NULL, &timing, shared_work, &job) != 0) goto done;
+
+    float err = 0.0f;
+    for (size_t j = 0; j < n; ++j) {
+        if (!isfinite(cpu[j]) || !isfinite(gpu[j])) goto done;
+        err = fmaxf(err, fabsf(cpu[j] - gpu[j]));
+    }
+    printf("%s q4k_gu_phase3 rows=%zu device_ms=%.3f max_abs=%.8g\n",
+           err < 3e-5f ? "PASS" : "FAIL", rows, timing.device_ms, (double) err);
+    if (err < 3e-5f) rc = 0;
+done:
+    free(input); free(cpu); free(gpu);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     setenv("QWEN4_XE_MOE_MIN_ROWS", "0", 1);
     if (argc != 4 || qwen4_xe_enable() != 0) {
@@ -119,6 +179,7 @@ int main(int argc, char **argv) {
         for (size_t rows = 16; rows <= MAX_ROWS; rows *= 2)
             if (measure(ctx, layers[i], rows) != 0) goto cleanup;
     }
+    if (measure_q4k_gu_parity(ctx) != 0) goto cleanup;
     rc = 0;
 cleanup:
     forward_pass_cleanup(ctx);

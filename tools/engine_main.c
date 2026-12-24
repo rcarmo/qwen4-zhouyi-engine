@@ -678,6 +678,8 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "--mmproj") == 0 || strcmp(argv[i], "-mm") == 0) && i + 1 < argc) {
             sopts.mmproj_model = argv[++i];
             use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--ple") == 0 && i + 1 < argc) {
+            setenv("QWEN4_PLE_PATH", argv[++i], 1);
         } else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
             sopts.image_path = argv[++i];
             use_spec_cli = 1;
@@ -754,7 +756,7 @@ int main(int argc, char **argv) {
                    "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
                    "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
                    "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
-                   "     [--mmproj <mmproj.gguf>] [--image <img.jpg>] [--compact-mmproj]\n"
+                   "     [--mmproj <mmproj.gguf>] [--image <img.jpg>] [--compact-mmproj] [--ple <engram.gguf>]\n"
                    "     [--temp F] [--top-k N] [--top-p F] [--presence-penalty F] [--dry-multiplier F]\n"
                    "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
                    "     [--ngram-n N] [--ngram-m M] [--no-ngram-adaptive] [--no-ngram-rank]\n"

@@ -82,6 +82,7 @@ Open `http://<host-ip>:9932/` for the bundled Chat UI (with `Off` / `Low` / `Hig
 - **[Architecture & Math Spec](docs/architecture.md)** — Module map, 3-shard GGUF layout, why `Q8_0` weights exist & how `output_q2h` eliminates `Q8_0` draft bottlenecks, and exact `qwen4exp` equations.
 - **[Zhouyi v3 NPU Kernels & VLIW Codegen](docs/npu-kernels.md)** — Pure-C X2 VLIW TEC assembler (`q2k`, `q8f`, `f16`), zero-copy ASID0 expert/dense arenas, cooperative NPU/CPU overlap, and driver safety rules.
 - **[Prefix Caching, CoW Slabs & Speculation](docs/prefix-caching-and-speculation.md)** — 2 MiB CoW GDN slabs, `vllm#75424` in-pass multi-checkpoint export & branched KV tails, `vllm#75697` reasoning-aware eviction, `MTP2` + Ranked N-Gram, and `DFlash2` roofline analysis.
+- **[Repetition Loop Root Causes, Sampling & Weight Repair](docs/qwen4-loop-mitigation-report.md)** — GDN/`</think>` state attractors, uncalibrated `IQ4_NL` PLE + 2-bit SwiGLU analysis, DRY/window penalties, `<think>` circuit-breaker, `--ple` override, and `RCO8` `Q4_K` weight repair.
 - **[Benchmarks & Tuning Reference](docs/benchmarks.md)** — Full post-load prefill, decode, TTFT, and per-subsystem `QWEN4_PROFILE=1` tables plus environment variables.
 - **[Local Pi Provider Setup](docs/pi-provider.md)** — `~/.pi/agent/models.json` configuration, tool-call token-ID replay, and multi-turn coding-agent usage.
 - **[Implementation Tracker](plan.md)** — Verification gates, checklist history, and SHA-256 provenance.

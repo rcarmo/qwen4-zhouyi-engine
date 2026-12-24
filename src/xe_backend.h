@@ -57,10 +57,17 @@ typedef struct { double import_ms, submit_ms, device_ms; } qwen4_xe_moe_timing;
 int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
                        size_t experts, const qwen4_xe_route *route, size_t count,
                        float *out, qwen4_xe_moe_timing *timing);
+int qwen4_xe_moe_group_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
+                          size_t experts, const qwen4_xe_route *route, size_t count,
+                          int q4k_gu, float *out, qwen4_xe_moe_timing *timing);
 int qwen4_xe_moe_block(const uint8_t *input, size_t rows, const uint8_t *const *weights,
                        size_t experts, const qwen4_xe_route *route, size_t count,
                        const size_t *slots, const float *mix, float *out, float *parts,
                        qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg);
+int qwen4_xe_moe_block_ex(const uint8_t *input, size_t rows, const uint8_t *const *weights,
+                          size_t experts, const qwen4_xe_route *route, size_t count,
+                          int q4k_gu, const size_t *slots, const float *mix, float *out, float *parts,
+                          qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg);
 #else
 static inline int qwen4_xe_enable(void) { return -1; }
 static inline int qwen4_xe_is_enabled(void) { return 0; }

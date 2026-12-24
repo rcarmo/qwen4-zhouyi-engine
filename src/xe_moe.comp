@@ -40,6 +40,16 @@ uvec4 q4_words(uint w, uint grp) {
     uint sb=grp/2, wq=(w+16+(sb/2)*32+(grp%2)*32/2)/4;
     return (uvec4(d[wq],d[wq+1],d[wq+2],d[wq+3]) >> ((sb%2)*4)) & 0x0f0f0f0fu;
 }
+vec2 q4_gu_scales(uint w, uint grp, bool up) {
+    uint sb=grp/2, p=sb%4;
+    uint s = sb<4 ? gu(w+4+p,up)&63 : (gu(w+12+p,up)&15) | ((gu(w+4+p,up)>>6)<<4);
+    uint m = sb<4 ? gu(w+8+p,up)&63 : (gu(w+12+p,up)>>4) | ((gu(w+8+p,up)>>6)<<4);
+    return unpackHalf2x16(gu_word(w,up)) * vec2(s,m);
+}
+uvec4 q4_gu_words(uint w, uint grp, bool up) {
+    uint sb=grp/2, wq=w+16+(sb/2)*32+(grp%2)*16;
+    return (uvec4(gu_word(wq,up),gu_word(wq+4,up),gu_word(wq+8,up),gu_word(wq+12,up)) >> ((sb%2)*4)) & 0x0f0f0f0fu;
+}
 int dot16(uvec4 packed, ivec4 a) {
     return dotPacked4x8EXT(packed.x,a.x) + dotPacked4x8EXT(packed.y,a.y) +
            dotPacked4x8EXT(packed.z,a.z) + dotPacked4x8EXT(packed.w,a.w);
@@ -77,7 +87,7 @@ void main() {
     }
     uvec2 batch=route[pc.count+tile];
     uint expert=route[batch.x].y;
-    if (PHASE==0) {
+    if (PHASE==0 || PHASE==3) {
         uint row0=row*2;
         for (uint base=0; base<batch.y; base+=TILE) {
             uint n=min(TILE, batch.y-base);
@@ -85,11 +95,21 @@ void main() {
             [[unroll]] for (uint t=0; t<TILE; ++t) acc[t]=vec4(0);
             for (uint i=lane; i<128; i+=32) {
                 uint block=i/16, grp=i%16;
-                uint w0=(expert*512+row0)*672+block*84, w1=w0+672;
-                uvec4 gw0=q2_words(w0,grp,false), uw0=q2_words(w0,grp,true);
-                vec2  gs0=q2_scales(w0,grp,false), us0=q2_scales(w0,grp,true);
-                uvec4 gw1=q2_words(w1,grp,false), uw1=q2_words(w1,grp,true);
-                vec2  gs1=q2_scales(w1,grp,false), us1=q2_scales(w1,grp,true);
+                uvec4 gw0, uw0, gw1, uw1;
+                vec2  gs0, us0, gs1, us1;
+                if (PHASE==0) {
+                    uint w0=(expert*512+row0)*672+block*84, w1=w0+672;
+                    gw0=q2_words(w0,grp,false); uw0=q2_words(w0,grp,true);
+                    gs0=q2_scales(w0,grp,false); us0=q2_scales(w0,grp,true);
+                    gw1=q2_words(w1,grp,false); uw1=q2_words(w1,grp,true);
+                    gs1=q2_scales(w1,grp,false); us1=q2_scales(w1,grp,true);
+                } else {
+                    uint w0=(expert*512+row0)*1152+block*144, w1=w0+1152;
+                    gw0=q4_gu_words(w0,grp,false); uw0=q4_gu_words(w0,grp,true);
+                    gs0=q4_gu_scales(w0,grp,false); us0=q4_gu_scales(w0,grp,true);
+                    gw1=q4_gu_words(w1,grp,false); uw1=q4_gu_words(w1,grp,true);
+                    gs1=q4_gu_scales(w1,grp,false); us1=q4_gu_scales(w1,grp,true);
+                }
                 [[unroll]] for (uint t=0; t<TILE; ++t) if (t<n) {
                     uint a=route[batch.x+base+t].x*584+block*73, o=a+1+grp*4;
                     ivec4 words=ivec4(x[o],x[o+1],x[o+2],x[o+3]);

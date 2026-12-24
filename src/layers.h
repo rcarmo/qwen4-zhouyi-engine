@@ -144,6 +144,7 @@ typedef struct {
     uint64_t     engram_misses;
     size_t       verify_cap;
     float       *verify_norm_hist; /* [verify_cap * QWEN4_HC_DIM] for matmul-free partial rollback */
+    gguf_file   *owned_ple_file;   /* optional --ple / QWEN4_PLE_PATH sidecar GGUF */
 } ple_ctx;
 
 int  ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx);
