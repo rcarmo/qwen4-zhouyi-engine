@@ -107,6 +107,9 @@ int    q2h_pack_from_q8_0(const uint8_t *B_q8, uint8_t *B_q2h, size_t N, size_t 
 int    q2h_pack_from_any(const void *B_w, uint32_t w_type, uint8_t *B_q2h, size_t N, size_t K);
 int    matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
                                size_t N, size_t K, int *out_best_id, float *out_top1_prob);
+int    matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
+                                    size_t N, size_t K, int *out_best_id, float *out_top1_prob,
+                                    int *out_top2_id, float *out_top2_prob);
 int    matmul_q2h_rescore_any(const float *arow, const uint8_t *B_q2h,
                               const void *B_w, uint32_t w_type,
                               size_t N, size_t K, int *out_best_id, float *out_top1_prob);

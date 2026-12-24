@@ -3298,6 +3298,8 @@ int main(int argc, char **argv) {
             use_npu = 0;
         } else if (strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = 1;
+        } else if (strcmp(argv[i], "--compact-hc") == 0) {
+            setenv("QWEN4_COMPACT_HC", "1", 1);
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "engine_server: unknown option '%s'\n", argv[i]);
             return 2;
