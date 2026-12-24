@@ -85,6 +85,7 @@ typedef struct {
 
 void gguf_file_init_empty(gguf_file *f);
 int gguf_open(gguf_file *f, const char *path);
+int gguf_open_random_ro(gguf_file *f, const char *path);
 void gguf_close(gguf_file *f);
 
 const gguf_tensor_info *gguf_find_tensor(const gguf_file *f, const char *name);

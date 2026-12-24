@@ -167,8 +167,8 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
         blk->down_exps = (const uint8_t *) dd;
 #if defined(QWEN4_HAVE_XE)
         if (qwen4_xe_is_enabled() &&
-            blk->gate_exp_type == GGML_T_Q2_K &&
-            blk->up_exp_type   == GGML_T_Q2_K &&
+            ((blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K) ||
+             (blk->gate_exp_type == GGML_T_Q4_K && blk->up_exp_type == GGML_T_Q4_K)) &&
             blk->down_exp_type == GGML_T_Q4_K) {
             const uint8_t *ag = NULL, *au = NULL, *ad = NULL;
             if (qwen4_xe_setup_moe_arena((const uint8_t *) gd, gs,
@@ -747,8 +747,9 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         }
 
         xe_shared_job job = { blk, c_in, chunk, c_out };
-        if (qwen4_xe_moe_block(c_q8k, chunk, weights, max_e + 1u, route, tot,
-                               slots, c_w, c_out, NULL, NULL, xe_shared_cb, &job) != 0) {
+        const int q4k_gu = (blk->gate_exp_type == GGML_T_Q4_K) ? 1 : 0;
+        if (qwen4_xe_moe_block_ex(c_q8k, chunk, weights, max_e + 1u, route, tot,
+                                  q4k_gu, slots, c_w, c_out, NULL, NULL, xe_shared_cb, &job) != 0) {
             rc = 1;
             break;
         }
@@ -1076,7 +1077,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 
 #if defined(QWEN4_HAVE_XE)
     if (qwen4_xe_is_enabled() && !ctx->npu_prefill &&
-        blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
+        ((blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K) ||
+         (blk->gate_exp_type == GGML_T_Q4_K && blk->up_exp_type == GGML_T_Q4_K)) &&
         blk->down_exp_type == GGML_T_Q4_K) {
         size_t xe_min_rows = 384u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");

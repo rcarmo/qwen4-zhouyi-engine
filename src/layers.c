@@ -13,6 +13,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -1125,6 +1130,33 @@ void qwen4_recurrent_state_free(void *state_cache) {
  * 2. Per-Layer Embedding (PLE, block 1)
  * ============================================================================ */
 
+#if defined(__linux__)
+static void ple_advise_span(const gguf_file *shard, const gguf_tensor_info *t, int drop_pages) {
+    if (!shard || !t || !shard->base || shard->base == MAP_FAILED) return;
+    uint64_t nbytes = 0;
+    if (gguf_tensor_nbytes(t, &nbytes) != 0 || nbytes == 0) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    size_t page = (size_t) ps;
+    uintptr_t p0 = (uintptr_t) gguf_tensor_ptr(shard, t);
+    uintptr_t p1 = p0 + (uintptr_t) nbytes;
+    uintptr_t a0 = (p0 + page - 1u) & ~(uintptr_t)(page - 1u);
+    uintptr_t a1 = p1 & ~(uintptr_t)(page - 1u);
+    if (a1 <= a0) return;
+    (void) madvise((void *) a0, (size_t)(a1 - a0), MADV_RANDOM);
+#ifdef MADV_NOHUGEPAGE
+    (void) madvise((void *) a0, (size_t)(a1 - a0), MADV_NOHUGEPAGE);
+#endif
+    if (drop_pages) {
+        (void) madvise((void *) a0, (size_t)(a1 - a0), MADV_DONTNEED);
+        if (shard->fd >= 0) {
+            off_t foff = (off_t)(a0 - (uintptr_t) shard->base);
+            (void) posix_fadvise(shard->fd, foff, (off_t)(a1 - a0), POSIX_FADV_DONTNEED);
+        }
+    }
+}
+#endif
+
 int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
     if (!ctx || !set) return -1;
     memset(ctx, 0, sizeof(*ctx));
@@ -1176,15 +1208,58 @@ int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
     }
     if (n_mul < ngram || n_off < (size_t) ctx->n_heads || n_vocab < (size_t) ctx->n_heads) return -1;
 
+    uint64_t min_rows_needed = 0;
+    for (int h = 0; h < ctx->n_heads; h++) {
+        if (ctx->head_vocab_sizes[h] == 0 ||
+            ctx->head_offsets[h] > UINT64_MAX - ctx->head_vocab_sizes[h]) return -1;
+        uint64_t end_row = ctx->head_offsets[h] + ctx->head_vocab_sizes[h];
+        if (end_row > min_rows_needed) min_rows_needed = end_row;
+    }
+
     const gguf_file *shard = NULL;
     const gguf_tensor_info *table = gguf_set_find_tensor(set, "per_layer_token_embd.weight", &shard);
-    if (!table || !shard || table->ndim != 2 ||
-        table->dims[0] != (uint64_t) ctx->head_dim ||
-        ggml_weight_row_bytes(table->type, (size_t) ctx->head_dim) == 0) return -1;
-    ctx->table_iq4nl = gguf_tensor_ptr(shard, table);
-    ctx->table_type = table->type;
-    ctx->table_row_bytes = ggml_weight_row_bytes(table->type, (size_t) ctx->head_dim);
-    ctx->table_rows = (size_t) table->dims[1];
+    const char *ple_override = getenv("QWEN4_PLE_PATH");
+    if (ple_override && ple_override[0]) {
+        ctx->owned_ple_file = calloc(1, sizeof(gguf_file));
+        if (!ctx->owned_ple_file) return -1;
+        if (gguf_open_random_ro(ctx->owned_ple_file, ple_override) != 0) {
+            fprintf(stderr, "ple: failed to open --ple override '%s'\n", ple_override);
+            free(ctx->owned_ple_file);
+            ctx->owned_ple_file = NULL;
+            return -1;
+        }
+        const gguf_tensor_info *ov = gguf_find_tensor(ctx->owned_ple_file, "per_layer_token_embd.weight");
+        if (!ov || ov->ndim != 2 || ov->dims[0] != (uint64_t) ctx->head_dim ||
+            ov->dims[1] < min_rows_needed ||
+            ggml_weight_row_bytes(ov->type, (size_t) ctx->head_dim) == 0) {
+            fprintf(stderr, "ple: invalid per_layer_token_embd.weight in '%s'\n", ple_override);
+            gguf_close(ctx->owned_ple_file);
+            free(ctx->owned_ple_file);
+            ctx->owned_ple_file = NULL;
+            return -1;
+        }
+        ctx->table_iq4nl     = gguf_tensor_ptr(ctx->owned_ple_file, ov);
+        ctx->table_type      = ov->type;
+        ctx->table_row_bytes = ggml_weight_row_bytes(ov->type, (size_t) ctx->head_dim);
+        ctx->table_rows      = (size_t) ov->dims[1];
+#if defined(__linux__)
+        if (shard && table) ple_advise_span(shard, table, 1);
+#endif
+        fprintf(stderr, "ple: using external table '%s' (ggml_type=%u, row_bytes=%zu, rows=%zu)\n",
+                ple_override, ctx->table_type, ctx->table_row_bytes, ctx->table_rows);
+    } else {
+        if (!table || !shard || table->ndim != 2 ||
+            table->dims[0] != (uint64_t) ctx->head_dim ||
+            table->dims[1] < min_rows_needed ||
+            ggml_weight_row_bytes(table->type, (size_t) ctx->head_dim) == 0) return -1;
+        ctx->table_iq4nl     = gguf_tensor_ptr(shard, table);
+        ctx->table_type      = table->type;
+        ctx->table_row_bytes = ggml_weight_row_bytes(table->type, (size_t) ctx->head_dim);
+        ctx->table_rows      = (size_t) table->dims[1];
+#if defined(__linux__)
+        ple_advise_span(shard, table, 0);
+#endif
+    }
 
     const uint64_t key_dims[2] = {2048, QWEN4_HC_DIM};
     const uint64_t val_dims[2] = {2048, 2048};
@@ -1205,6 +1280,7 @@ int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
     ctx->conv1d = gguf_set_require_tensor(set, name, GGML_T_BF16, 2, conv_dims, NULL);
     if (!(ctx->table_iq4nl && ctx->ple_key && ctx->ple_value && ctx->norm_key &&
           ctx->norm_query && ctx->norm_conv && ctx->conv1d)) {
+        ple_cleanup(ctx);
         return -1;
     }
     uint32_t esets = QWEN4_PLE_ENGRAM_SETS;
@@ -1222,7 +1298,10 @@ int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
     ctx->engram_sets = esets;
     ctx->engram_cache = calloc((size_t) esets * QWEN4_PLE_ENGRAM_WAYS,
                                sizeof(ple_engram_entry));
-    if (!ctx->engram_cache) return -1;
+    if (!ctx->engram_cache) {
+        ple_cleanup(ctx);
+        return -1;
+    }
     return 0;
 }
 
@@ -1738,6 +1817,10 @@ int ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, 
 
 void ple_cleanup(ple_ctx *ctx) {
     if (!ctx) return;
+    if (ctx->owned_ple_file) {
+        gguf_close(ctx->owned_ple_file);
+        free(ctx->owned_ple_file);
+    }
     free(ctx->engram_cache);
     free(ctx->verify_norm_hist);
     memset(ctx, 0, sizeof(*ctx));

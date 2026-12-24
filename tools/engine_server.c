@@ -3680,6 +3680,8 @@ int main(int argc, char **argv) {
             mtp_model = argv[++i];
         } else if ((strcmp(argv[i], "--mmproj") == 0 || strcmp(argv[i], "-mm") == 0) && i + 1 < argc) {
             mmproj_model = argv[++i];
+        } else if (strcmp(argv[i], "--ple") == 0 && i + 1 < argc) {
+            setenv("QWEN4_PLE_PATH", argv[++i], 1);
         } else if (strcmp(argv[i], "--compact-mmproj") == 0) {
             compact_mmproj = 1;
         } else if (strcmp(argv[i], "--compact-mmproj-q2k") == 0) {
@@ -3723,7 +3725,7 @@ int main(int argc, char **argv) {
                    "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                    "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                    "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
-                   "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--warmup-file <file>]\n"
+                   "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--ple <engram.gguf>] [--warmup-file <file>]\n"
                    "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                    "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                    "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
@@ -3742,13 +3744,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (npaths != 3 || port <= 0 || port > 65535) {
+    if (npaths < 1 || npaths > 3 || port <= 0 || port > 65535) {
         fprintf(stderr,
                 "usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
                 "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                 "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                 "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
-                "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--warmup-file <file>]\n"
+                "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--ple <engram.gguf>] [--warmup-file <file>]\n"
                 "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                 "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                 "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
@@ -3796,7 +3798,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (gguf_set_open(&srv->set, paths, 3) != 0) {
+    if (gguf_set_open(&srv->set, paths, npaths) != 0) {
         fprintf(stderr, "engine_server: failed to open GGUF shards\n");
         pthread_mutex_destroy(&srv->infer_lock);
         free(srv);

@@ -108,13 +108,13 @@ bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include sta
 XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user enable --now qwen4-cix-sigma-lan.service
 ```
 
-This exposes the Web UI at `http://192.168.1.70:9932/` (`http://sigma.local:9932/`) and the OpenAI API at `http://192.168.1.70:9932/v1`. Register `local-cix/qwen4-cix-mtp` in `<workspace>/.pi/agent/models.json` (PiClaw) and `~/.pi/agent/models.json` (`pi` CLI):
+This exposes the Web UI at `http://192.168.1.70:9932/` (`http://sigma.local:9932/`) and the OpenAI API at `http://192.168.1.70:9932/v1`. Register `local-cix/qwen4-xe-mtp` in `<workspace>/.pi/agent/models.json` (PiClaw) and `~/.pi/agent/models.json` (`pi` CLI):
 
 ```json
 {
   "providers": {
     "local-cix": {
-      "name": "Sigma Qwen4 CIX Engine (Xe + MTP2)",
+      "name": "Sigma Qwen4 Engine (Xe + MTP2)",
       "baseUrl": "http://127.0.0.1:9932/v1",
       "api": "openai-completions",
       "apiKey": "none",
@@ -133,8 +133,8 @@ This exposes the Web UI at `http://192.168.1.70:9932/` (`http://sigma.local:9932
       },
       "models": [
         {
-          "id": "qwen4-cix-mtp",
-          "name": "Qwen4 35B-A3B CIX Q2_K + MTP2 (Sigma Xe, 128K)",
+          "id": "qwen4-xe-mtp",
+          "name": "qwen4-xe-mtp",
           "reasoning": true,
           "thinkingLevelMap": {
             "off": "off",

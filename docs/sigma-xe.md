@@ -16,9 +16,9 @@ QWEN4_X86_SIMD=avx-vnni bash scripts/project-env.sh make check-cix-quant GGML_CP
 
 The GGML oracle is test-only. Use llama.cpp revision `8a7564c5257d9cf6ff4220a2a50845f189522db0`. Repeat with `QWEN4_X86_SIMD=scalar` and `avx2` to check the other dispatch paths. The original CIX `Hi` fixture generates token IDs `11 271 40 1044 4313 310 958 279`, with and without the external MTP sidecar.
 
-## Run the CIX MTP profile on Sigma
+## Run the Xe MTP profile on Sigma
 
-The persistent LAN user unit `qwen4-cix-sigma-lan.service` (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, staged under `~/.local/lib/qwen4-zhouyi-engine`) serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-cix-mtp`, PiClaw provider `local-cix/qwen4-cix-mtp`) with `--xe --compact-hc --reasoning-effort low`. Pass `--api-key <key>` if authentication is required outside a trusted LAN.
+The persistent LAN user unit `qwen4-cix-sigma-lan.service` (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, staged under `~/.local/lib/qwen4-zhouyi-engine`) serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-xe-mtp`, PiClaw provider `local-cix/qwen4-xe-mtp`) with `--xe --compact-hc --reasoning-effort low`, the `Qwen4-35B-A3B-Q2_K-RCO8` shards (`8` RCO-critical MoE layers upgraded to `Q4_K`), and `--ple` pointing at the lossless `BF16` Engram sidecar (see [`docs/qwen4-loop-mitigation-report.md`](qwen4-loop-mitigation-report.md)). Pass `--api-key <key>` if authentication is required outside a trusted LAN.
 
 For a foreground CPU-only loopback instance, use:
 
@@ -148,6 +148,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--mtp-model <path>`, `--spec-draft-model`, `-md` | both | none | Path to the `blk.40` `Q8_0` MTP sidecar GGUF |
 | `--mtp-draft-max <N>` | both | `2` | Maximum MTP draft depth per verification pass (`1`–`127`) |
 | `--mmproj <path>`, `-mm <path>` | both | none | Path to `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`585.7 MiB`, `qwen3vl_merger`). Enables OpenAI `image_url` / base64 image inputs and sets `vision: true` on `/props` and `/v1/models` |
+| `--ple <path>` | both | none | Override `per_layer_token_embd.weight` with an external GGUF (`BF16`, `Q8_0`, `Q5_1`, or `IQ4_NL`) mapped `MADV_RANDOM | MADV_NOHUGEPAGE`, dropping Shard 2's unused `11.52 GB` `IQ4_NL` pages |
 | `--compact-mmproj` / `--compact-mmproj-q2k` | both | off | Compact `--mmproj` weights in RAM to zero-padded `Q4_K` (`254.3 MiB`) or `Q2_K` (`148.3 MiB`) and release GGUF page cache. Default `Q8_0` preserves fine-print OCR accuracy and avoids load-time requantisation |
 | `--image <path>` | CLI | none | Encode a local image (PNG/JPEG/BMP/GIF/TGA/PPM) with `--mmproj` and inject its 3D `IMRoPE` visual tokens into `engine_main` |
 | `--warmup-file <path>` | server | none | Pre-evaluate a text or JSON chat prompt at server startup and retain its prefix checkpoint |
@@ -187,6 +188,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_COMPACT_HC` | unset | Set `1` (or pass `--compact-hc`) to quantise all remaining `BF16` `HC` matrices to `Q8_0` at load time |
 | `QWEN4_HC_FFN_BF16` | unset | Set `1` to keep `blk.*.hc_ffn_down_inject` in raw `BF16` instead of `Q8_0` |
 | `QWEN4_ENGRAM_SETS` | `1024` (`4096` entries) | Set count (`64`–`16384`, 4 ways/set) for the Block-1 PLE Engram cache |
+| `QWEN4_PLE_PATH` | unset | Path to external `--ple` `per_layer_token_embd.weight` GGUF override |
 | `QWEN4_DISABLE_WY_GDN` | unset | Set `1` to disable `BT = 64` WY chunked Gated Delta-Net prefill |
 | `QWEN4_PREFILL_CHUNK` | `1024` (`--xe`) / `1344` (`--npu`) / `256` (CPU) | Unsplit prompt prefill chunk size in tokens (`64`–`4096`) |
 | `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 normalised probability gate (`0.0` disables gating) |
