@@ -187,6 +187,9 @@ int forward_pass_run_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tok
 int forward_pass_run_tree2_greedy(forward_pass_ctx *ctx, const int tokens[3],
                                   int out_argmax_ids[3], float *out_h_nextn,
                                   qwen4_state_checkpoint *out_ckpt0);
+int forward_pass_run_tree2_ex(forward_pass_ctx *ctx, const int tokens[3],
+                              float *output_logits, float *out_h_nextn,
+                              qwen4_state_checkpoint *out_ckpt0);
 int forward_pass_select_tree2_branch2(forward_pass_ctx *ctx,
                                       const qwen4_state_checkpoint *post_t0_ckpt,
                                       int alt_tok0);

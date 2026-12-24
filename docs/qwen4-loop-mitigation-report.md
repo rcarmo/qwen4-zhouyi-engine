@@ -85,7 +85,11 @@ with default `dry_multiplier` $m_{\text{dry}} = 0.8$ and `dry_base` $b = 1.75$. 
 | HTTP request with explicit `"temperature": 0` (no penalty fields) | `0.00` | — | — | `0.00` | `0.00` | `fast_greedy = 1` (`forward_pass_run_greedy_ex` + `tree2`) |
 | `engine_main` CLI without sampling flags | `0.00` | — | — | `0.00` | `0.00` | `fast_greedy = 1` (`check-shards` bit-exact) |
 
-`qwen4_params_has_penalties()` returns `0` when all penalties are neutral, preserving `fast_greedy` without allocating `logits_buf` (`[verify_cap, 248320]` FP32).
+`qwen4_params_has_penalties()` returns `0` when all penalties are neutral, preserving `fast_greedy` without allocating `logits_buf` (`[verify_cap, 248320]` FP32). When stochastic sampling or penalties are active (`!fast_greedy`):
+
+- **Zero-malloc $O(V)$ stack Top-$K$ filter (`sample_token_from_logits`):** Scans the `248,320` vocabulary logits in one pass with an AVX2 `_mm256_max_ps` pre-pass and a stack-resident `tok_cand_t top[256]` running-threshold insertion table (`0.09 ms/row` vs `~42 ms/row` for `malloc` + `qsort(248,320)`), preserving lowest-ID tie-breaking.
+- **Unbiased stochastic 2-branch `tree2` verification (`forward_pass_run_tree2_ex`):** When `n_draft == 1` and `mtp_p1 < 0.65 && mtp_p2 >= 0.18`, evaluates `[id_last, top1, top2]` in one `T = 3` tree pass, draws a single sample `s0` from penalised row 0, and commits either Branch 1 (`s0 == top1`) or Branch 2 (`s0 == top2`, via `forward_pass_select_tree2_branch2`) with zero distributional bias.
+- **Prompt-safe DRY n-gram gating:** Copy-based n-gram drafting remains enabled for prompt-context `[0 .. n_prompt)` 6-gram matches and only yields to neural `MTP2` when `[pen_base .. cur)` ends in a repeated `>= 4`-gram self-loop.
 
 ### Automatic `<think>` loop circuit-breaker (`qwen4_detect_token_loop`)
 
@@ -138,7 +142,8 @@ All offline, shader, hardware-parity, GGML-oracle, and paired checkpoint benchma
 | Checkpoint configuration | Cold `706`-tok prefill | Warm `64`-tok decode | `MTP2` acceptance (`target_passes`) | Iris Xe arena hits |
 |---|---:|---:|---:|---:|
 | Original `Q2_K` (`IQ4_NL` PLE, `40/40` `Q2_K` MoE) | `15,211.2 ms` (`46.41 tok/s`) | `51.48 ms/tok` (`19.43 tok/s`) | `29/30` (`25` passes) | `81/81` `Q8_0`, `40/40` MoE |
-| Repaired `Q2_K-RCO8` + lossless `BF16` `--ple` (`+960 MiB` RAM) | `15,215.4 ms` (`46.40 tok/s`) | `52.63 ms/tok` (`19.00 tok/s`) | `30/33` (`24` passes) | `81/81` `Q8_0`, `40/40` MoE |
+| Repaired `Q2_K-RCO8` + lossless `BF16` `--ple` (`+960 MiB` RAM, greedy) | `15,215.4 ms` (`46.40 tok/s`) | `52.63 ms/tok` (`19.00 tok/s`) | `30/33` (`24` passes) | `81/81` `Q8_0`, `40/40` MoE |
+| Repaired `Q2_K-RCO8` + lossless `BF16` `--ple` (`temp=0.6, dry=0.8, pres=0.4`) | `15,215.4 ms` (`46.40 tok/s`) | `55.34 ms/tok` (`18.07 tok/s`, up from `10.23 tok/s` pre-`C63`) | `34/41` (`29` passes) | `81/81` `Q8_0`, `40/40` MoE |
 
 Cold prefill throughput matches within `0.03%`, warm decode remains at `19.00 tok/s`, and `MTP2` completes the `64`-token generation in one fewer target verification pass (`24` vs `25`) because the `Q4_K` terminal layers (`blk.38`, `blk.39`) and lossless `BF16` PLE align closer to the `Q8_0` `blk.40` MTP sidecar.
 

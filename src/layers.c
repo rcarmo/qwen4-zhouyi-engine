@@ -2150,23 +2150,37 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
     const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
     const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+    int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
+#if defined(QWEN4_HAVE_XE)
+    if (fuse_core_q8 && qwen4_xe_is_enabled() && (size_t) seq_len >= xe_dense_min_rows())
+        fuse_core_q8 = 0;
 #endif
-    for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
-        int kh = h % QWEN4_SSM_K_HEADS;
-        const float *h_init = init_base + (size_t) h * head_elems;
-        float *h_work       = work_base + (size_t) h * head_elems;
+    uint8_t core_q8[16u * (4096u / 32u) * 34u];
 
-        if (use_wy_gdn) {
-            /* [G5] WY Chunked Gated Delta-Net (`BT = 64`):
-             * Factors 64-token sequential state updates into L1-resident `[128 x 128] x [128 x 64]`
-             * NEON matrix multiplications, cutting `conv` DRAM reads by 512x and state updates by 64x
-             * while preserving exact `vllm#75424` multi-offset in-pass checkpoint exports! */
-            float Q_blk[64][128], K_blk[64][128], V_blk[64][128];
-            float Delta[64][128], P_mat[64][128], L_mat[64][64];
-            double gamma[64];
-            float egamma[64], beta_c[64];
+    if (use_wy_gdn) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t h_beg = 0, h_end = (size_t) QWEN4_SSM_V_HEADS;
+            qwen4_omp_range((size_t) QWEN4_SSM_V_HEADS, tid, nth, &h_beg, &h_end);
+            for (size_t h_u = h_beg; h_u < h_end; h_u++) {
+                int h = (int) h_u;
+                int kh = h % QWEN4_SSM_K_HEADS;
+                const float *h_init = init_base + (size_t) h * head_elems;
+                float *h_work       = work_base + (size_t) h * head_elems;
+
+                /* [G5] WY Chunked Gated Delta-Net (`BT = 64`) */
+                float Q_blk[64][128], K_blk[64][128], V_blk[64][128];
+                float Delta[64][128], P_mat[64][128], L_mat[64][64];
+                double gamma[64];
+                float egamma[64], beta_c[64];
 
             for (int c0 = 0; c0 < seq_len; c0 += 64) {
                 const int B = (c0 + 64 <= seq_len) ? 64 : (seq_len - c0);
@@ -2563,76 +2577,133 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                     }
                 }
             }
-        } else {
-            for (int j = 0; j < QWEN4_SSM_STATE_DIM; j++) {
-                const size_t r_off = (size_t) j * QWEN4_SSM_STATE_DIM;
-                float *dst_row = h_work + r_off;
-                int next_s = 0;
-                while (next_s < n_snaps && snap_indices[next_s] < 0) next_s++;
-
                 for (int t = 0; t < seq_len; t++) {
-                    float branch2_row[QWEN4_SSM_STATE_DIM];
-                    const float *src_row = (t == 0) ? (h_init + r_off)
-                                         : ((tree_fork && t == 2)
-                                            ? (snap_bases[0] + (size_t) h * head_elems + r_off)
-                                            : dst_row);
-                    float *cur_dst = (tree_fork && t == 2) ? branch2_row : dst_row;
-                    const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
-                    const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
-                    const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
-                    const float *q = conv_t + kh * QWEN4_SSM_STATE_DIM;
-                    const float *k = conv_t + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
-                    const float vj = conv_t[(2 * QWEN4_SSM_K_HEADS + h) * QWEN4_SSM_STATE_DIM + j];
-#ifdef __ARM_FEATURE_SVE
-                    float dot = gdn_scale_dot_cow_128(cur_dst, src_row, k, gate_ht);
-                    float delta = (vj - dot) * beta_ht;
-                    float attn = gdn_mad_dot_128(cur_dst, k, delta, q);
-#else
-                    float dot = 0.0f, delta, attn = 0.0f;
+                    const float *z = qkvz + (size_t) t * 12288u + 8192u;
+                    float *core_ht = core + (size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM;
+                    rms_norm_inplace(core_ht, ctx->norm_weight, QWEN4_SSM_STATE_DIM, ctx->rms_eps);
 #if defined(__x86_64__)
-                    if (qwen4_x86_get_kernels()->has_avx2) {
-                        dot = gdn_scale_dot_cow_x86(cur_dst, src_row, k, gate_ht);
-                        delta = (vj - dot) * beta_ht;
-                        attn = gdn_mad_dot_x86(cur_dst, k, delta, q);
+                    if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                        float sig_z[QWEN4_SSM_STATE_DIM];
+                        qwen4_x86_get_kernels()->sigmoid_vec(sig_z, z + h * QWEN4_SSM_STATE_DIM, QWEN4_SSM_STATE_DIM);
+                        for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) core_ht[d] *= sig_z[d];
                     } else
 #endif
                     {
-                        for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) {
-                            float v = src_row[i] * gate_ht;
-                            cur_dst[i] = v;
-                            dot += v * k[i];
-                        }
-                        delta = (vj - dot) * beta_ht;
-                        for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) cur_dst[i] += delta * k[i];
-                        for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) attn += cur_dst[i] * q[i];
-                    }
-#endif
-                    core[(size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM + j] = attn * inv_sqrt_dim;
-
-                    while (next_s < n_snaps && snap_indices[next_s] == t) {
-                        if (snap_bases[next_s]) {
-                            memcpy(snap_bases[next_s] + (size_t) h * head_elems + r_off,
-                                   dst_row, QWEN4_SSM_STATE_DIM * sizeof(float));
-                        }
-                        next_s++;
+                        for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
+                            core_ht[d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
                     }
                 }
             }
         }
-        for (int t = 0; t < seq_len; t++) {
-            const float *z = qkvz + (size_t) t * 12288u + 8192u;
-            float *core_ht = core + (size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM;
-            rms_norm_inplace(core_ht, ctx->norm_weight, QWEN4_SSM_STATE_DIM, ctx->rms_eps);
-#if defined(__x86_64__)
-            if (qwen4_x86_get_kernels()->sigmoid_vec) {
-                float sig_z[QWEN4_SSM_STATE_DIM];
-                qwen4_x86_get_kernels()->sigmoid_vec(sig_z, z + h * QWEN4_SSM_STATE_DIM, QWEN4_SSM_STATE_DIM);
-                for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) core_ht[d] *= sig_z[d];
-            } else
+    } else {
+        /* Short-batch decode & speculative verify (`T = 1..31`):
+         * 128 fine-grained 32-row tiles via capacity-weighted qwen4_omp_range (zero E-core tail stalls!)
+         * + L1d-resident `row_l1[128]` multi-step recurrence (writes cold 60 MiB DRAM state ONCE!). */
+#ifdef _OPENMP
+#pragma omp parallel
 #endif
-            {
-                for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
-                    core_ht[d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t tile_beg = 0, tile_end = (size_t) QWEN4_SSM_V_HEADS * 4u;
+            qwen4_omp_range((size_t) QWEN4_SSM_V_HEADS * 4u, tid, nth, &tile_beg, &tile_end);
+            for (size_t tile = tile_beg; tile < tile_end; tile++) {
+                const int h  = (int)(tile / 4u);
+                const int kh = h % QWEN4_SSM_K_HEADS;
+                const int j0 = (int)(tile % 4u) * 32;
+                const int j1 = j0 + 32;
+                const float *h_init = init_base + (size_t) h * head_elems;
+                float *h_work       = work_base + (size_t) h * head_elems;
+
+                for (int j = j0; j < j1; j++) {
+                    const size_t r_off = (size_t) j * QWEN4_SSM_STATE_DIM;
+                    float *dst_row = h_work + r_off;
+                    float row_l1[QWEN4_SSM_STATE_DIM] __attribute__((aligned(32)));
+                    float branch2_row[QWEN4_SSM_STATE_DIM] __attribute__((aligned(32)));
+                    int next_s = 0;
+                    while (next_s < n_snaps && snap_indices[next_s] < 0) next_s++;
+
+                    for (int t = 0; t < seq_len; t++) {
+                        const float *src_row = (t == 0) ? (h_init + r_off)
+                                             : ((tree_fork && t == 2)
+                                                ? (snap_bases[0] + (size_t) h * head_elems + r_off)
+                                                : row_l1);
+                        float *cur_dst = (tree_fork && t == 2) ? branch2_row : row_l1;
+                        const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
+                        const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                        const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                        const float *q = conv_t + kh * QWEN4_SSM_STATE_DIM;
+                        const float *k = conv_t + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
+                        const float vj = conv_t[(2 * QWEN4_SSM_K_HEADS + h) * QWEN4_SSM_STATE_DIM + j];
+#ifdef __ARM_FEATURE_SVE
+                        float dot = gdn_scale_dot_cow_128(cur_dst, src_row, k, gate_ht);
+                        float delta = (vj - dot) * beta_ht;
+                        float attn = gdn_mad_dot_128(cur_dst, k, delta, q);
+#else
+                        float dot = 0.0f, delta, attn = 0.0f;
+#if defined(__x86_64__)
+                        if (qwen4_x86_get_kernels()->has_avx2) {
+                            dot = gdn_scale_dot_cow_x86(cur_dst, src_row, k, gate_ht);
+                            delta = (vj - dot) * beta_ht;
+                            attn = gdn_mad_dot_x86(cur_dst, k, delta, q);
+                        } else
+#endif
+                        {
+                            for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) {
+                                float v = src_row[i] * gate_ht;
+                                cur_dst[i] = v;
+                                dot += v * k[i];
+                            }
+                            delta = (vj - dot) * beta_ht;
+                            for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) cur_dst[i] += delta * k[i];
+                            for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) attn += cur_dst[i] * q[i];
+                        }
+#endif
+                        core[(size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM + j] = attn * inv_sqrt_dim;
+
+                        while (next_s < n_snaps && snap_indices[next_s] == t) {
+                            if (snap_bases[next_s]) {
+                                memcpy(snap_bases[next_s] + (size_t) h * head_elems + r_off,
+                                       row_l1, QWEN4_SSM_STATE_DIM * sizeof(float));
+                            }
+                            next_s++;
+                        }
+                    }
+                    memcpy(dst_row, row_l1, QWEN4_SSM_STATE_DIM * sizeof(float));
+                }
+            }
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+            size_t h_beg = 0, h_end = (size_t) QWEN4_SSM_V_HEADS;
+            qwen4_omp_range((size_t) QWEN4_SSM_V_HEADS, tid, nth, &h_beg, &h_end);
+            for (size_t h_u = h_beg; h_u < h_end; h_u++) {
+                int h = (int) h_u;
+                for (int t = 0; t < seq_len; t++) {
+                    const float *z = qkvz + (size_t) t * 12288u + 8192u;
+                    float *core_ht = core + (size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM;
+                    rms_norm_inplace(core_ht, ctx->norm_weight, QWEN4_SSM_STATE_DIM, ctx->rms_eps);
+#if defined(__x86_64__)
+                    if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                        float sig_z[QWEN4_SSM_STATE_DIM];
+                        qwen4_x86_get_kernels()->sigmoid_vec(sig_z, z + h * QWEN4_SSM_STATE_DIM, QWEN4_SSM_STATE_DIM);
+                        for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) core_ht[d] *= sig_z[d];
+                    } else
+#endif
+                    {
+                        for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
+                            core_ht[d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
+                    }
+                    if (fuse_core_q8) {
+                        q8_0_quant_row(core_ht,
+                                       core_q8 + (size_t) t * (128u * 34u) + (size_t) h * (4u * 34u),
+                                       128u);
+                    }
+                }
             }
         }
     }
@@ -2679,9 +2750,14 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     }
 
     if (ctx->out_type == GGML_T_Q8_0) {
-        if (run_coop_out_q8_0(ctx->npu, use_npu_ssm, ctx->block_idx * 2 + 1,
-                              core, (const uint8_t *) ctx->out_weight,
-                              output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+        if (fuse_core_q8) {
+            if (matmul_q8_0_prequant_cpu(core_q8, (const uint8_t *) ctx->out_weight,
+                                         output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+        } else {
+            if (run_coop_out_q8_0(ctx->npu, use_npu_ssm, ctx->block_idx * 2 + 1,
+                                  core, (const uint8_t *) ctx->out_weight,
+                                  output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+        }
     } else if (matmul_any_f32(core, ctx->out_weight, ctx->out_type, output,
                               (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
     rc = 0;

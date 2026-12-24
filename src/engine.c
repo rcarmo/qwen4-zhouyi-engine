@@ -37,6 +37,45 @@ static ENGINE_AVX2 inline int moe_madd_check_2048_x86(float *dst, const float *e
     }
     return _mm256_testz_si256(bad, bad) ? 0 : -1;
 }
+
+static ENGINE_AVX2 inline int check_finite_f32_x86(const float *buf, size_t n) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i bad = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 15u < n; i += 16u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(buf + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(buf + i + 8u));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(v0, exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(v1, exp_mask), exp_mask));
+    }
+    if (!_mm256_testz_si256(bad, bad)) return -1;
+    for (; i < n; i++) if (!isfinite(buf[i])) return -1;
+    return 0;
+}
+#endif
+static inline int check_finite_f32_buf(const float *buf, size_t n) {
+#if defined(__x86_64__)
+    if (qwen4_x86_get_kernels()->has_avx2) return check_finite_f32_x86(buf, n);
+#endif
+    for (size_t i = 0; i < n; i++) if (!isfinite(buf[i])) return -1;
+    return 0;
+}
+
+static inline void moe_swiglu_apply(float *dst, const float *gs, const float *us, size_t n) {
+#if defined(__x86_64__)
+    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (xk->silu_vec) {
+        xk->silu_vec(dst, gs, n);
+        for (size_t i = 0; i < n; i++) dst[i] *= us[i];
+        return;
+    }
+#endif
+    for (size_t i = 0; i < n; i++) {
+        float g = gs[i];
+        dst[i] = (g / (1.0f + expf(-g))) * us[i];
+    }
+}
+#if !defined(__x86_64__)
 #endif
 static inline int moe_madd_check_2048(float *dst, const float *eo, float w) {
 #if defined(__x86_64__)
@@ -816,7 +855,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         const int nth_moe = 1;
 #endif
         if (nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type)) {
-            /* Hybrid >8-thread team (e.g. 4P + 8E): 32-way sub-tiled dynamic steal! */
+            /* Hybrid >8-thread team (4P + 8E): 64-way capacity-weighted qwen4_omp_range (zero E-core tail stalls!) */
             float act_all[QWEN4_TOP_K][QWEN4_FFN_EXP];
             uint8_t act_q8k[QWEN4_TOP_K][(QWEN4_FFN_EXP / 256) * 292];
             const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
@@ -837,10 +876,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         matmul_q8k_any_prequant(x_q8k, uw[k] + r0 * u_rb, blk->up_exp_type,   us, 1, 128u, QWEN4_N_EMBD) != 0) {
                         any_exp_fail = 1;
                     } else {
-                        for (size_t i = 0; i < 128u; i++) {
-                            float g = gs[i];
-                            act_all[k][r0 + i] = (g / (1.0f + expf(-g))) * us[i];
-                        }
+                        moe_swiglu_apply(&act_all[k][r0], gs, us, 128u);
                     }
                 }
 #ifdef _OPENMP
@@ -887,7 +923,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 
 #if defined(QWEN4_HAVE_XE)
     if (n_rows >= 5u && qwen4_xe_is_enabled() && !ctx->npu_prefill &&
-        blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K &&
+        ((blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K) ||
+         (blk->gate_exp_type == GGML_T_Q4_K && blk->up_exp_type == GGML_T_Q4_K)) &&
         blk->down_exp_type == GGML_T_Q4_K) {
         size_t xe_min_rows = 384u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
@@ -977,7 +1014,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             const int nth_s = 1;
 #endif
             if (nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u) {
-                /* Hybrid >8-thread team: 4-way sub-tiling per active expert eliminates E-core tail stalls! */
+                /* Hybrid >8-thread team (4P + 8E): 8-way sub-tiled qwen4_omp_range + AVX2 silu_vec! */
                 float act_s_stk[32 * QWEN4_FFN_EXP];
                 uint8_t act_qs_stk[32 * (QWEN4_FFN_EXP / 256u) * 292u];
                 float   *act_s  = tot_s <= 32u ? act_s_stk  : ctx->moe_act_all;
@@ -1005,11 +1042,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                             fail_s = 1;
                         } else {
                             for (size_t r = 0; r < cnt; r++) {
-                                float *da = act_s + (off + r) * QWEN4_FFN_EXP + r0;
-                                for (size_t i = 0; i < 128u; i++) {
-                                    float g = gs[r * 128u + i];
-                                    da[i] = (g / (1.0f + expf(-g))) * us[r * 128u + i];
-                                }
+                                moe_swiglu_apply(act_s + (off + r) * QWEN4_FFN_EXP + r0,
+                                                 gs + r * 128u, us + r * 128u, 128u);
                             }
                         }
                     }
@@ -1724,11 +1758,8 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                     if (qwen4_xe_dense_q8_0_f32_ncol_coop(last_norm, ctx->output_weight, output_logits,
                                                           logit_rows, xe_n, (size_t) ctx->vocab_size,
                                                           QWEN4_N_EMBD, xe_head_logits_cb, &hj) == 0) {
-                        int bad_l = 0;
-                        for (size_t v = 0; v < logit_rows * (size_t) ctx->vocab_size; v++) {
-                            if (!isfinite(output_logits[v])) { bad_l = 1; break; }
-                        }
-                        if (bad_l) goto cleanup;
+                        if (check_finite_f32_buf(output_logits, logit_rows * (size_t) ctx->vocab_size) != 0)
+                            goto cleanup;
                         if (out_argmax_ids) {
                             for (size_t r = 0; r < logit_rows; r++) {
                                 const float *row = output_logits + r * (size_t) ctx->vocab_size;
@@ -1751,9 +1782,8 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
                 goto cleanup;
             }
-            for (size_t v = 0; v < logit_rows * (size_t) ctx->vocab_size; v++) {
-                if (!isfinite(output_logits[v])) goto cleanup;
-            }
+            if (check_finite_f32_buf(output_logits, logit_rows * (size_t) ctx->vocab_size) != 0)
+                goto cleanup;
             if (out_argmax_ids) {
                 for (size_t r = 0; r < logit_rows; r++) {
                     const float *row = output_logits + r * (size_t) ctx->vocab_size;
@@ -1810,6 +1840,16 @@ int forward_pass_run_tree2_greedy(forward_pass_ctx *ctx, const int tokens[3],
     const int s0 = 0;
     qwen4_state_checkpoint *arr[1] = {out_ckpt0};
     return forward_pass_run_impl(ctx, tokens, 3, 1, 1, NULL, out_argmax_ids, out_h_nextn,
+                                 1, &s0, arr);
+}
+
+int forward_pass_run_tree2_ex(forward_pass_ctx *ctx, const int tokens[3],
+                              float *output_logits, float *out_h_nextn,
+                              qwen4_state_checkpoint *out_ckpt0) {
+    if (!out_ckpt0 || !output_logits) return -1;
+    const int s0 = 0;
+    qwen4_state_checkpoint *arr[1] = {out_ckpt0};
+    return forward_pass_run_impl(ctx, tokens, 3, 1, 1, output_logits, NULL, out_h_nextn,
                                  1, &s0, arr);
 }
 
