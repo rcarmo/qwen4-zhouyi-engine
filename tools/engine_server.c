@@ -2431,6 +2431,7 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->dry_base           = (float) jobj_num(req, "dry_base", 1.75);
     gp->dry_allowed_length = (int) jobj_num(req, "dry_allowed_length", 2.0);
     gp->dry_penalty_last_n = (int) jobj_num(req, "dry_penalty_last_n", 256.0);
+    gp->penalize_prompt    = jobj_bool(req, "penalize_prompt", is_chat ? 0 : 1);
     gp->think_loop_break   = jobj_bool(req, "think_loop_break", is_chat ? srv->think_loop_break : 0);
     gp->think_start_id     = srv->sp.id_think_start;
     gp->think_end_id       = srv->sp.id_think_end;

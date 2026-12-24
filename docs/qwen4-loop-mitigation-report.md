@@ -60,7 +60,7 @@ Multi-turn tool transcripts contain prior `</think>`, `</tool_call>`, and `<|im_
 
 `qwen4_apply_sampling_penalties()` runs in place on the `248,320`-logit vector before `min_p`, `top_k`, `top_p`, and temperature scaling:
 
-1. **Frequency, presence, and multiplicative repeat penalties:** Scans up to `penalty_last_n` (default `64`, capped at `1,024` stack-tracked unique token IDs) recent prompt and generated tokens. For each non-exempt token $v$ with window count $c_v \ge 1$ and logit $\ell_v$:
+1. **Frequency, presence, and multiplicative repeat penalties:** Scans up to `penalty_last_n` (default `64`, capped at `1,024` stack-tracked unique token IDs) recent generated tokens (`penalize_prompt = 0` on `/v1/chat/completions` per OpenAI's specification so `<tools>` XML tags, `<parameter=...>` names, and user-provided file paths in `messages[]` are never penalised; `penalize_prompt = 1` on raw `/v1/completions` and CLI continuations). For each non-exempt token $v$ with window count $c_v \ge 1$ and logit $\ell_v$:
 
 $$\ell'_v = \begin{cases} \ell_v / r & \text{if } \ell_v > 0 \\ \ell_v \cdot r & \text{if } \ell_v \le 0 \end{cases} - c_v \cdot \alpha_{\text{freq}} - \alpha_{\text{pres}}$$
 

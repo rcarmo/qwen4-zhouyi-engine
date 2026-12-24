@@ -172,6 +172,7 @@ typedef struct {
     float    dry_base;          /* default 1.75f */
     int      dry_allowed_length;/* default 2 */
     int      dry_penalty_last_n;/* default 256 */
+    int      penalize_prompt;   /* 1: include prompt in penalty/DRY window; 0: generated output only */
     int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
     int      think_start_id;    /* <think> token ID (248068) or -1 */
     int      think_end_id;      /* </think> token ID (248069) or -1 */

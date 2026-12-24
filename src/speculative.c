@@ -1585,6 +1585,7 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     params->dry_base           = 1.75f;
     params->dry_allowed_length = 2;
     params->dry_penalty_last_n = 256;
+    params->penalize_prompt    = 1;
     params->think_loop_break   = 0;
     params->think_start_id     = -1;
     params->think_end_id       = -1;
@@ -2496,9 +2497,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     qwen4_ngram_adaptive_state ngram_st;
     qwen4_ngram_adaptive_reset(&ngram_st);
 
-    if (!fast_greedy && has_penalties) {
+    const size_t pen_base = params->penalize_prompt ? 0u : n_prompt;
+    if (!fast_greedy && has_penalties && sess->n_cached > pen_base) {
         qwen4_apply_sampling_penalties(logits_buf, QWEN4_VOCAB_SIZE,
-                                       sess->tokens, sess->n_cached, params);
+                                       sess->tokens + pen_base, sess->n_cached - pen_base, params);
     }
     int id_last = fast_greedy ? prefill_argmax
                               : sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
@@ -2569,9 +2571,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         /* Skip copy-based n-gram drafting when DRY is active and `id_last` already extends
          * a repeated suffix in the recent window (lets neural MTP2 draft fresh tokens instead). */
         int allow_step_ngram = use_ngram;
-        if (allow_step_ngram && params->dry_multiplier > 1e-6f && sess->n_cached >= 4u) {
-            size_t dw0 = (params->dry_penalty_last_n > 0 && (size_t) params->dry_penalty_last_n < sess->n_cached)
-                       ? (sess->n_cached - (size_t) params->dry_penalty_last_n) : 0u;
+        if (allow_step_ngram && params->dry_multiplier > 1e-6f && sess->n_cached >= pen_base + 4u) {
+            size_t dw0 = (params->dry_penalty_last_n > 0 &&
+                          (size_t) params->dry_penalty_last_n < (sess->n_cached - pen_base))
+                       ? (sess->n_cached - (size_t) params->dry_penalty_last_n) : pen_base;
+            if (dw0 < pen_base) dw0 = pen_base;
             int prev_t = sess->tokens[sess->n_cached - 1u];
             for (size_t p = sess->n_cached - 1u; p > dw0; p--) {
                 if (sess->tokens[p - 1u] == prev_t && sess->tokens[p] == id_last) {
@@ -2705,9 +2709,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             }
             for (int r = 0; r < n_draft; r++) {
                 float *r_logits = fast_greedy ? NULL : (logits_buf + (size_t) r * QWEN4_VOCAB_SIZE);
-                if (!fast_greedy && has_penalties) {
+                size_t cur_end = base_pos + 1u + (size_t) r;
+                if (!fast_greedy && has_penalties && cur_end > pen_base) {
                     qwen4_apply_sampling_penalties(r_logits, QWEN4_VOCAB_SIZE,
-                                                   sess->tokens, base_pos + 1u + (size_t) r, params);
+                                                   sess->tokens + pen_base, cur_end - pen_base, params);
                 }
                 int sampled = fast_greedy
                     ? verify_argmax[r]
@@ -2731,9 +2736,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     next_tok = end_think_tok;
                 } else {
                     float *n_logits = fast_greedy ? NULL : (logits_buf + (size_t) n_draft * QWEN4_VOCAB_SIZE);
-                    if (!fast_greedy && has_penalties) {
+                    size_t cur_end = base_pos + 1u + (size_t) n_draft;
+                    if (!fast_greedy && has_penalties && cur_end > pen_base) {
                         qwen4_apply_sampling_penalties(n_logits, QWEN4_VOCAB_SIZE,
-                                                       sess->tokens, base_pos + 1u + (size_t) n_draft, params);
+                                                       sess->tokens + pen_base, cur_end - pen_base, params);
                     }
                     next_tok = fast_greedy
                         ? verify_argmax[n_draft]
