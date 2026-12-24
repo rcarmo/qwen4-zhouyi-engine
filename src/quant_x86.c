@@ -1,4 +1,5 @@
 #include "quant.h"
+#include "quant_simd.h"
 #include "gguf.h"
 #include "quant_iq_tables.h"
 
@@ -259,7 +260,31 @@ int matmul_q8k_any_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
     if (!br || nb > SIZE_MAX / 292u || M > SIZE_MAX / sizeof(float) / N || N > SIZE_MAX / br) return -1;
     const size_t ar = nb * 292u;
     for (size_t m = 0; m < M; m++) if (row_indices[m] >= SIZE_MAX / ar) return -1;
+    if (M == 1u) return matmul_q8k_any_prequant(A_q8k_pool + row_indices[0] * ar, B, t, C, 1u, N, K);
     if (t == GGML_T_Q2_K) return matmul_q2k_q8k_indexed(A_q8k_pool, row_indices, B, C, M, N, K);
+#if defined(__x86_64__)
+    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (t == GGML_T_Q4_K && xk->q4k_mx1) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && N*M*K >= 262144u)
+#endif
+        for (size_t n = 0; n < N; n++) {
+            const uint8_t *brow = (const uint8_t *) B + n * br;
+            if (n + 2u < N) __builtin_prefetch((const uint8_t *) B + (n + 2u) * br, 0, 0);
+            for (size_t m = 0; m < M; ) {
+                size_t step = (M - m >= 4u) ? 4u : (M - m);
+                const uint8_t *ptrs[4];
+                float out4[4];
+                for (size_t r = 0; r < step; r++) ptrs[r] = A_q8k_pool + row_indices[m + r] * ar;
+                xk->q4k_mx1(brow, ptrs, step, nb, out4);
+                for (size_t r = 0; r < step; r++) C[(m + r) * N + n] = out4[r];
+                m += step;
+            }
+        }
+        for (size_t i = 0; i < M * N; i++) if (!isfinite(C[i])) return -1;
+        return 0;
+    }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (!omp_in_parallel() && N*M*K >= 262144u)
 #endif
@@ -276,6 +301,16 @@ int matmul_any_f32(const float *A, const void *B, uint32_t t, float *C, size_t M
     if (!br || N > SIZE_MAX / br) return -1;
     if (t == GGML_T_F32) return matmul_f32(A, (const float *)B, C, M, N, K);
     if (t == GGML_T_BF16) return matmul_bf16_f32(A, (const uint16_t *)B, C, M, N, K);
+#if defined(__x86_64__)
+    if (t == GGML_T_F16) {
+        const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+        if (xk->f16_mm) {
+            if (xk->f16_mm(A, (const uint16_t *)B, C, M, N, K) != 0) return -1;
+            for (size_t i = 0; i < M * N; i++) if (!isfinite(C[i])) return -1;
+            return 0;
+        }
+    }
+#endif
     if (t == GGML_T_Q8_0) return matmul_q8_0_f32(A, (const uint8_t *)B, C, M, N, K);
     if (ggml_is_q8k_type(t) && (K % 256u) == 0) {
         const size_t ar=K/256u*292u;

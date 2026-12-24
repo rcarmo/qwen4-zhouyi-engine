@@ -28,6 +28,7 @@
 #include "engine.h"
 #include "gguf.h"
 #include "hw_caps.h"
+#include "vision.h"
 #include "layers.h"
 #include "npu_prefill.h"
 #include "quant.h"
@@ -972,6 +973,33 @@ static int test_e2_e3_ngram_and_adaptive(void) {
     ASSERT_TRUE(dyn_cache >= (256ULL * 1024ULL * 1024ULL) &&
                 qwen4_default_cache_slots(dyn_cache) >= 1024u,
                 "dynamic RAM expert-cache budget scales within safe bounds");
+
+    /* 3D IMRoPE & Qwen3-VL smart_resize invariants (`src/vision.h`, `src/layers.h`) */
+    {
+        int rw = 0, rh = 0;
+        qwen4_vision_smart_resize(1920, 1080, 32, 65536, 524288, &rw, &rh);
+        ASSERT_TRUE((rw % 32) == 0 && (rh % 32) == 0 &&
+                    (int64_t) rw * (int64_t) rh <= 524288LL &&
+                    (int64_t) rw * (int64_t) rh >= 65536LL,
+                    "smart_resize aligns 1920x1080 to 32-pixel spatial-merge grid within pixel cap");
+        qwen4_attention_state *ast = (qwen4_attention_state *) qwen4_attention_state_create(128);
+        ASSERT_TRUE(ast != NULL, "create 128-slot attention state for IMRoPE check");
+        ASSERT_TRUE(qwen4_attention_set_mrope_span(ast, 5, 4, 3) == 0, "set 4x3 IMRoPE span at kv=5");
+        ASSERT_TRUE(ast->mrope_end == 17u && ast->rope_delta == (4 - 12),
+                    "4x3 image advances KV by 12 and 1D RoPE by max(4,3)=4 (delta=-8)");
+        ASSERT_TRUE(ast->mrope_pos[5 * 3 + 0] == 5 &&
+                    ast->mrope_pos[5 * 3 + 1] == 5 &&
+                    ast->mrope_pos[5 * 3 + 2] == 5,
+                    "top-left visual token gets (5,5,5)");
+        ASSERT_TRUE(ast->mrope_pos[16 * 3 + 0] == 5 &&
+                    ast->mrope_pos[16 * 3 + 1] == 7 &&
+                    ast->mrope_pos[16 * 3 + 2] == 8,
+                    "bottom-right visual token (y=2,x=3) gets (5,7,8)");
+        qwen4_attention_clear_mrope_from(ast, 5);
+        ASSERT_TRUE(ast->mrope_end == 5u && ast->rope_delta == 0,
+                    "clearing IMRoPE at image start restores 0 delta");
+        qwen4_attention_state_free(ast);
+    }
     return 0;
 }
 

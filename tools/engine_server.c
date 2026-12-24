@@ -54,13 +54,22 @@
 #include "hw_caps.h"
 #include "speculative.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 #define MAX_HTTP_HEADER_BYTES (64 * 1024)
-#define MAX_HTTP_BODY_BYTES   (16 * 1024 * 1024)
+#define MAX_HTTP_BODY_BYTES   (64 * 1024 * 1024)
 #define MAX_STOP_SEQS         8
 #define MAX_STOP_LEN          128
 #define MAX_TOOL_CALLS        16
 #define REPLY_CACHE_SLOTS     64
+#define MAX_REQ_IMAGES        16
+#define VIS_CACHE_SLOTS       8
+
+typedef struct server_ctx server_ctx;
+static int server_encode_image_cached(server_ctx *srv, const uint8_t *raw, size_t raw_len,
+                                      int *out_nx, int *out_ny, const float **out_embd,
+                                      uint64_t *out_hash);
+static int server_vision_enabled(const server_ctx *srv);
 
 typedef struct {
     int    valid;
@@ -552,18 +561,123 @@ typedef struct {
     int id_think_end;
     int id_tool_start;
     int id_tool_end;
+    int id_vision_start;
+    int id_vision_end;
+    int id_image_pad;
 } qwen4_special_ids;
 
 static int init_special_ids(const qwen_tokenizer *tok, qwen4_special_ids *sp) {
-    sp->id_im_start    = tokenizer_lookup(tok, (const uint8_t *) "<|im_start|>", 12);
-    sp->id_im_end      = tokenizer_lookup(tok, (const uint8_t *) "<|im_end|>",   10);
-    sp->id_think_start = tokenizer_lookup(tok, (const uint8_t *) "<think>",       7);
-    sp->id_think_end   = tokenizer_lookup(tok, (const uint8_t *) "</think>",      8);
-    sp->id_tool_start  = tokenizer_lookup(tok, (const uint8_t *) "<tool_call>",  11);
-    sp->id_tool_end    = tokenizer_lookup(tok, (const uint8_t *) "</tool_call>", 12);
+    sp->id_im_start     = tokenizer_lookup(tok, (const uint8_t *) "<|im_start|>",     12);
+    sp->id_im_end       = tokenizer_lookup(tok, (const uint8_t *) "<|im_end|>",       10);
+    sp->id_think_start  = tokenizer_lookup(tok, (const uint8_t *) "<think>",           7);
+    sp->id_think_end    = tokenizer_lookup(tok, (const uint8_t *) "</think>",          8);
+    sp->id_tool_start   = tokenizer_lookup(tok, (const uint8_t *) "<tool_call>",      11);
+    sp->id_tool_end     = tokenizer_lookup(tok, (const uint8_t *) "</tool_call>",     12);
+    sp->id_vision_start = tokenizer_lookup(tok, (const uint8_t *) "<|vision_start|>", 16);
+    sp->id_vision_end   = tokenizer_lookup(tok, (const uint8_t *) "<|vision_end|>",   14);
+    sp->id_image_pad    = tokenizer_lookup(tok, (const uint8_t *) "<|image_pad|>",    13);
     return (sp->id_im_start >= 0 && sp->id_im_end >= 0 &&
             sp->id_think_start >= 0 && sp->id_think_end >= 0 &&
             sp->id_tool_start >= 0 && sp->id_tool_end >= 0) ? 0 : -1;
+}
+
+static uint64_t fnv1a64_bytes(const uint8_t *buf, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t) buf[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t) len;
+    h *= 1099511628211ULL;
+    return h ? h : 1ULL;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+static int b64_decode_alloc(const char *s, size_t slen, uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    uint8_t *dst = malloc((slen * 3u) / 4u + 4u);
+    if (!dst) return -1;
+    size_t dlen = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '=' ) break;
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        int v = b64_val(c);
+        if (v < 0) { free(dst); return -1; }
+        acc = (acc << 6) | (uint32_t) v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            dst[dlen++] = (uint8_t)((acc >> bits) & 0xffu);
+        }
+    }
+    if (dlen == 0) { free(dst); return -1; }
+    *out_buf = dst;
+    *out_len = dlen;
+    return 0;
+}
+
+static int extract_part_image_bytes(const jval *part, uint8_t **out_bytes, size_t *out_len) {
+    *out_bytes = NULL;
+    *out_len = 0;
+    if (!part || part->type != J_OBJ) return 0;
+    const char *tp = jobj_str(part, "type");
+    const char *url = NULL;
+    const char *raw_b64 = NULL;
+
+    if (tp && (strcmp(tp, "image_url") == 0 || strcmp(tp, "input_image") == 0)) {
+        const jval *iu = jobj_get(part, "image_url");
+        if (iu && iu->type == J_OBJ) url = jobj_str(iu, "url");
+        else if (iu && iu->type == J_STR) url = iu->sval;
+        if (!url) url = jobj_str(part, "url");
+    } else if (tp && strcmp(tp, "image") == 0) {
+        const jval *src = jobj_get(part, "source");
+        if (src && src->type == J_OBJ) {
+            raw_b64 = jobj_str(src, "data");
+            if (!raw_b64) url = jobj_str(src, "url");
+        }
+        if (!raw_b64 && !url) raw_b64 = jobj_str(part, "data");
+        if (!raw_b64 && !url) url = jobj_str(part, "url");
+    } else {
+        return 0;
+    }
+
+    if (raw_b64 && *raw_b64) {
+        return b64_decode_alloc(raw_b64, strlen(raw_b64), out_bytes, out_len) == 0 ? 1 : -1;
+    }
+    if (!url || !*url) return -1;
+    if (strncmp(url, "data:", 5) == 0) {
+        const char *comma = strchr(url + 5, ',');
+        if (!comma) return -1;
+        return b64_decode_alloc(comma + 1, strlen(comma + 1), out_bytes, out_len) == 0 ? 1 : -1;
+    }
+    if (strncmp(url, "file://", 7) == 0) url += 7;
+    if (url[0] == '/' || (url[0] == '.' && url[1] == '/')) {
+        FILE *fp = fopen(url, "rb");
+        if (!fp) return -1;
+        if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+        long sz = ftell(fp);
+        if (sz <= 0 || sz > (64L << 20) || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
+        uint8_t *buf = malloc((size_t) sz);
+        if (!buf) { fclose(fp); return -1; }
+        if (fread(buf, 1, (size_t) sz, fp) != (size_t) sz) { free(buf); fclose(fp); return -1; }
+        fclose(fp);
+        *out_bytes = buf;
+        *out_len = (size_t) sz;
+        return 1;
+    }
+    return -1;
 }
 
 typedef struct {
@@ -1036,11 +1150,16 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
     return -1;
 }
 
-static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids *sp,
+static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const qwen4_special_ids *sp,
                               const assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS],
                               const jval *req, const char *default_effort,
                               tok_vec *tv, int *out_starts_in_think,
-                              qwen4_reasoning_reuse *out_inferred_reuse) {
+                              qwen4_reasoning_reuse *out_inferred_reuse,
+                              qwen4_vis_span_t vis_spans[MAX_REQ_IMAGES], int *out_n_vis,
+                              uint64_t *out_vis_hash, const char **out_err_msg) {
+    if (out_n_vis) *out_n_vis = 0;
+    if (out_vis_hash) *out_vis_hash = 0;
+    if (out_err_msg) *out_err_msg = NULL;
     const jval *messages = jobj_get(req, "messages");
     if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
 
@@ -1116,11 +1235,97 @@ static int encode_chat_prompt(const qwen_tokenizer *tok, const qwen4_special_ids
         if (!role) return -1;
         if (strcmp(role, "developer") == 0) role = "system";
 
+        const jval *mcontent = jobj_get(m, "content");
         jbuf cbuf;
         jbuf_init(&cbuf);
-        extract_content_text(jobj_get(m, "content"), &cbuf);
+        extract_content_text(mcontent, &cbuf);
 
-        if (strcmp(role, "system") == 0 || strcmp(role, "user") == 0) {
+        /* Check if `user` message carries multimodal image parts */
+        int has_image_parts = 0;
+        if (strcmp(role, "user") == 0 && mcontent && mcontent->type == J_ARR) {
+            for (size_t pi = 0; pi < mcontent->count; pi++) {
+                const jval *part = mcontent->items[pi];
+                if (part && part->type == J_OBJ) {
+                    const char *ptp = jobj_str(part, "type");
+                    if (ptp && (strcmp(ptp, "image_url") == 0 ||
+                                strcmp(ptp, "input_image") == 0 ||
+                                strcmp(ptp, "image") == 0)) {
+                        has_image_parts = 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (strcmp(role, "user") == 0 && has_image_parts) {
+            if (!srv || !server_vision_enabled(srv) ||
+                sp->id_vision_start < 0 || sp->id_vision_end < 0 || sp->id_image_pad < 0) {
+                jbuf_free(&cbuf);
+                if (out_err_msg)
+                    *out_err_msg = "Vision is not enabled on this server (pass --mmproj <mmproj.gguf>)";
+                return -2;
+            }
+            tv_push_id(tv, sp->id_im_start);
+            tv_push_text(tv, tok, "user\n");
+            for (size_t pi = 0; pi < mcontent->count; pi++) {
+                const jval *part = mcontent->items[pi];
+                if (!part) continue;
+                if (part->type == J_STR) {
+                    tv_push_text(tv, tok, part->sval);
+                    continue;
+                }
+                if (part->type != J_OBJ) continue;
+                const char *ptp = jobj_str(part, "type");
+                if (!ptp || strcmp(ptp, "text") == 0 || strcmp(ptp, "input_text") == 0) {
+                    const char *tx = jobj_str(part, "text");
+                    if (tx) tv_push_text(tv, tok, tx);
+                    continue;
+                }
+                uint8_t *img_bytes = NULL;
+                size_t img_len = 0;
+                int prc = extract_part_image_bytes(part, &img_bytes, &img_len);
+                if (prc <= 0) {
+                    free(img_bytes);
+                    jbuf_free(&cbuf);
+                    if (out_err_msg) *out_err_msg = "Invalid or unsupported image_url payload (expected data:image/...;base64,... or local file)";
+                    return -2;
+                }
+                if (!vis_spans || !out_n_vis || *out_n_vis >= MAX_REQ_IMAGES) {
+                    free(img_bytes);
+                    jbuf_free(&cbuf);
+                    if (out_err_msg) *out_err_msg = "Too many images in a single request (max 16)";
+                    return -2;
+                }
+                int nx = 0, ny = 0;
+                const float *embd = NULL;
+                uint64_t img_h = 0;
+                int erc = server_encode_image_cached(srv, img_bytes, img_len, &nx, &ny, &embd, &img_h);
+                free(img_bytes);
+                if (erc != 0 || !embd || nx <= 0 || ny <= 0) {
+                    jbuf_free(&cbuf);
+                    if (out_err_msg) *out_err_msg = "Failed to decode or encode attached image";
+                    return -2;
+                }
+                tv_push_id(tv, sp->id_vision_start);
+                int kv_start = (int) tv->len;
+                for (int k = 0; k < nx * ny; k++) {
+                    tv_push_id(tv, sp->id_image_pad);
+                }
+                tv_push_id(tv, sp->id_vision_end);
+                vis_spans[*out_n_vis] = (qwen4_vis_span_t){
+                    .kv_start = kv_start, .nx = nx, .ny = ny, .embd = embd
+                };
+                (*out_n_vis)++;
+                if (out_vis_hash) {
+                    uint64_t vh = *out_vis_hash ? *out_vis_hash : 14695981039346656037ULL;
+                    vh = (vh ^ img_h) * 1099511628211ULL;
+                    vh = (vh ^ (uint64_t) kv_start) * 1099511628211ULL;
+                    *out_vis_hash = vh ? vh : 1ULL;
+                }
+            }
+            tv_push_id(tv, sp->id_im_end);
+            tv_push_text(tv, tok, "\n");
+        } else if (strcmp(role, "system") == 0 || strcmp(role, "user") == 0) {
             tv_push_id(tv, sp->id_im_start);
             jbuf body;
             jbuf_init(&body);
@@ -1820,12 +2025,32 @@ static void stream_gen_state_cleanup(stream_gen_state *st) {
  * 5. Server Context, Vendored Llama Web UI & Endpoint Handlers
  * ============================================================================ */
 typedef struct {
+    int      valid;
+    uint64_t hash;
+    size_t   raw_len;
+    int      nx;
+    int      ny;
+    float   *embd;  /* owned [nx*ny, 2048] */
+    uint64_t stamp;
+} vis_cache_entry;
+
+enum {
+    EXEC_OP_NONE     = 0,
+    EXEC_OP_GENERATE = 1,
+    EXEC_OP_VISION   = 2
+};
+
+struct server_ctx {
     gguf_model_set     set;
     qwen_tokenizer     tokenizer;
     qwen4_special_ids  sp;
     forward_pass_ctx   engine;
     qwen4_mtp_ctx      mtp;
     int                mtp_ready;
+    qwen4_vision_ctx   vision;
+    int                vision_ready;
+    const char        *mmproj_path;
+    int                compact_mmproj;
     qwen4_session      session;
 
     zhouyi_dev         npu_dev;
@@ -1841,18 +2066,32 @@ typedef struct {
     int                exec_alive;
     int                exec_stop;
     int                exec_pending;
+    int                exec_op;
     int                exec_rc;
     int                exec_init_done;
     int                exec_init_rc;
     const char        *mtp_model_path;
     const int         *exec_prompt_ids;
     size_t             exec_prompt_len;
+    const qwen4_vis_span_t *exec_vis_spans;
+    int                exec_n_vis_spans;
+    uint64_t           exec_vis_hash;
     const qwen4_generate_params *exec_params;
     int               *exec_out_ids;
     int                exec_out_cap;
     qwen4_token_cb     exec_cb;
     void              *exec_cb_user;
     qwen4_generate_result *exec_result;
+
+    const uint8_t     *exec_img_bytes;
+    size_t             exec_img_len;
+    float            **exec_img_embd_out;
+    int               *exec_img_nx_out;
+    int               *exec_img_ny_out;
+
+    vis_cache_entry    vis_cache[VIS_CACHE_SLOTS];
+    uint64_t           vis_cache_clock;
+
     volatile int       is_processing;
     volatile int       active_workers;
 
@@ -1874,12 +2113,16 @@ typedef struct {
     char               active_req_id[64];
     assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS];
     int                reply_cache_next;
-} server_ctx;
+};
+
+static int server_vision_enabled(const server_ctx *srv) {
+    return srv && srv->vision_ready && srv->vision.loaded;
+}
 
 static void *infer_exec_worker_main(void *arg) {
     server_ctx *srv = (server_ctx *) arg;
     (void) pin_perf_cores();
-    /* Initialize trunk + MTP on the dedicated inference thread so `libgomp` creates
+    /* Initialize trunk + MTP + Vision on the dedicated inference thread so `libgomp` creates
      * ONLY ONE OpenMP team in the process and maps tid 0..N-1 1:1 to GOMP_CPU_AFFINITY! */
     int init_rc = 0;
     if (forward_pass_init(&srv->engine, &srv->set, 0, 0) != 0) {
@@ -1895,6 +2138,16 @@ static void *infer_exec_worker_main(void *arg) {
             srv->mtp_ready = 1;
         }
     }
+    if (init_rc == 0 && srv->mmproj_path && srv->mmproj_path[0]) {
+        if (qwen4_vision_load(&srv->vision, srv->mmproj_path, srv->compact_mmproj) != 0) {
+            fprintf(stderr, "engine_server: failed to load vision projector '%s'\n", srv->mmproj_path);
+            if (srv->mtp_ready) qwen4_mtp_cleanup(&srv->mtp);
+            forward_pass_cleanup(&srv->engine);
+            init_rc = -1;
+        } else {
+            srv->vision_ready = 1;
+        }
+    }
     pthread_mutex_lock(&srv->exec_mu);
     srv->exec_init_rc   = init_rc;
     srv->exec_init_done = 1;
@@ -1908,44 +2161,131 @@ static void *infer_exec_worker_main(void *arg) {
             pthread_cond_wait(&srv->exec_cv_req, &srv->exec_mu);
         }
         if (srv->exec_stop) break;
+        int op = srv->exec_op;
         pthread_mutex_unlock(&srv->exec_mu);
 
-        int rc = qwen4_session_generate(&srv->session,
-                                        srv->exec_prompt_ids, srv->exec_prompt_len,
-                                        srv->exec_params,
-                                        srv->exec_out_ids, srv->exec_out_cap,
-                                        srv->exec_cb, srv->exec_cb_user,
-                                        srv->exec_result);
+        int rc = -1;
+        if (op == EXEC_OP_VISION) {
+            int64_t min_px = QWEN4_VIS_DEFAULT_MIN_PIXELS;
+            int64_t max_px = 524288LL; /* default 512 tokens (~724x724); override via QWEN4_VISION_MAX_PIXELS */
+            const char *emp = getenv("QWEN4_VISION_MAX_PIXELS");
+            if (emp && *emp) {
+                long long v = strtoll(emp, NULL, 10);
+                if (v >= 65536LL && v <= 4194304LL) max_px = (int64_t) v;
+            }
+            rc = qwen4_vision_encode_memory(&srv->vision, srv->exec_img_bytes, srv->exec_img_len,
+                                            min_px, max_px, srv->exec_img_embd_out,
+                                            srv->exec_img_nx_out, srv->exec_img_ny_out);
+        } else {
+            rc = qwen4_session_generate_multimodal(&srv->session,
+                                                   srv->exec_prompt_ids, srv->exec_prompt_len,
+                                                   srv->exec_vis_spans, srv->exec_n_vis_spans,
+                                                   srv->exec_vis_hash, srv->exec_params,
+                                                   srv->exec_out_ids, srv->exec_out_cap,
+                                                   srv->exec_cb, srv->exec_cb_user,
+                                                   srv->exec_result);
+        }
 
         pthread_mutex_lock(&srv->exec_mu);
         srv->exec_rc = rc;
         srv->exec_pending = 0;
+        srv->exec_op = EXEC_OP_NONE;
         pthread_cond_signal(&srv->exec_cv_done);
     }
     pthread_mutex_unlock(&srv->exec_mu);
     return NULL;
 }
 
+static int server_encode_image_cached(server_ctx *srv, const uint8_t *raw, size_t raw_len,
+                                      int *out_nx, int *out_ny, const float **out_embd,
+                                      uint64_t *out_hash) {
+    if (!srv || !srv->vision_ready || !raw || raw_len == 0) return -1;
+    uint64_t h = fnv1a64_bytes(raw, raw_len);
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        vis_cache_entry *e = &srv->vis_cache[i];
+        if (e->valid && e->hash == h && e->raw_len == raw_len && e->embd) {
+            e->stamp = ++srv->vis_cache_clock;
+            *out_nx = e->nx;
+            *out_ny = e->ny;
+            *out_embd = e->embd;
+            *out_hash = h;
+            return 0;
+        }
+    }
+
+    float *embd = NULL;
+    int nx = 0, ny = 0;
+    int rc = -1;
+    if (srv->exec_alive) {
+        pthread_mutex_lock(&srv->exec_mu);
+        srv->exec_op           = EXEC_OP_VISION;
+        srv->exec_img_bytes    = raw;
+        srv->exec_img_len      = raw_len;
+        srv->exec_img_embd_out = &embd;
+        srv->exec_img_nx_out   = &nx;
+        srv->exec_img_ny_out   = &ny;
+        srv->exec_pending      = 1;
+        pthread_cond_signal(&srv->exec_cv_req);
+        while (srv->exec_pending) {
+            pthread_cond_wait(&srv->exec_cv_done, &srv->exec_mu);
+        }
+        rc = srv->exec_rc;
+        pthread_mutex_unlock(&srv->exec_mu);
+    } else {
+        rc = qwen4_vision_encode_memory(&srv->vision, raw, raw_len,
+                                        QWEN4_VIS_DEFAULT_MIN_PIXELS, 524288LL,
+                                        &embd, &nx, &ny);
+    }
+    if (rc != 0 || !embd) { free(embd); return -1; }
+
+    int slot = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        if (!srv->vis_cache[i].valid) { slot = i; break; }
+        if (srv->vis_cache[i].stamp < oldest) {
+            oldest = srv->vis_cache[i].stamp;
+            slot = i;
+        }
+    }
+    free(srv->vis_cache[slot].embd);
+    srv->vis_cache[slot] = (vis_cache_entry){
+        .valid = 1, .hash = h, .raw_len = raw_len,
+        .nx = nx, .ny = ny, .embd = embd, .stamp = ++srv->vis_cache_clock
+    };
+    *out_nx = nx;
+    *out_ny = ny;
+    *out_embd = embd;
+    *out_hash = h;
+    return 0;
+}
+
 static int server_run_session_generate(server_ctx *srv,
                                        const int *prompt_ids, size_t prompt_len,
+                                       const qwen4_vis_span_t *vis_spans, int n_vis_spans,
+                                       uint64_t vis_hash,
                                        const qwen4_generate_params *params,
                                        int *out_ids, int out_cap,
                                        qwen4_token_cb cb, void *cb_user,
                                        qwen4_generate_result *result) {
     if (!srv->exec_alive) {
-        return qwen4_session_generate(&srv->session, prompt_ids, prompt_len,
-                                      params, out_ids, out_cap, cb, cb_user, result);
+        return qwen4_session_generate_multimodal(&srv->session, prompt_ids, prompt_len,
+                                                 vis_spans, n_vis_spans, vis_hash,
+                                                 params, out_ids, out_cap, cb, cb_user, result);
     }
     pthread_mutex_lock(&srv->exec_mu);
-    srv->exec_prompt_ids = prompt_ids;
-    srv->exec_prompt_len = prompt_len;
-    srv->exec_params     = params;
-    srv->exec_out_ids    = out_ids;
-    srv->exec_out_cap    = out_cap;
-    srv->exec_cb         = cb;
-    srv->exec_cb_user    = cb_user;
-    srv->exec_result     = result;
-    srv->exec_pending    = 1;
+    srv->exec_op          = EXEC_OP_GENERATE;
+    srv->exec_prompt_ids  = prompt_ids;
+    srv->exec_prompt_len  = prompt_len;
+    srv->exec_vis_spans   = vis_spans;
+    srv->exec_n_vis_spans = n_vis_spans;
+    srv->exec_vis_hash    = vis_hash;
+    srv->exec_params      = params;
+    srv->exec_out_ids     = out_ids;
+    srv->exec_out_cap     = out_cap;
+    srv->exec_cb          = cb;
+    srv->exec_cb_user     = cb_user;
+    srv->exec_result      = result;
+    srv->exec_pending     = 1;
     pthread_cond_signal(&srv->exec_cv_req);
     while (srv->exec_pending) {
         pthread_cond_wait(&srv->exec_cv_done, &srv->exec_mu);
@@ -2124,18 +2464,24 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     tok_vec prompt_tv = {0};
     int starts_in_think = 0;
     qwen4_reasoning_reuse inferred_reuse = QWEN4_REASONING_REUSE_AUTO;
+    qwen4_vis_span_t req_vis_spans[MAX_REQ_IMAGES];
+    int req_n_vis = 0;
+    uint64_t req_vis_hash = 0;
 
     pthread_mutex_lock(&srv->infer_lock);
 
     if (is_chat) {
-        if (encode_chat_prompt(&srv->tokenizer, &srv->sp, srv->reply_cache,
-                               req, srv->default_effort,
-                               &prompt_tv, &starts_in_think, &inferred_reuse) != 0 || prompt_tv.len == 0) {
+        const char *vis_err = NULL;
+        int enc_rc = encode_chat_prompt(srv, &srv->tokenizer, &srv->sp, srv->reply_cache,
+                                        req, srv->default_effort,
+                                        &prompt_tv, &starts_in_think, &inferred_reuse,
+                                        req_vis_spans, &req_n_vis, &req_vis_hash, &vis_err);
+        if (enc_rc != 0 || prompt_tv.len == 0) {
             pthread_mutex_unlock(&srv->infer_lock);
             free(prompt_tv.ids);
             jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
-                              "Invalid or empty 'messages' array");
+                              vis_err ? vis_err : "Invalid or empty 'messages' array");
             return;
         }
     } else {
@@ -2232,6 +2578,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     qwen4_generate_result gres;
     int *gen_ids = malloc((size_t) gp.max_tokens * sizeof(int));
     int gen_rc = gen_ids ? server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
+                                                       req_vis_spans, req_n_vis, req_vis_hash,
                                                        &gp, gen_ids, gp.max_tokens,
                                                        on_server_token, &st, &gres) : -1;
     /* At clean EOS/stop, decode completed `<tool_calls><block><invoke>` batches even if the
@@ -2364,18 +2711,26 @@ static void handle_models(const server_ctx *srv, int client_fd) {
     jbuf b;
     jbuf_init(&b);
     long now = (long) time(NULL);
-    const char *sidecars = (srv->enable_mtp && srv->mtp_ready) ? "[\"mtp\"]" : "[]";
+    const int has_vis = server_vision_enabled(srv);
+    const int has_mtp = (srv->enable_mtp && srv->mtp_ready);
+    const char *sidecars = (has_mtp && has_vis) ? "[\"mtp\",\"mmproj\"]"
+                         : (has_mtp ? "[\"mtp\"]" : (has_vis ? "[\"mmproj\"]" : "[]"));
+    const char *caps = has_vis
+        ? "[\"completion\",\"tools\",\"thinking\",\"vision\"]"
+        : "[\"completion\",\"tools\",\"thinking\"]";
+    const char *in_mods = has_vis ? "[\"text\",\"image\"]" : "[\"text\"]";
     jbuf_append_str(&b, "{\"models\":[{\"name\":");
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_append_str(&b, ",\"model\":");
     jbuf_append_json_str(&b, srv->model_id);
-    jbuf_append_str(&b,
+    jbuf_printf(&b,
         ",\"modified_at\":\"\",\"size\":27864673920,\"digest\":\"\",\"type\":\"model\","
         "\"description\":\"Qwen4-35B-A3B Zhouyi Dedicated Engine (Q2_K + Q8_0 MTP + Ranked N-Gram)\","
-        "\"tags\":[\"zhouyi\",\"mtp\",\"ranked-ngram\"],\"capabilities\":[\"completion\",\"tools\",\"thinking\"],"
+        "\"tags\":[\"zhouyi\",\"mtp\",\"ranked-ngram\"],\"capabilities\":%s,"
         "\"parameters\":\"35B-A3B\",\"details\":{\"parent_model\":\"\",\"format\":\"gguf\","
         "\"family\":\"qwen4exp\",\"families\":[\"qwen4exp\"],\"parameter_size\":\"35B-A3B\","
-        "\"quantization_level\":\"Q2_K\"}}],\"object\":\"list\",\"data\":[{\"id\":");
+        "\"quantization_level\":\"Q2_K\"}}],\"object\":\"list\",\"data\":[{\"id\":",
+        caps);
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_append_str(&b, ",\"name\":");
     jbuf_append_json_str(&b, srv->model_id);
@@ -2391,10 +2746,10 @@ static void handle_models(const server_ctx *srv, int client_fd) {
     jbuf_append_json_str(&b, srv->model_path_primary ? srv->model_path_primary : "");
     jbuf_printf(&b,
         ",\"status\":{\"value\":\"loaded\"},\"context_length\":%zu,\"sidecars\":%s,"
-        "\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},"
+        "\"architecture\":{\"input_modalities\":%s,\"output_modalities\":[\"text\"]},"
         "\"meta\":{\"vocab_type\":2,\"n_vocab\":%d,\"n_ctx\":%zu,\"n_ctx_train\":1048576,"
         "\"n_embd\":%d,\"n_params\":35000000000,\"size\":27864673920,\"ftype\":\"Q2_K + Q8_0 MTP\"}}]}",
-        srv->session.capacity, sidecars, QWEN4_VOCAB_SIZE, srv->session.capacity, QWEN4_N_EMBD);
+        srv->session.capacity, sidecars, in_mods, QWEN4_VOCAB_SIZE, srv->session.capacity, QWEN4_N_EMBD);
     if (b.data) send_json_response(client_fd, 200, "OK", b.data, b.len);
     jbuf_free(&b);
 }
@@ -2434,11 +2789,12 @@ static void handle_props(const server_ctx *srv, int client_fd) {
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_append_str(&b, ",\"model_ftype\":\"Q2_K - Medium\",\"model_path\":");
     jbuf_append_json_str(&b, srv->model_path_primary ? srv->model_path_primary : "");
-    jbuf_append_str(&b,
-        ",\"modalities\":{\"vision\":false,\"audio\":false,\"video\":false},"
+    jbuf_printf(&b,
+        ",\"modalities\":{\"vision\":%s,\"audio\":false,\"video\":false},"
         "\"endpoint_slots\":true,\"endpoint_props\":true,\"endpoint_metrics\":false,"
         "\"ui\":true,\"ui_settings\":{},\"webui_settings\":{},\"cors_proxy_enabled\":false,"
-        "\"ui_agent\":");
+        "\"ui_agent\":",
+        server_vision_enabled(srv) ? "true" : "false");
     jbuf_append_str(&b, srv->ui_agent ? "true" : "false");
     jbuf_append_str(&b, ",\"chat_template\":");
     if (srv->chat_template_str && srv->chat_template_len > 0) {
@@ -3237,6 +3593,9 @@ int main(int argc, char **argv) {
     const char *model_id = "qwen4-35b-a3b";
     const char *default_effort = "high";
     const char *mtp_model = NULL;
+    const char *mmproj_model = NULL;
+    const char *warmup_file = NULL;
+    int compact_mmproj = 0;
     const char *spec_type = NULL;
     const char *webui_arg = NULL;
     int enable_webui = 1;
@@ -3276,6 +3635,14 @@ int main(int argc, char **argv) {
                     strcmp(argv[i], "--spec-draft-model") == 0 ||
                     strcmp(argv[i], "-md") == 0) && i + 1 < argc) {
             mtp_model = argv[++i];
+        } else if ((strcmp(argv[i], "--mmproj") == 0 || strcmp(argv[i], "-mm") == 0) && i + 1 < argc) {
+            mmproj_model = argv[++i];
+        } else if (strcmp(argv[i], "--compact-mmproj") == 0) {
+            compact_mmproj = 1;
+        } else if (strcmp(argv[i], "--compact-mmproj-q2k") == 0) {
+            compact_mmproj = 2;
+        } else if (strcmp(argv[i], "--warmup-file") == 0 && i + 1 < argc) {
+            warmup_file = argv[++i];
         } else if (strcmp(argv[i], "--spec-type") == 0 && i + 1 < argc) {
             spec_type = argv[++i];
         } else if (strcmp(argv[i], "--ngram-n") == 0 && i + 1 < argc) {
@@ -3305,6 +3672,7 @@ int main(int argc, char **argv) {
                    "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                    "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                    "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
+                   "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--warmup-file <file>]\n"
                    "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                    "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
                    "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
@@ -3328,6 +3696,7 @@ int main(int argc, char **argv) {
                 "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                 "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                 "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
+                "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--warmup-file <file>]\n"
                 "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                 "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
                 "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
@@ -3393,6 +3762,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     srv->mtp_model_path = mtp_model;
+    srv->mmproj_path    = mmproj_model;
+    srv->compact_mmproj = compact_mmproj;
     pthread_mutex_init(&srv->exec_mu, NULL);
     pthread_cond_init(&srv->exec_cv_req, NULL);
     pthread_cond_init(&srv->exec_cv_done, NULL);
@@ -3455,6 +3826,7 @@ int main(int argc, char **argv) {
         pthread_mutex_destroy(&srv->exec_mu);
         if (srv->npu_ready) prefill_cleanup(&srv->npu_prefill);
         if (srv->npu_opened) zhouyi_close(&srv->npu_dev);
+        qwen4_vision_free(&srv->vision);
         qwen4_mtp_cleanup(&srv->mtp);
         forward_pass_cleanup(&srv->engine);
         tokenizer_cleanup(&srv->tokenizer);
@@ -3462,6 +3834,52 @@ int main(int argc, char **argv) {
         pthread_mutex_destroy(&srv->infer_lock);
         free(srv);
         return 1;
+    }
+
+    if (warmup_file && warmup_file[0]) {
+        FILE *wfp = fopen(warmup_file, "rb");
+        if (wfp && fseek(wfp, 0, SEEK_END) == 0) {
+            long wsz = ftell(wfp);
+            if (wsz > 0 && wsz <= (8L << 20) && fseek(wfp, 0, SEEK_SET) == 0) {
+                char *wbuf = malloc((size_t) wsz + 1u);
+                if (wbuf && fread(wbuf, 1, (size_t) wsz, wfp) == (size_t) wsz) {
+                    wbuf[wsz] = '\0';
+                    tok_vec wtv = {0};
+                    int wthink = 0;
+                    qwen4_reasoning_reuse wreuse = QWEN4_REASONING_REUSE_AUTO;
+                    jval *wreq = json_parse(wbuf, (size_t) wsz);
+                    int w_ok = 0;
+                    if (wreq && wreq->type == J_OBJ && jobj_get(wreq, "messages")) {
+                        w_ok = (encode_chat_prompt(srv, &srv->tokenizer, &srv->sp, srv->reply_cache,
+                                                   wreq, srv->default_effort, &wtv, &wthink, &wreuse,
+                                                   NULL, NULL, NULL, NULL) == 0 && wtv.len > 0);
+                    } else {
+                        w_ok = (tv_push_text(&wtv, &srv->tokenizer, wbuf) == 0 && wtv.len > 0);
+                    }
+                    jval_free(wreq);
+                    if (w_ok && wtv.len + 4u <= srv->session.capacity) {
+                        qwen4_generate_params wgp;
+                        qwen4_generate_params_default(&wgp, srv->tokenizer.eos_id);
+                        wgp.max_tokens = 1;
+                        wgp.enable_ngram = srv->enable_ngram;
+                        wgp.enable_mtp = srv->enable_mtp && srv->mtp_ready;
+                        wgp.mtp_draft_max = srv->mtp_draft_max;
+                        wgp.use_prefix_cache = 1;
+                        wgp.reasoning_reuse = QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP;
+                        int wid = 0;
+                        qwen4_generate_result wres;
+                        if (server_run_session_generate(srv, wtv.ids, wtv.len, NULL, 0, 0,
+                                                        &wgp, &wid, 1, NULL, NULL, &wres) == 0) {
+                            fprintf(stderr, "[engine_server] Pre-warmed %zu prefix tokens from '%s' in %.1f ms\n",
+                                    wtv.len, warmup_file, wres.prefill_ms);
+                        }
+                    }
+                    free(wtv.ids);
+                }
+                free(wbuf);
+            }
+        }
+        if (wfp) fclose(wfp);
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -3498,11 +3916,11 @@ int main(int argc, char **argv) {
 
     fprintf(stderr,
             "[engine_server] Web UI + OpenAI API ready on http://%s:%d/ (webui=%s, model=%s, "
-            "ngram=%d[n=%u,m=%u,adaptive=%d,rank=%d], mtp=%d[max=%d], npu=%d)\n",
+            "ngram=%d[n=%u,m=%u,adaptive=%d,rank=%d], mtp=%d[max=%d], vision=%d, npu=%d)\n",
             host, port, srv->webui_enabled ? srv->webui_dir : "disabled", srv->model_id,
             srv->enable_ngram, srv->ngram_cfg.size_ngram, srv->ngram_cfg.size_mgram,
             srv->ngram_cfg.adaptive, srv->ngram_cfg.rank,
-            srv->mtp_ready, srv->mtp_draft_max, srv->npu_ready);
+            srv->mtp_ready, srv->mtp_draft_max, srv->vision_ready, srv->npu_ready);
     fflush(stderr);
 
     pthread_attr_t tattr;
@@ -3558,9 +3976,13 @@ shutdown:
         free(srv->reply_cache[i].reasoning);
         free(srv->reply_cache[i].body_ids);
     }
+    for (int i = 0; i < VIS_CACHE_SLOTS; i++) {
+        free(srv->vis_cache[i].embd);
+    }
     qwen4_session_cleanup(&srv->session);
     if (srv->npu_ready) prefill_cleanup(&srv->npu_prefill);
     if (srv->npu_opened) zhouyi_close(&srv->npu_dev);
+    qwen4_vision_free(&srv->vision);
     qwen4_mtp_cleanup(&srv->mtp);
     forward_pass_cleanup(&srv->engine);
     tokenizer_cleanup(&srv->tokenizer);

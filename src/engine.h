@@ -48,6 +48,13 @@ typedef struct {
 } qwen4_block_ctx;
 
 typedef struct {
+    int          kv_start;   /* starting KV index of this visual token span */
+    int          nx;         /* merged horizontal grid width */
+    int          ny;         /* merged vertical grid height (n_tokens = nx * ny) */
+    const float *embd;       /* [nx * ny, 2048] FP32 embeddings from qwen4_vision_encode */
+} qwen4_vis_span_t;
+
+typedef struct {
     int   num_blocks;        /* 40 */
     int   hidden_dim;        /* 2048 */
     int   intermediate_dim;  /* 512 */
@@ -99,6 +106,10 @@ typedef struct {
     float        *moe_all_exp_out;
     size_t        moe_tiles_cap;
     npu_moe_tile *moe_npu_tiles;
+
+    /* Optional multimodal visual spans active for the current prefill request */
+    const qwen4_vis_span_t *vis_spans;
+    int                     n_vis_spans;
 } forward_pass_ctx;
 
 /* Zero-copy CoW hybrid state checkpoint (~3.3 MiB base: O(1) refcounted GDN slabs + PLE + MTP h,

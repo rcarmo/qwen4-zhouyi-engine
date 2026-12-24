@@ -90,6 +90,9 @@ typedef struct {
     int               has_deferred_tok;
     int               deferred_tok;
     float             deferred_h_in[QWEN4_HC_DIM];
+
+    const qwen4_vis_span_t *vis_spans;
+    int                     n_vis_spans;
 } qwen4_mtp_ctx;
 
 int  qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
@@ -260,6 +263,8 @@ typedef struct {
     uint64_t total_ngram_accepted;
     uint64_t total_mtp_offered;
     uint64_t total_mtp_accepted;
+
+    uint64_t last_vis_hash;
 } qwen4_session;
 
 void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id);
@@ -273,5 +278,14 @@ int  qwen4_session_generate(qwen4_session *sess,
                             int *out_tokens, int out_cap,
                             qwen4_token_cb on_token, void *cb_user,
                             qwen4_generate_result *result);
+
+int  qwen4_session_generate_multimodal(qwen4_session *sess,
+                                       const int *prompt_tokens, size_t n_prompt,
+                                       const qwen4_vis_span_t *vis_spans, int n_vis_spans,
+                                       uint64_t vis_hash,
+                                       const qwen4_generate_params *params,
+                                       int *out_tokens, int out_cap,
+                                       qwen4_token_cb on_token, void *cb_user,
+                                       qwen4_generate_result *result);
 
 #endif /* ZHOUYI_SPECULATIVE_H */

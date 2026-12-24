@@ -23,7 +23,10 @@ typedef void  (*qwen4_q2h_pair_fn)(const uint8_t *aq, const float *a2, const flo
                                    float *out0, float *out1);
 typedef int   (*qwen4_bf16_mm_fn)(const uint16_t *abf, const uint16_t *B_bf16, float *C,
                                   size_t M, size_t N, size_t K);
+typedef int   (*qwen4_f16_mm_fn)(const float *A, const uint16_t *B_f16, float *C,
+                                 size_t M, size_t N, size_t K);
 typedef void  (*qwen4_q8_quant_fn)(const float *x, uint8_t *qrow, size_t K);
+typedef void  (*qwen4_vec_act_fn)(float *dst, const float *src, size_t n);
 
 typedef struct {
     const char        *name;
@@ -32,15 +35,18 @@ typedef struct {
     int                has_fma;
     qwen4_quant_dot    q8, q2k, q4k;
     qwen4_quant_pair   q2k_pair, q4k_pair;
-    qwen4_quant_quad   q4k_quad;
+    qwen4_quant_quad   q2k_quad, q4k_quad;
     qwen4_k_mx1_fn     q2k_mx1, q4k_mx1;
     qwen4_q8_prep_fn   q8_prep;
     qwen4_q8_mx2_fn    q8_mx2;
     qwen4_q8_mx4_fn    q8_mx4;
     qwen4_q2h_pair_fn  q2h_pair;
     qwen4_bf16_mm_fn   bf16_mm;
+    qwen4_f16_mm_fn    f16_mm;
     qwen4_q8_quant_fn  q8_quant;
     qwen4_q8_quant_fn  q8k_quant;
+    qwen4_vec_act_fn   silu_vec;
+    qwen4_vec_act_fn   sigmoid_vec;
 } qwen4_x86_kernels;
 
 /* Auto-select unless QWEN4_X86_SIMD is scalar, avx2, or avx-vnni. */

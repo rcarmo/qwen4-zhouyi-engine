@@ -18,6 +18,10 @@ contents of `webui/` or the pinned NPU binaries.
   staged Zhouyi support at revision `35d7790`, principally in `src/zhouyi*`
   and `tools/m2_replay.c`. Full notice:
   [`licenses/tinygrad-MIT.txt`](licenses/tinygrad-MIT.txt).
+- **stb_image**, Sean Barrett and contributors:
+  <https://github.com/nothings/stb>, dual-licensed MIT or Unlicense (public
+  domain). Vendored at `src/stb_image.h` (as shipped in `llama.cpp/vendor/stb`)
+  for standalone image decoding in `src/vision.c`.
 - **Arm China Zhouyi driver UAPI**: `src/zhouyi.h` includes the externally
   installed `armchina_aipu.h` from the target's DKMS driver when available.
   That header and the driver are not vendored here and are not relicensed by

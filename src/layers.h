@@ -280,11 +280,16 @@ typedef struct {
     uint16_t *v;            /* [capacity, 2, 256] IEEE FP16 */
     float    *index_raw;    /* [capacity, 128] */
     float    *index_pooled; /* [pool_capacity, 128] */
+    int32_t  *mrope_pos;    /* [capacity * 3] optional (pt, ph, pw) 3D IMRoPE coordinates */
+    size_t    mrope_end;    /* exclusive end KV index of explicitly assigned 3D IMRoPE slots */
+    int32_t   rope_delta;   /* 1D RoPE offset (sum of max(nx,ny) - nx*ny across prior image spans) */
 } qwen4_attention_state;
 
 void *qwen4_attention_state_create(size_t capacity);
 void  qwen4_attention_state_reset(void *cache);
 int   qwen4_attention_state_truncate(void *cache, size_t new_n_tokens);
+int   qwen4_attention_set_mrope_span(void *cache, int kv_start, int nx, int ny);
+void  qwen4_attention_clear_mrope_from(void *cache, size_t from_pos);
 void  qwen4_attention_state_free(void *cache);
 
 int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);

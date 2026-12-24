@@ -101,7 +101,7 @@ pi -p -c --model zhouyi-qwen4/qwen4-35b-a3b:low \
 
 ## 3b. Sigma (`i5-1340P` `4P + 8E` + Iris Xe) Service and PiClaw Provider
 
-On Sigma, stage the `ENABLE_XE=1` runtime to `~/.local/lib/qwen4-zhouyi-engine` and run `qwen4-cix-sigma-lan.service` with `--xe --compact-hc --reasoning-effort low`:
+On Sigma, stage the `ENABLE_XE=1` runtime to `~/.local/lib/qwen4-zhouyi-engine` and run `qwen4-cix-sigma-lan.service` with `--xe --compact-hc --mmproj <mmproj-Qwen4-35B-A3B-Q8_0.gguf> --reasoning-effort low`:
 
 ```bash
 bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include stage-runtime
@@ -145,7 +145,7 @@ This exposes the Web UI at `http://192.168.1.70:9932/` (`http://sigma.local:9932
             "xhigh": "xhigh",
             "max": null
           },
-          "input": ["text"],
+          "input": ["text", "image"],
           "contextWindow": 131072,
           "maxTokens": 16384,
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }

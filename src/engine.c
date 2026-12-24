@@ -4,6 +4,7 @@
 #include "engine.h"
 #include "hw_caps.h"
 #include "quant.h"
+#include "quant_simd.h"
 #if defined(QWEN4_HAVE_XE)
 #include "xe_backend.h"
 #endif
@@ -646,9 +647,17 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
     if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
     if (matmul_q8k_any_prequant(x_q8k, gw, gw_type, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
         matmul_q8k_any_prequant(x_q8k, uw, uw_type, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
-    for (size_t i = 0; i < cnt * QWEN4_FFN_EXP; i++) {
-        float g = gate_out[i];
-        act[i] = (g / (1.0f + expf(-g))) * up_out[i];
+#if defined(__x86_64__)
+    if (qwen4_x86_get_kernels()->silu_vec) {
+        qwen4_x86_get_kernels()->silu_vec(act, gate_out, cnt * QWEN4_FFN_EXP);
+        for (size_t i = 0; i < cnt * QWEN4_FFN_EXP; i++) act[i] *= up_out[i];
+    } else
+#endif
+    {
+        for (size_t i = 0; i < cnt * QWEN4_FFN_EXP; i++) {
+            float g = gate_out[i];
+            act[i] = (g / (1.0f + expf(-g))) * up_out[i];
+        }
     }
     if (matmul_any_f32(act, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
     for (size_t d = 0; d < cnt * QWEN4_N_EMBD; d++) if (!isfinite(out_rows[d])) goto out;
@@ -1298,10 +1307,11 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             }
 
             const uint8_t *agw[QWEN4_N_EXPERTS], *auw[QWEN4_N_EXPERTS], *adw[QWEN4_N_EXPERTS];
-            memset(agw, 0, sizeof(agw));
-            memset(auw, 0, sizeof(auw));
-            memset(adw, 0, sizeof(adw));
             int acq_ok = 1;
+            for (size_t ci = 0; ci < n_cpu_u; ci++) {
+                size_t u = cpu_active_u[ci];
+                agw[u] = auw[u] = adw[u] = NULL;
+            }
             for (size_t ci = 0; ci < n_cpu_u; ci++) {
                 size_t u = cpu_active_u[ci];
                 int eid = active_eids[u];
@@ -1361,9 +1371,17 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         } else {
                             for (size_t r = 0; r < cnt; r++) {
                                 float *dst_act = act_all + (off + r) * QWEN4_FFN_EXP + r0;
-                                for (size_t i = 0; i < slice_n; i++) {
-                                    float g = gs[r * slice_n + i];
-                                    dst_act[i] = (g / (1.0f + expf(-g))) * us[r * slice_n + i];
+#if defined(__x86_64__)
+                                if (qwen4_x86_get_kernels()->silu_vec) {
+                                    qwen4_x86_get_kernels()->silu_vec(dst_act, gs + r * slice_n, slice_n);
+                                    for (size_t i = 0; i < slice_n; i++) dst_act[i] *= us[r * slice_n + i];
+                                } else
+#endif
+                                {
+                                    for (size_t i = 0; i < slice_n; i++) {
+                                        float g = gs[r * slice_n + i];
+                                        dst_act[i] = (g / (1.0f + expf(-g))) * us[r * slice_n + i];
+                                    }
                                 }
                             }
                         }
@@ -1550,13 +1568,29 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         memset(eff_ckpts[s]->mtp_pending_h, 0, sizeof(eff_ckpts[s]->mtp_pending_h));
     }
 
-    /* 1. Embed each token and replicate across the 4 hyper-connection streams [T, 4, 2048] */
+    /* 1. Embed each token (or inject multimodal visual embeddings) and replicate across 4 HC streams */
     for (size_t t = 0; t < T; t++) {
         float emb[QWEN4_N_EMBD];
-        if (engine_embed_token(ctx, input_tokens[t], emb) != 0) goto cleanup;
+        const float *vis_row = NULL;
+        if (ctx->n_vis_spans > 0 && ctx->vis_spans) {
+            int kv_pos = ctx->pos + (int) t;
+            for (int v = 0; v < ctx->n_vis_spans; v++) {
+                const qwen4_vis_span_t *sp = &ctx->vis_spans[v];
+                int n_sp = sp->nx * sp->ny;
+                if (sp->embd && kv_pos >= sp->kv_start && kv_pos < sp->kv_start + n_sp) {
+                    vis_row = sp->embd + (size_t)(kv_pos - sp->kv_start) * QWEN4_N_EMBD;
+                    break;
+                }
+            }
+        }
+        const float *src_emb = vis_row;
+        if (!src_emb) {
+            if (engine_embed_token(ctx, input_tokens[t], emb) != 0) goto cleanup;
+            src_emb = emb;
+        }
         float *tok_streams = streams + t * QWEN4_HC_DIM;
         for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-            memcpy(tok_streams + s * QWEN4_N_EMBD, emb, QWEN4_N_EMBD * sizeof(float));
+            memcpy(tok_streams + s * QWEN4_N_EMBD, src_emb, QWEN4_N_EMBD * sizeof(float));
         }
     }
 

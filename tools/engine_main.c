@@ -26,6 +26,7 @@
 #include "hw_caps.h"
 #include "speculative.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 static int greedy_argmax(const float *logits, int n) {
     int best = 0;
@@ -76,6 +77,9 @@ static int check_model(const char *const *paths, int npaths) {
 
 typedef struct {
     const char *mtp_model;
+    const char *mmproj_model;
+    const char *image_path;
+    int         compact_mmproj;
     const char *spec_type;
     int         ngram_n;
     int         ngram_m;
@@ -179,7 +183,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
         return 1;
     }
 
-    size_t prompt_cap = strlen(prompt) * 4 + 64;
+    size_t prompt_cap = strlen(prompt) * 4 + 4096;
     int *prompt_ids = malloc(prompt_cap * sizeof(int));
     if (!prompt_ids) {
         qwen4_session_cleanup(&sess);
@@ -192,10 +196,113 @@ static int generate_speculative(const char *prompt, int max_tokens,
         return 1;
     }
 
+    float *vis_embd = NULL;
+    qwen4_vis_span_t vis_span = {0};
+    int n_vis = 0;
+    uint64_t vis_hash = 0;
     size_t prompt_n = 0;
-    if (tokenizer_encode(&tokenizer, prompt, prompt_ids, prompt_cap, &prompt_n) != 0 ||
-        prompt_n == 0 || prompt_n >= sess.capacity) {
+
+    if (sopts->image_path && sopts->image_path[0]) {
+        if (!sopts->mmproj_model || !sopts->mmproj_model[0]) {
+            fprintf(stderr, "engine_main: --image requires --mmproj <mmproj.gguf>\n");
+            free(prompt_ids);
+            qwen4_session_cleanup(&sess);
+            if (npu_ready) prefill_cleanup(&npu_prefill);
+            if (npu_opened) zhouyi_close(&npu_dev);
+            qwen4_mtp_cleanup(&mtp);
+            forward_pass_cleanup(&ctx);
+            tokenizer_cleanup(&tokenizer);
+            gguf_set_close(&set);
+            return 2;
+        }
+        qwen4_vision_ctx vis;
+        int nx = 0, ny = 0;
+        double tv0 = now_ms();
+        if (qwen4_vision_load(&vis, sopts->mmproj_model, sopts->compact_mmproj) != 0 ||
+            qwen4_vision_encode_file(&vis, sopts->image_path,
+                                     QWEN4_VIS_DEFAULT_MIN_PIXELS, 524288LL,
+                                     &vis_embd, &nx, &ny) != 0) {
+            fprintf(stderr, "engine_main: failed to encode image '%s' with '%s'\n",
+                    sopts->image_path, sopts->mmproj_model);
+            qwen4_vision_free(&vis);
+            free(prompt_ids);
+            qwen4_session_cleanup(&sess);
+            if (npu_ready) prefill_cleanup(&npu_prefill);
+            if (npu_opened) zhouyi_close(&npu_dev);
+            qwen4_mtp_cleanup(&mtp);
+            forward_pass_cleanup(&ctx);
+            tokenizer_cleanup(&tokenizer);
+            gguf_set_close(&set);
+            return 1;
+        }
+        qwen4_vision_free(&vis);
+        fprintf(stderr, "engine_main: encoded '%s' -> %dx%d (%d tokens) in %.1f ms\n",
+                sopts->image_path, nx, ny, nx * ny, now_ms() - tv0);
+
+        int id_ims  = tokenizer_lookup(&tokenizer, (const uint8_t *) "<|im_start|>", 12);
+        int id_ime  = tokenizer_lookup(&tokenizer, (const uint8_t *) "<|im_end|>", 10);
+        int id_thk0 = tokenizer_lookup(&tokenizer, (const uint8_t *) "<think>", 7);
+        int id_thk1 = tokenizer_lookup(&tokenizer, (const uint8_t *) "</think>", 8);
+        int id_vs   = tokenizer_lookup(&tokenizer, (const uint8_t *) "<|vision_start|>", 16);
+        int id_ve   = tokenizer_lookup(&tokenizer, (const uint8_t *) "<|vision_end|>", 14);
+        int id_ipad = tokenizer_lookup(&tokenizer, (const uint8_t *) "<|image_pad|>", 13);
+
+        size_t need_cap = prompt_cap + (size_t)(nx * ny) + 256u;
+        int *np_ids = realloc(prompt_ids, need_cap * sizeof(int));
+        if (!np_ids || id_ims < 0 || id_ime < 0 || id_vs < 0 || id_ve < 0 || id_ipad < 0) {
+            free(np_ids ? np_ids : prompt_ids);
+            free(vis_embd);
+            qwen4_session_cleanup(&sess);
+            if (npu_ready) prefill_cleanup(&npu_prefill);
+            if (npu_opened) zhouyi_close(&npu_dev);
+            qwen4_mtp_cleanup(&mtp);
+            forward_pass_cleanup(&ctx);
+            tokenizer_cleanup(&tokenizer);
+            gguf_set_close(&set);
+            return 1;
+        }
+        prompt_ids = np_ids;
+        prompt_cap = need_cap;
+
+        size_t got = 0;
+        prompt_ids[prompt_n++] = id_ims;
+        (void) tokenizer_encode(&tokenizer, "system\nReasoning effort is set to off.", prompt_ids + prompt_n, prompt_cap - prompt_n, &got);
+        prompt_n += got;
+        prompt_ids[prompt_n++] = id_ime;
+        (void) tokenizer_encode(&tokenizer, "\n", prompt_ids + prompt_n, prompt_cap - prompt_n, &got);
+        prompt_n += got;
+        prompt_ids[prompt_n++] = id_ims;
+        (void) tokenizer_encode(&tokenizer, "user\n", prompt_ids + prompt_n, prompt_cap - prompt_n, &got);
+        prompt_n += got;
+        prompt_ids[prompt_n++] = id_vs;
+        int kv_start = (int) prompt_n;
+        for (int k = 0; k < nx * ny; k++) prompt_ids[prompt_n++] = id_ipad;
+        prompt_ids[prompt_n++] = id_ve;
+        if (tokenizer_encode(&tokenizer, prompt, prompt_ids + prompt_n, prompt_cap - prompt_n, &got) != 0) {
+            prompt_n = 0;
+        } else {
+            prompt_n += got;
+            prompt_ids[prompt_n++] = id_ime;
+            (void) tokenizer_encode(&tokenizer, "\n", prompt_ids + prompt_n, prompt_cap - prompt_n, &got);
+            prompt_n += got;
+            prompt_ids[prompt_n++] = id_ims;
+            (void) tokenizer_encode(&tokenizer, "assistant\n", prompt_ids + prompt_n, prompt_cap - prompt_n, &got);
+            prompt_n += got;
+            if (id_thk0 >= 0 && id_thk1 >= 0) {
+                prompt_ids[prompt_n++] = id_thk0;
+                prompt_ids[prompt_n++] = id_thk1;
+            }
+        }
+        vis_span = (qwen4_vis_span_t){ .kv_start = kv_start, .nx = nx, .ny = ny, .embd = vis_embd };
+        n_vis = 1;
+        vis_hash = 0x517cc1b727220a95ULL ^ (uint64_t) kv_start;
+    } else if (tokenizer_encode(&tokenizer, prompt, prompt_ids, prompt_cap, &prompt_n) != 0) {
+        prompt_n = 0;
+    }
+
+    if (prompt_n == 0 || prompt_n >= sess.capacity) {
         fprintf(stderr, "engine_main: tokenization failed or prompt exceeds context\n");
+        free(vis_embd);
         free(prompt_ids);
         qwen4_session_cleanup(&sess);
         if (npu_ready) prefill_cleanup(&npu_prefill);
@@ -245,8 +352,10 @@ static int generate_speculative(const char *prompt, int max_tokens,
                gparams.enable_mtp, gparams.mtp_draft_max);
         fflush(stdout);
 
-        if (qwen4_session_generate(&sess, prompt_ids, prompt_n, &gparams,
-                                   generated, max_tokens, NULL, NULL, &gres) != 0) {
+        if (qwen4_session_generate_multimodal(&sess, prompt_ids, prompt_n,
+                                              n_vis ? &vis_span : NULL, n_vis, vis_hash,
+                                              &gparams, generated, max_tokens,
+                                              NULL, NULL, &gres) != 0) {
             fprintf(stderr, "engine_main: speculative generation failed\n");
             rc = 1;
             break;
@@ -307,6 +416,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
                (unsigned long long) (gres.npu_routed_rows_delta + gres.cpu_routed_rows_delta));
     }
 
+    free(vis_embd);
     free(prompt_ids);
     free(generated);
     ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
@@ -533,6 +643,18 @@ int main(int argc, char **argv) {
                     strcmp(argv[i], "-md") == 0) && i + 1 < argc) {
             sopts.mtp_model = argv[++i];
             use_spec_cli = 1;
+        } else if ((strcmp(argv[i], "--mmproj") == 0 || strcmp(argv[i], "-mm") == 0) && i + 1 < argc) {
+            sopts.mmproj_model = argv[++i];
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
+            sopts.image_path = argv[++i];
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--compact-mmproj") == 0) {
+            sopts.compact_mmproj = 1;
+            use_spec_cli = 1;
+        } else if (strcmp(argv[i], "--compact-mmproj-q2k") == 0) {
+            sopts.compact_mmproj = 2;
+            use_spec_cli = 1;
         } else if (strcmp(argv[i], "--spec-type") == 0 && i + 1 < argc) {
             sopts.spec_type = argv[++i];
             use_spec_cli = 1;
@@ -570,6 +692,7 @@ int main(int argc, char **argv) {
                    "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
                    "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
                    "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
+                   "     [--mmproj <mmproj.gguf>] [--image <img.jpg>] [--compact-mmproj]\n"
                    "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
                    "     [--ngram-n N] [--ngram-m M] [--no-ngram-adaptive] [--no-ngram-rank]\n"
                    "     <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",

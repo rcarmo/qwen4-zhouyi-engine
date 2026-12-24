@@ -943,8 +943,17 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
                 for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
                     const float *x_s = tok_xn + s * QWEN4_N_EMBD;
                     const float *g_s = tok_gt + s * QWEN4_N_EMBD;
-                    for (int i = i0; i < i1; i++) {
-                        tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+#if defined(__x86_64__)
+                    if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                        float sig_buf[256];
+                        qwen4_x86_get_kernels()->sigmoid_vec(sig_buf, g_s + i0, 256u);
+                        for (int k = 0; k < 256; k++) tok_mx[i0 + k] += x_s[i0 + k] * sig_buf[k];
+                    } else
+#endif
+                    {
+                        for (int i = i0; i < i1; i++) {
+                            tok_mx[i] += x_s[i] * sigmoid_f32(g_s[i]);
+                        }
                     }
                 }
                 for (int i = i0; i < i1; i++) {
@@ -1923,55 +1932,72 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         if (ba_rc != 0 || cpu_tail_rc != 0) goto out;
     }
 
-    /* Phase 1: causal conv1d + Q/K L2 norm + gate/beta scalars across t = 0..seq_len-1.
-     * Snapshot old 3-row conv_history once so all `t` compute in a single parallel region
-     * with zero per-token OpenMP barriers or 64 KiB memmoves! */
+    /* Phase 1: single-barrier capacity-weighted causal conv1d + SiLU + Q/K L2 norm + gate/beta.
+     * 8192 channels = 64 groups of 128 channels (groups 0..15 = Q heads, 16..31 = K heads, 32..63 = V heads),
+     * so each thread L2-normalizes its own Q/K head in L1 immediately with zero extra barriers! */
     float prev_hist[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
     memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
 
+    {
+        const size_t n_groups = (size_t) seq_len * 64u; /* 64 * 128 = 8192 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 1)
+#pragma omp parallel if (!omp_in_parallel() && seq_len >= 1)
 #endif
-    for (int tc = 0; tc < seq_len * QWEN4_SSM_CONV_CHANNELS; tc++) {
-        int t = tc / QWEN4_SSM_CONV_CHANNELS;
-        int c = tc % QWEN4_SSM_CONV_CHANNELS;
-        int hist_t = (tree_fork && t == 2) ? 1 : t;
-        const float *s0 = (hist_t - 3 < 0) ? (prev_hist + (size_t)(hist_t + 0) * QWEN4_SSM_CONV_CHANNELS)
-                                           : (qkvz + (size_t)(hist_t - 3) * 12288u);
-        const float *s1 = (hist_t - 2 < 0) ? (prev_hist + (size_t)(hist_t + 1) * QWEN4_SSM_CONV_CHANNELS)
-                                           : (qkvz + (size_t)(hist_t - 2) * 12288u);
-        const float *s2 = (hist_t - 1 < 0) ? (prev_hist + (size_t)(hist_t + 2) * QWEN4_SSM_CONV_CHANNELS)
-                                           : (qkvz + (size_t)(hist_t - 1) * 12288u);
-        const float *s3 = qkvz + (size_t) t * 12288u;
-        const float *w = ctx->conv1d_weight + (size_t) c * 4u;
-        conv[(size_t) t * QWEN4_SSM_CONV_CHANNELS + c] =
-            silu_f32(w[0] * s0[c] + w[1] * s1[c] + w[2] * s2[c] + w[3] * s3[c]);
-    }
-
+        {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && seq_len >= 8)
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
 #endif
-    for (int t = 0; t < seq_len; t++) {
-        const float *ba_t = ba + (size_t) t * 64u;
-        float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
-        float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
-        float *betas_t = betas + (size_t) t * QWEN4_SSM_V_HEADS;
-
-        for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
-            betas_t[h] = sigmoid_f32(ba_t[h]);
-            float x = ba_t[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
-            float softplus = x > 20.0f ? x : log1pf(expf(x));
-            gates_t[h] = expf(ctx->ssm_a[h] * softplus);
-        }
-
-        for (int h = 0; h < QWEN4_SSM_K_HEADS; h++) {
-            float *q = conv_t + h * QWEN4_SSM_STATE_DIM;
-            float *k = conv_t + QWEN4_SSM_K_HEADS * QWEN4_SSM_STATE_DIM + h * QWEN4_SSM_STATE_DIM;
-            float qss = 0.0f, kss = 0.0f;
-            for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) { qss += q[d] * q[d]; kss += k[d] * k[d]; }
-            float qi = 1.0f / sqrtf(qss + ctx->rms_eps);
-            float ki = 1.0f / sqrtf(kss + ctx->rms_eps);
-            for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) { q[d] *= qi; k[d] *= ki; }
+            if (tid == 0) {
+                for (int t = 0; t < seq_len; t++) {
+                    const float *ba_t = ba + (size_t) t * 64u;
+                    float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
+                    float *betas_t = betas + (size_t) t * QWEN4_SSM_V_HEADS;
+                    for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+                        betas_t[h] = sigmoid_f32(ba_t[h]);
+                        float x = ba_t[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
+                        float softplus = x > 20.0f ? x : log1pf(expf(x));
+                        gates_t[h] = expf(ctx->ssm_a[h] * softplus);
+                    }
+                }
+            }
+            size_t g_beg = 0, g_end = n_groups;
+            qwen4_omp_range(n_groups, tid, nth, &g_beg, &g_end);
+            for (size_t tg = g_beg; tg < g_end; tg++) {
+                int t = (int)(tg / 64u);
+                int g = (int)(tg % 64u);
+                int c0 = g * QWEN4_SSM_STATE_DIM;
+                int hist_t = (tree_fork && t == 2) ? 1 : t;
+                const float *s0 = (hist_t - 3 < 0) ? (prev_hist + (size_t)(hist_t + 0) * QWEN4_SSM_CONV_CHANNELS)
+                                                   : (qkvz + (size_t)(hist_t - 3) * 12288u);
+                const float *s1 = (hist_t - 2 < 0) ? (prev_hist + (size_t)(hist_t + 1) * QWEN4_SSM_CONV_CHANNELS)
+                                                   : (qkvz + (size_t)(hist_t - 2) * 12288u);
+                const float *s2 = (hist_t - 1 < 0) ? (prev_hist + (size_t)(hist_t + 2) * QWEN4_SSM_CONV_CHANNELS)
+                                                   : (qkvz + (size_t)(hist_t - 1) * 12288u);
+                const float *s3 = qkvz + (size_t) t * 12288u;
+                float *dst = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS + c0;
+                for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) {
+                    int c = c0 + d;
+                    const float *w = ctx->conv1d_weight + (size_t) c * 4u;
+                    dst[d] = w[0] * s0[c] + w[1] * s1[c] + w[2] * s2[c] + w[3] * s3[c];
+                }
+#if defined(__x86_64__)
+                if (qwen4_x86_get_kernels()->silu_vec) {
+                    qwen4_x86_get_kernels()->silu_vec(dst, dst, QWEN4_SSM_STATE_DIM);
+                } else
+#endif
+                {
+                    for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) dst[d] = silu_f32(dst[d]);
+                }
+                if (g < 2 * QWEN4_SSM_K_HEADS) {
+                    float ss = 0.0f;
+                    for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) ss += dst[d] * dst[d];
+                    float inv = 1.0f / sqrtf(ss + ctx->rms_eps);
+                    for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) dst[d] *= inv;
+                }
+            }
         }
     }
 
@@ -2514,8 +2540,17 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
             const float *z = qkvz + (size_t) t * 12288u + 8192u;
             float *core_ht = core + (size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM;
             rms_norm_inplace(core_ht, ctx->norm_weight, QWEN4_SSM_STATE_DIM, ctx->rms_eps);
-            for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
-                core_ht[d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
+#if defined(__x86_64__)
+            if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                float sig_z[QWEN4_SSM_STATE_DIM];
+                qwen4_x86_get_kernels()->sigmoid_vec(sig_z, z + h * QWEN4_SSM_STATE_DIM, QWEN4_SSM_STATE_DIM);
+                for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) core_ht[d] *= sig_z[d];
+            } else
+#endif
+            {
+                for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++)
+                    core_ht[d] *= sigmoid_f32(z[h * QWEN4_SSM_STATE_DIM + d]);
+            }
         }
     }
 
@@ -2816,6 +2851,8 @@ void qwen4_attention_state_reset(void *cache) {
     if (touched > st->capacity) touched = st->capacity;
     st->n_tokens = 0;
     st->max_touched = 0;
+    st->mrope_end = 0;
+    st->rope_delta = 0;
     if (touched > 0) {
         size_t p_cap = (st->capacity + 3u) / 4u + 1u;
         size_t p_touched = touched / 4u + 2u;
@@ -2827,10 +2864,63 @@ void qwen4_attention_state_reset(void *cache) {
     }
 }
 
+void qwen4_attention_clear_mrope_from(void *cache, size_t from_pos) {
+    qwen4_attention_state *st = (qwen4_attention_state *) cache;
+    if (!st || !st->mrope_pos) return;
+    if (from_pos == 0) {
+        st->mrope_end = 0;
+        st->rope_delta = 0;
+        return;
+    }
+    if (from_pos < st->mrope_end) {
+        st->mrope_end = from_pos;
+    }
+    if (from_pos <= st->capacity) {
+        int32_t prev_t = st->mrope_pos[(from_pos - 1u) * 3u + 0u];
+        int32_t prev_h = st->mrope_pos[(from_pos - 1u) * 3u + 1u];
+        int32_t prev_w = st->mrope_pos[(from_pos - 1u) * 3u + 2u];
+        int32_t pmax = prev_t;
+        if (prev_h > pmax) pmax = prev_h;
+        if (prev_w > pmax) pmax = prev_w;
+        st->rope_delta = (pmax + 1) - (int32_t) from_pos;
+    }
+}
+
 int qwen4_attention_state_truncate(void *cache, size_t new_n_tokens) {
     qwen4_attention_state *st = (qwen4_attention_state *) cache;
     if (!st || new_n_tokens > st->n_tokens || new_n_tokens > st->capacity) return -1;
     st->n_tokens = new_n_tokens;
+    if (st->mrope_pos && new_n_tokens < st->mrope_end) {
+        qwen4_attention_clear_mrope_from(st, new_n_tokens);
+    }
+    return 0;
+}
+
+int qwen4_attention_set_mrope_span(void *cache, int kv_start, int nx, int ny) {
+    qwen4_attention_state *st = (qwen4_attention_state *) cache;
+    if (!st || kv_start < 0 || nx <= 0 || ny <= 0) return -1;
+    size_t n_vis = (size_t) nx * (size_t) ny;
+    if ((size_t) kv_start + n_vis > st->capacity) return -1;
+    if (!st->mrope_pos) {
+        st->mrope_pos = calloc(st->capacity * 3u, sizeof(int32_t));
+        if (!st->mrope_pos) return -1;
+    }
+    for (size_t j = st->mrope_end; j < (size_t) kv_start; j++) {
+        int32_t rp = (int32_t) j + st->rope_delta;
+        st->mrope_pos[j * 3u + 0u] = rp;
+        st->mrope_pos[j * 3u + 1u] = rp;
+        st->mrope_pos[j * 3u + 2u] = rp;
+    }
+    int32_t p0 = kv_start + st->rope_delta;
+    for (size_t i = 0; i < n_vis; i++) {
+        size_t slot = (size_t) kv_start + i;
+        st->mrope_pos[slot * 3u + 0u] = p0;
+        st->mrope_pos[slot * 3u + 1u] = p0 + (int32_t)(i / (size_t) nx);
+        st->mrope_pos[slot * 3u + 2u] = p0 + (int32_t)(i % (size_t) nx);
+    }
+    st->mrope_end = (size_t) kv_start + n_vis;
+    int max_side = nx > ny ? nx : ny;
+    st->rope_delta += max_side - (nx * ny);
     return 0;
 }
 
@@ -2841,6 +2931,7 @@ void qwen4_attention_state_free(void *cache) {
     free(st->v);
     free(st->index_raw);
     free(st->index_pooled);
+    free(st->mrope_pos);
     free(st);
 }
 
@@ -2852,6 +2943,48 @@ static inline void rope_build_tables_32(size_t pos, float base,
         cos_tab[i] = cosf((float) theta);
         sin_tab[i] = sinf((float) theta);
     }
+}
+
+/* Interleaved 3D Multimodal RoPE (`GGML_ROPE_TYPE_IMROPE`, sections = [11, 11, 10, 0]). */
+static inline void rope_build_imrope_32(int32_t pt, int32_t ph, int32_t pw,
+                                        const uint32_t sections[4], float base,
+                                        float cos_tab[32], float sin_tab[32]) {
+    if (pt == ph && ph == pw && pt >= 0) {
+        rope_build_tables_32((size_t) pt, base, cos_tab, sin_tab);
+        return;
+    }
+    const double scale = pow((double) base, -2.0 / (double) QWEN4_ROPE_DIM);
+    const int s0 = (int) sections[0], s1 = (int) sections[1], s2 = (int) sections[2];
+    for (int i = 0; i < 32; i++) {
+        int32_t p = pt;
+        if ((i % 3) == 1 && i < 3 * s1)      p = ph;
+        else if ((i % 3) == 2 && i < 3 * s2) p = pw;
+        else if ((i % 3) == 0 && i < 3 * s0) p = pt;
+        double theta = (double) p * pow(scale, i);
+        cos_tab[i] = cosf((float) theta);
+        sin_tab[i] = sinf((float) theta);
+    }
+}
+
+static inline void rope_build_for_slot_32(qwen4_attention_state *st, size_t kv_slot,
+                                          size_t logical_slot, const uint32_t sections[4],
+                                          float base, float cos_tab[32], float sin_tab[32]) {
+    if (!st->mrope_pos || (st->mrope_end == 0 && st->rope_delta == 0)) {
+        rope_build_tables_32(logical_slot, base, cos_tab, sin_tab);
+        return;
+    }
+    if (logical_slot < st->mrope_end) {
+        const int32_t *mp = st->mrope_pos + logical_slot * 3u;
+        rope_build_imrope_32(mp[0], mp[1], mp[2], sections, base, cos_tab, sin_tab);
+        return;
+    }
+    int32_t rp = (int32_t) logical_slot + st->rope_delta;
+    if (kv_slot < st->capacity) {
+        st->mrope_pos[kv_slot * 3u + 0u] = rp;
+        st->mrope_pos[kv_slot * 3u + 1u] = rp;
+        st->mrope_pos[kv_slot * 3u + 2u] = rp;
+    }
+    rope_build_imrope_32(rp, rp, rp, sections, base, cos_tab, sin_tab);
 }
 
 static inline void rope_apply_tables_32(float *x, int head_dim,
@@ -3257,7 +3390,7 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
         float *vrow  = vnew + (size_t) t * kn;
         float *ikrow = ik   + (size_t) t * QWEN4_INDEXER_DIM;
         float cos_t[32], sin_t[32];
-        rope_build_tables_32(pos, ctx->rope_base, cos_t, sin_t);
+        rope_build_for_slot_32(st, pos, pos, ctx->rope_sections, ctx->rope_base, cos_t, sin_t);
 
         for (int h = 0; h < QWEN4_ATTN_KV_HEADS; h++) {
             float *k = krow + h * QWEN4_ATTN_HEAD_DIM;
@@ -3283,7 +3416,8 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
         for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] /= (float) ctx->indexer_kpool;
         rms_norm_inplace(pooled, ctx->idx_k_norm, QWEN4_INDEXER_DIM, ctx->rms_eps);
         float cos_p[32], sin_p[32];
-        rope_build_tables_32(p * (size_t) ctx->indexer_kpool, ctx->rope_base, cos_p, sin_p);
+        size_t first_m = p * (size_t) ctx->indexer_kpool;
+        rope_build_for_slot_32(st, first_m, first_m, ctx->rope_sections, ctx->rope_base, cos_p, sin_p);
         rope_apply_tables_32(pooled, QWEN4_INDEXER_DIM, cos_p, sin_p);
     }
     st->n_tokens = end_tokens;
@@ -3463,7 +3597,7 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
         float *iqrow = iq + (size_t) t * iqn;
         float *ikrow = ik + (size_t) t * QWEN4_INDEXER_DIM;
         float cos_t[32], sin_t[32];
-        rope_build_tables_32(rope_pos, ctx->rope_base, cos_t, sin_t);
+        rope_build_for_slot_32(st, kv_slot, rope_pos, ctx->rope_sections, ctx->rope_base, cos_t, sin_t);
 
         for (int h = 0; h < QWEN4_ATTN_Q_HEADS; h++) {
             float *q = qrow + h * 512; /* gate remains untouched in q[256..511]! */
@@ -3500,7 +3634,8 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
         for (int d = 0; d < QWEN4_INDEXER_DIM; d++) pooled[d] /= (float) ctx->indexer_kpool;
         rms_norm_inplace(pooled, ctx->idx_k_norm, QWEN4_INDEXER_DIM, ctx->rms_eps);
         float cos_p[32], sin_p[32];
-        rope_build_tables_32(p * (size_t) ctx->indexer_kpool, ctx->rope_base, cos_p, sin_p);
+        size_t first_m = p * (size_t) ctx->indexer_kpool;
+        rope_build_for_slot_32(st, first_m, first_m, ctx->rope_sections, ctx->rope_base, cos_p, sin_p);
         rope_apply_tables_32(pooled, QWEN4_INDEXER_DIM, cos_p, sin_p);
     }
     st->n_tokens = live_end;
@@ -4175,8 +4310,16 @@ int shared_expert_run_rows(const shared_expert_ctx *ctx, const float *input,
                 } else {
                     for (size_t r = 0; r < n_rows; r++) {
                         float *dst_a = act + r * QWEN4_FFN_EXP + r0;
-                        for (size_t i = 0; i < slice_n; i++) {
-                            dst_a[i] = silu_f32(gs[r * slice_n + i]) * us[r * slice_n + i];
+#if defined(__x86_64__)
+                        if (qwen4_x86_get_kernels()->silu_vec) {
+                            qwen4_x86_get_kernels()->silu_vec(dst_a, gs + r * slice_n, slice_n);
+                            for (size_t i = 0; i < slice_n; i++) dst_a[i] *= us[r * slice_n + i];
+                        } else
+#endif
+                        {
+                            for (size_t i = 0; i < slice_n; i++) {
+                                dst_a[i] = silu_f32(gs[r * slice_n + i]) * us[r * slice_n + i];
+                            }
                         }
                     }
                 }

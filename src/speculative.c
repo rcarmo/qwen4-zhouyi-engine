@@ -724,8 +724,24 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
 #endif
     for (size_t t = 0; t < n_tokens; t++) {
         float emb[QWEN4_N_EMBD], e_norm[QWEN4_N_EMBD];
-        if (mtp_embed_token(mtp, tokens[t], emb) != 0) continue;
-        spec_rms_norm_copy(emb, mtp->enorm, QWEN4_N_EMBD, mtp->rms_eps, e_norm);
+        const float *vis_row = NULL;
+        if (mtp->n_vis_spans > 0 && mtp->vis_spans) {
+            int kv_pos = mtp->pos + (int) t;
+            for (int v = 0; v < mtp->n_vis_spans; v++) {
+                const qwen4_vis_span_t *sp = &mtp->vis_spans[v];
+                int n_sp = sp->nx * sp->ny;
+                if (sp->embd && kv_pos >= sp->kv_start && kv_pos < sp->kv_start + n_sp) {
+                    vis_row = sp->embd + (size_t)(kv_pos - sp->kv_start) * QWEN4_N_EMBD;
+                    break;
+                }
+            }
+        }
+        const float *src_emb = vis_row;
+        if (!src_emb) {
+            if (mtp_embed_token(mtp, tokens[t], emb) != 0) continue;
+            src_emb = emb;
+        }
+        spec_rms_norm_copy(src_emb, mtp->enorm, QWEN4_N_EMBD, mtp->rms_eps, e_norm);
 
         const float *h_tok = h_in_rows + t * QWEN4_HC_DIM;
         for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
@@ -1636,6 +1652,7 @@ void qwen4_session_reset(qwen4_session *sess) {
     sess->lineage_base_slot     = -1;
     sess->lineage_prev_out_slot = -1;
     sess->lineage_full_len      = 0;
+    sess->last_vis_hash         = 0;
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
         if (sess->ckpts[i]) qwen4_checkpoint_release(sess->ckpts[i]);
         sess->ckpt_stamp[i] = 0;
@@ -1980,9 +1997,23 @@ int qwen4_session_generate(qwen4_session *sess,
                            int *out_tokens, int out_cap,
                            qwen4_token_cb on_token, void *cb_user,
                            qwen4_generate_result *result) {
+    return qwen4_session_generate_multimodal(sess, prompt_tokens, n_prompt,
+                                             NULL, 0, 0, params, out_tokens, out_cap,
+                                             on_token, cb_user, result);
+}
+
+int qwen4_session_generate_multimodal(qwen4_session *sess,
+                                      const int *prompt_tokens, size_t n_prompt,
+                                      const qwen4_vis_span_t *vis_spans, int n_vis_spans,
+                                      uint64_t vis_hash,
+                                      const qwen4_generate_params *params,
+                                      int *out_tokens, int out_cap,
+                                      qwen4_token_cb on_token, void *cb_user,
+                                      qwen4_generate_result *result) {
     if (!sess || !sess->engine || !prompt_tokens || n_prompt == 0 || !params) return -1;
     if (params->max_tokens < 1 || n_prompt + (size_t) params->max_tokens > sess->capacity)
         return -1;
+    if (n_vis_spans < 0 || (n_vis_spans > 0 && !vis_spans)) return -1;
 
     qwen4_generate_result res;
     memset(&res, 0, sizeof(res));
@@ -2008,18 +2039,27 @@ int qwen4_session_generate(qwen4_session *sess,
     const int use_spec = use_mtp || use_ngram;
     const int max_draft_cap = use_spec ? QWEN4_SPEC_MAX_DRAFT : 0;
 
+    /* Guard prefix cache across distinct images: same vis_hash reuses full multi-turn prefix;
+     * different vis_hash reuses only the shared text/system prefix strictly before vis_spans[0]! */
+    const int same_vis = (n_vis_spans == 0 && sess->last_vis_hash == 0) ||
+                         (n_vis_spans > 0 && vis_hash != 0 && vis_hash == sess->last_vis_hash);
+
     /* 1. Resolve longest reusable prefix across live QSA KV + multi-branch CoW checkpoints
      *    (`vllm#75424` non-destructive sibling lookup + `vllm#75697` lineage tracking) */
-    const int is_continuation = (params->use_prefix_cache &&
+    const int is_continuation = (params->use_prefix_cache && same_vis &&
                                  sess->lineage_full_len > 0 &&
                                  n_prompt >= sess->lineage_full_len &&
                                  memcmp(prompt_tokens, sess->lineage_full_tokens,
                                         sess->lineage_full_len * sizeof(int)) == 0);
     size_t reuse_pos = 0;
-    if (!params->use_prefix_cache) {
+    if (!params->use_prefix_cache || (!same_vis && n_vis_spans == 0 && sess->last_vis_hash != 0)) {
         qwen4_session_reset(sess);
     } else {
-        const size_t max_reuse = n_prompt - 1u;
+        size_t max_reuse = n_prompt - 1u;
+        if (!same_vis && n_vis_spans > 0) {
+            size_t vis0 = vis_spans[0].kv_start > 0 ? (size_t) vis_spans[0].kv_start : 0u;
+            if (vis0 < max_reuse) max_reuse = vis0;
+        }
         size_t live_lcp = 0;
         while (live_lcp < sess->n_cached && live_lcp < max_reuse &&
                sess->tokens[live_lcp] == prompt_tokens[live_lcp]) {
@@ -2059,6 +2099,40 @@ int qwen4_session_generate(qwen4_session *sess,
             forward_pass_reset(sess->engine);
             if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
         }
+    }
+
+    /* Configure 3D IMRoPE spans & Layer-0 visual embedding overrides for any uncached image spans */
+    sess->engine->vis_spans   = vis_spans;
+    sess->engine->n_vis_spans = n_vis_spans;
+    if (sess->mtp) {
+        sess->mtp->vis_spans   = vis_spans;
+        sess->mtp->n_vis_spans = n_vis_spans;
+    }
+    if (n_vis_spans > 0) {
+        for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+            if (!sess->engine->blocks[b].is_qsa) continue;
+            qwen4_attention_clear_mrope_from(sess->engine->kv_cache[b], reuse_pos);
+            for (int v = 0; v < n_vis_spans; v++) {
+                if ((size_t) vis_spans[v].kv_start >= reuse_pos) {
+                    (void) qwen4_attention_set_mrope_span(sess->engine->kv_cache[b],
+                                                          vis_spans[v].kv_start,
+                                                          vis_spans[v].nx, vis_spans[v].ny);
+                }
+            }
+        }
+        if (sess->mtp && sess->mtp->ready) {
+            qwen4_attention_clear_mrope_from(sess->mtp->kv_cache, reuse_pos);
+            for (int v = 0; v < n_vis_spans; v++) {
+                if ((size_t) vis_spans[v].kv_start >= reuse_pos) {
+                    (void) qwen4_attention_set_mrope_span(sess->mtp->kv_cache,
+                                                          vis_spans[v].kv_start,
+                                                          vis_spans[v].nx, vis_spans[v].ny);
+                }
+            }
+        }
+        sess->last_vis_hash = vis_hash;
+    } else {
+        sess->last_vis_hash = 0;
     }
 
     res.cached_tokens = reuse_pos;
@@ -2659,5 +2733,11 @@ int qwen4_session_generate(qwen4_session *sess,
     rc = 0;
 
 cleanup:
+    sess->engine->vis_spans   = NULL;
+    sess->engine->n_vis_spans = 0;
+    if (sess->mtp) {
+        sess->mtp->vis_spans   = NULL;
+        sess->mtp->n_vis_spans = 0;
+    }
     return rc;
 }

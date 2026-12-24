@@ -705,7 +705,7 @@ int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float 
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
     if (xk->q8_mx4 && xk->q8_prep && N >= 4u) {
         const size_t quads = N / 4u;
-        const size_t bm_step = 32u;
+        const size_t bm_step = 256u;
         float   ad_stk[32 * 256];
         int32_t as_stk[32 * 256];
         const size_t need = (M < bm_step ? M : bm_step) * nb;
@@ -1480,6 +1480,29 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
     size_t nb = K / 256;
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (M == 1u && (N & 3u) == 0u && xk->q2k_quad) {
+        const size_t nq = N / 4u;
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(N, K))
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t q_beg = 0, q_end = nq;
+            qwen4_omp_range(nq, tid, nth, &q_beg, &q_end);
+            for (size_t q = q_beg; q < q_end; q++) {
+                const size_t n = 4u * q;
+                if (q + 1u < q_end) __builtin_prefetch(B_q2k + (n + 4u) * nb * 84u, 0, 0);
+                xk->q2k_quad(B_q2k + (n + 0u) * nb * 84u, B_q2k + (n + 1u) * nb * 84u,
+                             B_q2k + (n + 2u) * nb * 84u, B_q2k + (n + 3u) * nb * 84u,
+                             A_q8k, nb, &C[n]);
+            }
+        }
+        return 0;
+    }
     if (M == 1u && (N & 1u) == 0u && xk->q2k_pair) {
         const size_t np = N / 2u;
 #ifdef _OPENMP
@@ -1569,38 +1592,10 @@ int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
         return -1;
     const size_t nb = K / 256;
     const size_t row_stride = nb * 292;
+    if (M == 1u)
+        return matmul_q2k_q8k_prequant(A_q8k_pool + row_indices[0] * row_stride, B_q2k, C, 1u, N, K);
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
-    if (M == 1u && (N & 1u) == 0u && xk->q2k_pair) {
-        const uint8_t *arow = A_q8k_pool + row_indices[0] * row_stride;
-        const size_t np = N / 2u;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
-#endif
-        for (size_t p = 0; p < np; p++) {
-            const size_t n = 2u * p;
-            if (p + 2u < np) __builtin_prefetch(B_q2k + (n + 4u) * nb * 84u, 0, 0);
-            xk->q2k_pair(B_q2k + n * nb * 84u, B_q2k + (n + 1u) * nb * 84u,
-                         arow, nb, &C[n], &C[n + 1u]);
-        }
-        return 0;
-    }
-#endif
-#ifdef __ARM_FEATURE_SVE
-    if (M == 1u && (N & 1u) == 0u && svcntb() == 16) {
-        const uint8_t *arow = A_q8k_pool + row_indices[0] * row_stride;
-        const size_t np = N / 2u;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
-#endif
-        for (size_t p = 0; p < np; p++) {
-            const size_t n = 2u * p;
-            if (p + 2u < np) __builtin_prefetch(B_q2k + (n + 4u) * nb * 84u, 0, 0);
-            q2k_q8k_dot_pair_sve128(B_q2k + n * nb * 84u, B_q2k + (n + 1u) * nb * 84u,
-                                    arow, nb, &C[n], &C[n + 1u]);
-        }
-        return 0;
-    }
 #endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (QUANT_CAN_OMP(N, K))
