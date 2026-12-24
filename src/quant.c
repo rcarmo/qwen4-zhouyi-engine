@@ -1674,6 +1674,30 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
     size_t nb = K / 256;
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (M == 1u && (N % 4u) == 0u && xk->q4k_quad) {
+        const size_t nq = N / 4u;
+        const size_t rb = nb * 144u;
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(N, K))
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t q_beg = 0, q_end = nq;
+            qwen4_omp_range(nq, tid, nth, &q_beg, &q_end);
+            for (size_t q = q_beg; q < q_end; q++) {
+                const size_t n = 4u * q;
+                if (q + 1u < q_end) __builtin_prefetch(B_q4k + (n + 4u) * rb, 0, 0);
+                xk->q4k_quad(B_q4k + (n + 0u) * rb, B_q4k + (n + 1u) * rb,
+                             B_q4k + (n + 2u) * rb, B_q4k + (n + 3u) * rb,
+                             A_q8k, nb, &C[n]);
+            }
+        }
+        return 0;
+    }
     if (M == 1u && (N & 1u) == 0u && xk->q4k_pair) {
         const size_t np = N / 2u;
 #ifdef _OPENMP
@@ -2130,8 +2154,9 @@ static inline void q2h_heap_push(float *vals, int *ids, int *used, float v, int 
     }
 }
 
-int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
-                            size_t N, size_t K, int *out_best_id, float *out_top1_prob) {
+int matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
+                                 size_t N, size_t K, int *out_best_id, float *out_top1_prob,
+                                 int *out_top2_id, float *out_top2_prob) {
     if (!arow || !B_q2h || !B_q8 || !out_best_id || N == 0 || K == 0 || (K % 64u) != 0)
         return -1;
     for (size_t k = 0; k < K; k++) {
@@ -2350,12 +2375,21 @@ int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8
     if (cand_exact != cand_ex_stk)  free(cand_exact);
 
     *out_best_id = top_ids[0];
-    if (out_top1_prob) {
+    if (out_top2_id) *out_top2_id = (k_used >= 2) ? top_ids[1] : top_ids[0];
+    if (out_top1_prob || out_top2_prob) {
         double sum_exp = 0.0;
         for (int i = 0; i < k_used; i++) sum_exp += exp((double)(top_vals[i] - top_vals[0]));
-        *out_top1_prob = sum_exp > 0.0 ? (float)(1.0 / sum_exp) : 1.0f;
+        if (out_top1_prob) *out_top1_prob = sum_exp > 0.0 ? (float)(1.0 / sum_exp) : 1.0f;
+        if (out_top2_prob) *out_top2_prob = (k_used >= 2 && sum_exp > 0.0)
+                                          ? (float)(exp((double)(top_vals[1] - top_vals[0])) / sum_exp)
+                                          : 0.0f;
     }
     return 0;
+}
+
+int matmul_q2h_rescore_q8_0(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
+                            size_t N, size_t K, int *out_best_id, float *out_top1_prob) {
+    return matmul_q2h_rescore_q8_0_top2(arow, B_q2h, B_q8, N, K, out_best_id, out_top1_prob, NULL, NULL);
 }
 
 int bf16_SmoothQuant_to_q8_0(const uint16_t *B_bf16, uint8_t *B_q8, float *out_col_scale,

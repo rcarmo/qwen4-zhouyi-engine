@@ -562,6 +562,8 @@ int main(int argc, char **argv) {
             use_npu = 0;
         } else if (strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = 1;
+        } else if (strcmp(argv[i], "--compact-hc") == 0) {
+            setenv("QWEN4_COMPACT_HC", "1", 1);
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
             char *end = NULL;
             errno = 0;

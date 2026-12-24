@@ -109,6 +109,9 @@ int  qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
  * so the speculative KV region is clean before target verification. */
 int  qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
                      int *out_draft, int *out_count);
+int  qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
+                          int *out_draft, int *out_count,
+                          int *out_alt_tok0, float *out_top1_prob, float *out_top2_prob);
 
 /* ============================================================================
  * 2. Ranked + Adaptive N-Gram Simple Drafter (`common/ngram-map.cpp` + `ngram-adaptive.h`)

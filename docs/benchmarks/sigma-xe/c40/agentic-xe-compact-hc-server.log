@@ -1,0 +1,15 @@
+[engine_server] Web UI + OpenAI API ready on http://127.0.0.1:44496/ (webui=disabled, model=cix-agentic-mtp, ngram=1[n=6,m=127,adaptive=1,rank=1], mtp=1[max=2], npu=0)
+[engine_server] chatcmpl-1 prompt=337 (cached=0, eval=337 in 7213.8 ms) gen=58 (19.53 tok/s) passes=22 ngram=4/8 mtp=32/36 engram=49
+[engine_server] chatcmpl-2 prompt=502 (cached=394, eval=108 in 2359.7 ms) gen=30 (20.92 tok/s) passes=8 ngram=11/16 mtp=11/12 engram=39
+[engine_server] chatcmpl-3 prompt=603 (cached=531, eval=72 in 1510.0 ms) gen=128 (18.10 tok/s) passes=59 ngram=0/0 mtp=68/76 engram=30
+[engine_server] chatcmpl-4 prompt=333 (cached=0, eval=333 in 6793.3 ms) gen=96 (17.96 tok/s) passes=45 ngram=0/0 mtp=50/65 engram=367
+[engine_server] chatcmpl-5 prompt=435 (cached=428, eval=7 in 196.1 ms) gen=96 (18.14 tok/s) passes=38 ngram=10/24 mtp=47/55 engram=81
+[engine_server] chatcmpl-6 prompt=639 (cached=530, eval=109 in 2310.2 ms) gen=128 (16.79 tok/s) passes=61 ngram=3/8 mtp=63/75 engram=143
+[engine_server] chatcmpl-7 prompt=337 (cached=336, eval=1 in 79.4 ms) gen=58 (20.14 tok/s) passes=22 ngram=4/8 mtp=32/36 engram=67
+[engine_server] chatcmpl-8 prompt=502 (cached=501, eval=1 in 77.4 ms) gen=30 (20.89 tok/s) passes=8 ngram=11/16 mtp=11/12 engram=37
+[engine_server] chatcmpl-9 prompt=603 (cached=602, eval=1 in 76.3 ms) gen=128 (19.09 tok/s) passes=59 ngram=0/0 mtp=68/76 engram=137
+[engine_server] chatcmpl-10 prompt=611 (cached=576, eval=35 in 776.0 ms) gen=32 (18.77 tok/s) passes=14 ngram=0/0 mtp=17/20 engram=54
+[engine_server] chatcmpl-11 prompt=603 (cached=602, eval=1 in 93.2 ms) gen=32 (19.58 tok/s) passes=14 ngram=0/0 mtp=17/19 engram=35
+[engine_server] cleanly stopped
+xe: init_attempts=1 attempts=0 successes=0 skip_shape=0 skip_mapping=0 fallback_unavailable=0 fallback_error=0 fallback_quarantined=0
+xe: weight_imports=0 cache_hits=0 evictions=0 peak_import_bytes=0

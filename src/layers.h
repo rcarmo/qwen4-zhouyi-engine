@@ -153,6 +153,8 @@ int  ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_sta
 int  ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
                       float *streams, int n_snaps, const int *snap_indices,
                       qwen4_ple_snapshot *const *out_snaps);
+int  ple_run_tree2_ex(ple_ctx *ctx, const int tokens[3], void *conv_state,
+                      float *streams, qwen4_ple_snapshot *out_snap0);
 int  ple_fast_forward(const ple_ctx *ctx, void *conv_state,
                       const int *tokens_after_t0, size_t count);
 void ple_engram_cache_clear(ple_ctx *ctx);
@@ -206,6 +208,8 @@ int  ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cac
 int  ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                       int seq_len, int n_snaps, const int *snap_indices,
                       qwen4_ssm_snapshot *const *out_snaps);
+int  ssm_run_tree2_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                      qwen4_ssm_snapshot *out_snap0);
 int  ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count);
 void ssm_cleanup(ssm_ctx *ctx);
 
@@ -286,6 +290,9 @@ void  qwen4_attention_state_free(void *cache);
 int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
 int  attention_run(attention_ctx *ctx, const float *input, float *output,
                    void *kv_cache, int pos_offset, int seq_len);
+int  attention_run_tree2(attention_ctx *ctx, const float *input, float *output,
+                         void *kv_cache, int pos_offset);
+int  attention_commit_tree2_branch2(const attention_ctx *ctx, void *kv_cache, int pos_t0);
 int  attention_populate_kv(attention_ctx *ctx, const float *input,
                            void *kv_cache, int pos_offset, int seq_len);
 void attention_cleanup(attention_ctx *ctx);

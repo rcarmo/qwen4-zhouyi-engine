@@ -171,4 +171,13 @@ int forward_pass_run_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tok
                                      float *out_h_nextn, int n_snaps, const int *snap_indices,
                                      qwen4_state_checkpoint *const *out_ckpts);
 
+/* 2-branch MTP1 tree verification (`[id_last, top1, top2]`, `seq_len == 3`, `top1` & `top2`
+ * evaluated independently at shared RoPE position `ctx->pos + 1` with live state left at `post_t1`). */
+int forward_pass_run_tree2_greedy(forward_pass_ctx *ctx, const int tokens[3],
+                                  int out_argmax_ids[3], float *out_h_nextn,
+                                  qwen4_state_checkpoint *out_ckpt0);
+int forward_pass_select_tree2_branch2(forward_pass_ctx *ctx,
+                                      const qwen4_state_checkpoint *post_t0_ckpt,
+                                      int alt_tok0);
+
 #endif /* ZHOUYI_ENGINE_H */

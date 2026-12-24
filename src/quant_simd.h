@@ -6,6 +6,8 @@
 
 typedef float (*qwen4_quant_dot)(const uint8_t *, const uint8_t *, size_t);
 typedef void  (*qwen4_quant_pair)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *, float *);
+typedef void  (*qwen4_quant_quad)(const uint8_t *, const uint8_t *, const uint8_t *, const uint8_t *,
+                                  const uint8_t *, size_t, float *);
 typedef void  (*qwen4_k_mx1_fn)(const uint8_t *w, const uint8_t *const *q_ptrs, size_t m_rows,
                                 size_t nb, float *out_m);
 typedef void  (*qwen4_q8_prep_fn)(const uint8_t *aq, size_t row_bytes, size_t m_rows, size_t nb,
@@ -30,6 +32,7 @@ typedef struct {
     int                has_fma;
     qwen4_quant_dot    q8, q2k, q4k;
     qwen4_quant_pair   q2k_pair, q4k_pair;
+    qwen4_quant_quad   q4k_quad;
     qwen4_k_mx1_fn     q2k_mx1, q4k_mx1;
     qwen4_q8_prep_fn   q8_prep;
     qwen4_q8_mx2_fn    q8_mx2;
