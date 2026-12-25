@@ -178,9 +178,12 @@ typedef struct {
     int      dry_penalty_last_n;/* default 256 */
     int      penalize_prompt;   /* 1: include prompt in penalty/DRY window; 0: generated output only */
     int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
+    int      output_loop_break; /* 1: stop cleanly if post-</think> visible output enters 3x verbatim cycle */
     int      think_start_id;    /* <think> token ID (248068) or -1 */
     int      think_end_id;      /* </think> token ID (248069) or -1 */
     int      starts_in_think;   /* 1 when prompt ends inside an open <think> block */
+    const int *prior_assistant_tokens;   /* optional rolling tail of prior assistant body/tool tokens */
+    size_t     n_prior_assistant_tokens; /* >0 enables cross-turn assistant/tool-call DRY & n-gram guard */
     uint64_t seed;
 
     int      enable_ngram;      /* 1: try ranked/adaptive n-gram drafter first */

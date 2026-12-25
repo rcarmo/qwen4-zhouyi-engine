@@ -1194,6 +1194,45 @@ static int test_e2_e3_ngram_and_adaptive(void) {
         memcpy(churn_seq + 72, anchor, sizeof(anchor));
         ASSERT_TRUE(qwen4_detect_token_loop(churn_seq, 80) == 1,
                     "4x non-contiguous 8-gram tool-intention churn triggers <think> circuit-breaker");
+
+        int wide_cycle[600];
+        for (int r = 0; r < 3; r++)
+            for (int k = 0; k < 200; k++) wide_cycle[r * 200 + k] = 1000 + k;
+        ASSERT_TRUE(qwen4_detect_token_loop(wide_cycle, 600) == 1,
+                    "3x 200-token paragraph/tool-call cycle triggers P<=384 loop detector");
+
+        /* Cross-turn `prior_assistant_tokens` DRY: leaves `<40`-token `<function=edit>...` schema
+         * wrapper untouched so JSON/XML parameter names never mutate, then heavily penalises
+         * repeating `>=40`-token `oldText` bodies (or `>=34` tokens on `>=2` prior hits)! */
+        int pa_single[56];
+        for (int i = 0; i < 56; i++) pa_single[i] = 10 + i;
+        qwen4_generate_params gp_pa;
+        qwen4_generate_params_default(&gp_pa, 90);
+        gp_pa.dry_multiplier = 0.8f;
+        gp_pa.dry_base = 1.75f;
+        gp_pa.prior_assistant_tokens = pa_single;
+        gp_pa.n_prior_assistant_tokens = 56;
+
+        float lg_pa[128];
+        for (int i = 0; i < 128; i++) lg_pa[i] = 4.0f;
+        qwen4_apply_sampling_penalties(lg_pa, 128, pa_single, 32, &gp_pa);
+        ASSERT_TRUE(lg_pa[42] == 4.0f,
+                    "single prior assistant occurrence leaves <40-token tool schema wrapper unpenalised");
+
+        for (int i = 0; i < 128; i++) lg_pa[i] = 4.0f;
+        qwen4_apply_sampling_penalties(lg_pa, 128, pa_single, 45, &gp_pa);
+        ASSERT_TRUE(lg_pa[55] < 0.0f,
+                    "single prior assistant occurrence heavily penalises >=40-token repeated oldText");
+
+        int pa_double[112];
+        memcpy(pa_double, pa_single, sizeof(pa_single));
+        memcpy(pa_double + 56, pa_single, sizeof(pa_single));
+        gp_pa.prior_assistant_tokens = pa_double;
+        gp_pa.n_prior_assistant_tokens = 112;
+        for (int i = 0; i < 128; i++) lg_pa[i] = 4.0f;
+        qwen4_apply_sampling_penalties(lg_pa, 128, pa_single, 38, &gp_pa);
+        ASSERT_TRUE(lg_pa[48] < 0.0f,
+                    ">=2 prior assistant occurrences penalise >=34-token repeated tool arguments");
     }
     return 0;
 }
