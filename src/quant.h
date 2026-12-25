@@ -120,6 +120,12 @@ int    matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, con
 int    matmul_q2h_rescore_q8_0_top32(const float *arow, const uint8_t *B_q2h, const uint8_t *B_q8,
                                      size_t N, size_t K, int out_ids[32], float out_vals[32],
                                      int *out_n);
+int    matmul_q2h_trunk_q8_0_rows(const float *A, const uint8_t *B_q2h, const uint8_t *B_q8,
+                                  size_t M, size_t N, size_t K,
+                                  float *out_logits, int *out_argmax_ids);
+int    matmul_q8_0_rescore_row_ids(const float *arow, const uint8_t *B_q8,
+                                   size_t N, size_t K, const int *ids, int n_ids,
+                                   float *logits_row);
 int    matmul_q2h_rescore_any(const float *arow, const uint8_t *B_q2h,
                               const void *B_w, uint32_t w_type,
                               size_t N, size_t K, int *out_best_id, float *out_top1_prob);

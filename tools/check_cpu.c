@@ -521,6 +521,31 @@ static int test_b2_numerics(void) {
             ASSERT_TRUE(fabsf(d2_m3g[i] - c2_m3e[i]) < 1e-4f && d2_m3g[i] == d2_m3u[i], "dual q2k M=3 matches");
             ASSERT_TRUE(fabsf(d4_m3g[i] - c4_m3e[i]) < 1e-4f && d4_m3g[i] == d4_m3u[i], "dual q4k M=3 matches");
         }
+        /* Verify M=2 decode gap closure (q2k_mx4 / q4k_mx4 / q8_pack4x8) and multi-row q2h trunk head */
+        float c2_m2f[16], c4_m2f[16], c8_m2f[16];
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_m2f, 2u, 8u, tk) == 0, "fast q2k_mx4 M=2");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_m2f, 2u, 8u, tk) == 0, "fast q4k_mx4 M=2");
+        ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_m2f, 2u, 8u, tk) == 0, "fast q8_pack4x8 M=2");
+        for (size_t i = 0; i < 16u; i++) {
+            ASSERT_TRUE(fabsf(c2_m2f[i] - c2_m3e[i]) < 1e-4f, "q2k_mx4 M=2 matches exact");
+            ASSERT_TRUE(fabsf(c4_m2f[i] - c4_m3e[i]) < 1e-4f, "q4k_mx4 M=2 matches exact");
+            ASSERT_TRUE(c8_m2f[i] == c8_m3e[i], "q8_pack4x8 M=2 bit-exact");
+        }
+        float q2h_log[3 * 16], ref_log[3 * 16];
+        int q2h_arg[3] = {-1, -1, -1};
+        ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_16, ref_log, 3u, 16u, tk) == 0, "ref 16-vocab logits");
+        ASSERT_TRUE(matmul_q2h_trunk_q8_0_rows(tx, tq2h, tq8_16, 3u, 16u, tk, q2h_log, q2h_arg) == 0, "q2h trunk M=3");
+        for (size_t r = 0; r < 3u; r++) {
+            int rbest = 0;
+            for (int j = 1; j < 16; j++) if (ref_log[r * 16u + (size_t) j] > ref_log[r * 16u + (size_t) rbest]) rbest = j;
+            ASSERT_TRUE(q2h_arg[r] == rbest, "q2h trunk M=3 exact argmax");
+            ASSERT_TRUE(fabsf(q2h_log[r * 16u + (size_t) rbest] - ref_log[r * 16u + (size_t) rbest]) < 1e-5f,
+                        "q2h trunk M=3 exact Q8_0 rescored logit");
+        }
+        int r_ids[2] = { 0, 15 };
+        ASSERT_TRUE(matmul_q8_0_rescore_row_ids(tx, tq8_16, 16u, tk, r_ids, 2, q2h_log) == 0, "rescore row ids");
+        ASSERT_TRUE(fabsf(q2h_log[0] - ref_log[0]) < 1e-5f && fabsf(q2h_log[15] - ref_log[15]) < 1e-5f,
+                    "rescore row ids exact");
         if (saved_chc[0]) setenv("QWEN4_COMPACT_HC", saved_chc, 1);
         else unsetenv("QWEN4_COMPACT_HC");
     }

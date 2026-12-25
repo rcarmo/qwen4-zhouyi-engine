@@ -157,6 +157,22 @@ static LAYERS_AVX2 inline void mul128_inplace_x86(float *a, const float *b) {
     }
 }
 
+static LAYERS_AVX2 inline void ssm_gates_betas_32_x86(const float *ba_t, const float *dt_bias,
+                                                      const float *ssm_a, float *betas_t,
+                                                      float *gates_t, qwen4_vec_act_fn sig_fn) {
+    sig_fn(betas_t, ba_t, QWEN4_SSM_V_HEADS);
+    float sp[QWEN4_SSM_V_HEADS];
+    for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+        float x = ba_t[QWEN4_SSM_V_HEADS + h] + dt_bias[h];
+        sp[h] = x > 20.0f ? x : log1pf(expf(x));
+    }
+    for (int h = 0; h < QWEN4_SSM_V_HEADS; h += 8) {
+        __m256 va = _mm256_loadu_ps(ssm_a + h);
+        __m256 vs = _mm256_loadu_ps(sp + h);
+        _mm256_storeu_ps(gates_t + h, layers_exp256_ps(_mm256_mul_ps(va, vs)));
+    }
+}
+
 static LAYERS_AVX2 inline float qsa_exp_sum_scale_x86(float *row, int n, float max_val) {
     __m256 vm = _mm256_set1_ps(max_val);
     __m256 vs = _mm256_setzero_ps();
@@ -3421,15 +3437,25 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #else
             int tid = 0, nth = 1;
 #endif
-            for (int t = tid; t < seq_len; t += nth) {
-                const float *ba_t = ba + (size_t) t * 64u;
-                float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
-                float *betas_t = betas + (size_t) t * QWEN4_SSM_V_HEADS;
-                for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
-                    betas_t[h] = sigmoid_f32(ba_t[h]);
-                    float x = ba_t[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
-                    float softplus = x > 20.0f ? x : log1pf(expf(x));
-                    gates_t[h] = expf(ctx->ssm_a[h] * softplus);
+            size_t t_beg = 0, t_end = (size_t) seq_len;
+            qwen4_omp_range((size_t) seq_len, tid, nth, &t_beg, &t_end);
+            for (size_t t = t_beg; t < t_end; t++) {
+                const float *ba_t = ba + t * 64u;
+                float *gates_t = gates + t * QWEN4_SSM_V_HEADS;
+                float *betas_t = betas + t * QWEN4_SSM_V_HEADS;
+#if defined(__x86_64__)
+                if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                    ssm_gates_betas_32_x86(ba_t, ctx->dt_bias, ctx->ssm_a,
+                                           betas_t, gates_t, qwen4_x86_get_kernels()->sigmoid_vec);
+                } else
+#endif
+                {
+                    for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+                        betas_t[h] = sigmoid_f32(ba_t[h]);
+                        float x = ba_t[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
+                        float softplus = x > 20.0f ? x : log1pf(expf(x));
+                        gates_t[h] = expf(ctx->ssm_a[h] * softplus);
+                    }
                 }
             }
 #ifdef _OPENMP

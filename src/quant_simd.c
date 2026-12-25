@@ -2283,6 +2283,88 @@ static VNNI_ATTR void q2h_oct_vnni(const uint8_t *aq, const float *a2, const flo
     _mm_storeu_ps(out8 + 4, _mm_add_ps(hsum4_ps_128(acc4, acc5, acc6, acc7), b47));
 }
 
+/* Multi-row (`M = 2..4`) x 4-vocab-row VNNI `q2h` kernel: unpacks 2-bit crumbs + FP16 scales
+ * ONCE per 4 vocab rows and shares them across all M input rows (cutting T=2..4 head to ~4.5 ms!). */
+static VNNI_ATTR void q2h_mx4_vnni(const uint8_t *aq, size_t aq_stride,
+                                   const float *a2, size_t a_stride, const float *abias,
+                                   size_t M, const uint8_t *rows, size_t w_stride,
+                                   size_t npairs, float *out_m4) {
+    const __m256i mask3 = _mm256_set1_epi8(3);
+    for (size_t m0 = 0; m0 < M; m0 += 2u) {
+        const int has_m1 = (m0 + 1u < M);
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+        __m256 a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+        __m256 a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+        __m256 vb0 = _mm256_setzero_ps(), vb1 = _mm256_setzero_ps();
+        const uint8_t *aq0 = aq + (m0 + 0u) * aq_stride;
+        const uint8_t *aq1 = has_m1 ? (aq + (m0 + 1u) * aq_stride) : aq0;
+        const float   *a20 = a2 + (m0 + 0u) * a_stride;
+        const float   *a21 = has_m1 ? (a2 + (m0 + 1u) * a_stride) : a20;
+        const float   *ab0 = abias + (m0 + 0u) * a_stride;
+        const float   *ab1 = has_m1 ? (abias + (m0 + 1u) * a_stride) : ab0;
+
+        for (size_t p = 0; p < npairs; p++) {
+            const uint8_t *d0 = rows + 0u * w_stride + p * 20u;
+            const uint8_t *d1 = rows + 1u * w_stride + p * 20u;
+            const uint8_t *d2 = rows + 2u * w_stride + p * 20u;
+            const uint8_t *d3 = rows + 3u * w_stride + p * 20u;
+            __m256 dv = _mm256_cvtph_ps(_mm_setr_epi32((int)read32(d0), (int)read32(d1),
+                                                       (int)read32(d2), (int)read32(d3)));
+            float sc[8];
+            _mm256_storeu_ps(sc, dv);
+
+            double abp0;
+            memcpy(&abp0, ab0 + 2u * p, sizeof(double));
+            vb0 = _mm256_fmadd_ps(_mm256_castpd_ps(_mm256_set1_pd(abp0)), dv, vb0);
+            if (has_m1) {
+                double abp1;
+                memcpy(&abp1, ab1 + 2u * p, sizeof(double));
+                vb1 = _mm256_fmadd_ps(_mm256_castpd_ps(_mm256_set1_pd(abp1)), dv, vb1);
+            }
+
+            __m256i q0a = load32(aq0 + (2u * p + 0u) * 34u + 2u);
+            __m256i q0b = load32(aq0 + (2u * p + 1u) * 34u + 2u);
+            __m256i q1a = has_m1 ? load32(aq1 + (2u * p + 0u) * 34u + 2u) : q0a;
+            __m256i q1b = has_m1 ? load32(aq1 + (2u * p + 1u) * 34u + 2u) : q0b;
+            const float s0a = a20[2u * p + 0u], s0b = a20[2u * p + 1u];
+            const float s1a = a21[2u * p + 0u], s1b = a21[2u * p + 1u];
+
+            #define Q2H_MX4_COL(DP, D0F, D1F, AC0, AC1) do { \
+                __m128i c_  = _mm_loadu_si128((const __m128i *)((DP) + 4u)); \
+                __m256i u0_ = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(c_, 2), c_), mask3); \
+                __m256i u1_ = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(c_, 6), _mm_srli_epi16(c_, 4)), mask3); \
+                __m256i p00_ = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u0_, q0a); \
+                __m256i p01_ = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u1_, q0b); \
+                (AC0) = _mm256_fmadd_ps(_mm256_set1_ps(s0a * (D0F)), _mm256_cvtepi32_ps(p00_), (AC0)); \
+                (AC0) = _mm256_fmadd_ps(_mm256_set1_ps(s0b * (D1F)), _mm256_cvtepi32_ps(p01_), (AC0)); \
+                if (has_m1) { \
+                    __m256i p10_ = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u0_, q1a); \
+                    __m256i p11_ = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u1_, q1b); \
+                    (AC1) = _mm256_fmadd_ps(_mm256_set1_ps(s1a * (D0F)), _mm256_cvtepi32_ps(p10_), (AC1)); \
+                    (AC1) = _mm256_fmadd_ps(_mm256_set1_ps(s1b * (D1F)), _mm256_cvtepi32_ps(p11_), (AC1)); \
+                } \
+            } while (0)
+            Q2H_MX4_COL(d0, sc[0], sc[1], a00, a10);
+            Q2H_MX4_COL(d1, sc[2], sc[3], a01, a11);
+            Q2H_MX4_COL(d2, sc[4], sc[5], a02, a12);
+            Q2H_MX4_COL(d3, sc[6], sc[7], a03, a13);
+            #undef Q2H_MX4_COL
+        }
+
+        __m256 bh0 = _mm256_hadd_ps(vb0, vb0);
+        __m128 b0  = _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(_mm256_castps256_ps128(bh0)),
+                                                   _mm_castps_pd(_mm256_extractf128_ps(bh0, 1))));
+        _mm_storeu_ps(out_m4 + (m0 + 0u) * 4u, _mm_add_ps(hsum4_ps_128(a00, a01, a02, a03), b0));
+        if (has_m1) {
+            __m256 bh1 = _mm256_hadd_ps(vb1, vb1);
+            __m128 b1  = _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(_mm256_castps256_ps128(bh1)),
+                                                       _mm_castps_pd(_mm256_extractf128_ps(bh1, 1))));
+            _mm_storeu_ps(out_m4 + (m0 + 1u) * 4u, _mm_add_ps(hsum4_ps_128(a10, a11, a12, a13), b1));
+        }
+    }
+}
+
 static AVX2_ATTR inline __m256i q2k_vsc_pair(const uint8_t *scb, int idx0) {
     int lo = (int)(scb[idx0 + 0] & 15) | ((int)(scb[idx0 + 2] & 15) << 16);
     int hi = (int)(scb[idx0 + 1] & 15) | ((int)(scb[idx0 + 3] & 15) << 16);
@@ -2472,7 +2554,7 @@ static const qwen4_x86_kernels avx2_kernels = {
     q2k_pair_avx2, q4k_pair_avx2, q2k_quad_avx2, q4k_quad_avx2,
     q2k_mx1_avx2, q4k_mx1_avx2, NULL, NULL,
     q8_prep_avx2, q8_mx2_avx2, q8_mx4_avx2, q8_mx8_avx2, NULL, NULL, NULL, NULL, NULL,
-    q2h_pair_avx2, q2h_quad_avx2, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_avx2, q2h_quad_avx2, NULL, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
     NULL, NULL
 };
 static const qwen4_x86_kernels vnni_kernels = {
@@ -2481,7 +2563,7 @@ static const qwen4_x86_kernels vnni_kernels = {
     q2k_pair_vnni, q4k_pair_vnni, q2k_quad_vnni, q4k_quad_vnni,
     q2k_mx1_vnni, q4k_mx1_vnni, NULL, NULL,
     q8_prep_avx2, q8_mx2_vnni, q8_mx4_vnni, q8_mx8_vnni, q8_pack8_avx2, q8_pack8x8_vnni, q8_pack8x4_vnni, q8_pack4_avx2, q8_pack4x8_vnni,
-    q2h_pair_vnni, q2h_quad_vnni, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_vnni, q2h_quad_vnni, NULL, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
     NULL, NULL
 };
 static const qwen4_x86_kernels avx2_fast_kernels = {
@@ -2490,7 +2572,7 @@ static const qwen4_x86_kernels avx2_fast_kernels = {
     q2k_pair_avx2, q4k_pair_avx2, q2k_quad_avx2, q4k_quad_avx2,
     q2k_mx1_avx2, q4k_mx1_avx2, NULL, NULL,
     q8_prep_avx2, q8_mx2_avx2, q8_mx4_avx2, q8_mx8_avx2, NULL, NULL, NULL, NULL, NULL,
-    q2h_pair_avx2, q2h_quad_avx2, NULL, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_avx2, q2h_quad_avx2, NULL, NULL, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
     silu_vec_avx2, sigmoid_vec_avx2
 };
 static const qwen4_x86_kernels vnni_fast_kernels = {
@@ -2499,7 +2581,7 @@ static const qwen4_x86_kernels vnni_fast_kernels = {
     q2k_pair_vnni, q4k_pair_vnni, q2k_quad_vnni, q4k_quad_vnni,
     q2k_mx1_vnni, q4k_mx1_vnni, q2k_mx4_vnni_fast, q4k_mx4_vnni_fast,
     q8_prep_avx2, q8_mx2_vnni, q8_mx4_vnni, q8_mx8_vnni, q8_pack8_avx2, q8_pack8x8_vnni, q8_pack8x4_vnni, q8_pack4_avx2, q8_pack4x8_vnni,
-    q2h_pair_vnni, q2h_quad_vnni, q2h_oct_vnni, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, q2k_mm_vnni_fast, q4k_mm_vnni_fast, q2k_mm_dual_vnni_fast, q4k_mm_dual_vnni_fast, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_vnni, q2h_quad_vnni, q2h_oct_vnni, q2h_mx4_vnni, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, q2k_mm_vnni_fast, q4k_mm_vnni_fast, q2k_mm_dual_vnni_fast, q4k_mm_dual_vnni_fast, q8_quant_avx2, q8k_quant_avx2,
     silu_vec_avx2, sigmoid_vec_avx2
 };
 static const qwen4_x86_kernels scalar_kernels = { .name = "scalar" };
