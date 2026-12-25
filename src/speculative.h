@@ -83,13 +83,14 @@ typedef struct {
     float             pending_h[QWEN4_HC_DIM];
     float            *logits_scratch;    /* persistent [248320] when p_min > 0 */
 
-    /* Zero-redundancy KV retention & deferred T=2 fusion state */
+    /* Zero-redundancy KV retention & deferred multi-token (`<= 4`) fusion state */
     int               has_spec_kv0;
     int               spec_kv0_tok;
     float             spec_kv0_h[QWEN4_HC_DIM];
-    int               has_deferred_tok;
-    int               deferred_tok;
-    float             deferred_h_in[QWEN4_HC_DIM];
+#define QWEN4_MTP_MAX_DEFERRED 4
+    int               n_deferred;
+    int               deferred_toks[QWEN4_MTP_MAX_DEFERRED];
+    float             deferred_h_in[QWEN4_MTP_MAX_DEFERRED * QWEN4_HC_DIM];
 
     const qwen4_vis_span_t *vis_spans;
     int                     n_vis_spans;

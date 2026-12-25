@@ -4,10 +4,11 @@
 #include "speculative.h"
 #include "hw_caps.h"
 #include "quant.h"
+#include <math.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #include "quant_simd.h"
-#define SPEC_AVX2 __attribute__((target("avx2")))
+#define SPEC_AVX2 __attribute__((target("avx2,fma")))
 static SPEC_AVX2 inline float spec_max_logit_avx2(const float *logits, int n) {
     __m256 m0 = _mm256_loadu_ps(logits);
     __m256 m1 = m0, m2 = m0, m3 = m0;
@@ -27,6 +28,53 @@ static SPEC_AVX2 inline float spec_max_logit_avx2(const float *logits, int n) {
     float best = _mm_cvtss_f32(v);
     for (; i < n; i++) if (logits[i] > best) best = logits[i];
     return best;
+}
+
+static SPEC_AVX2 inline void spec_rms_norm_copy_avx2(const float *x, const float *gamma,
+                                                     size_t n, float eps, float *out) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    size_t i = 0;
+    for (; i + 31u < n; i += 32u) {
+        __m256 v0 = _mm256_loadu_ps(x + i +  0u);
+        __m256 v1 = _mm256_loadu_ps(x + i +  8u);
+        __m256 v2 = _mm256_loadu_ps(x + i + 16u);
+        __m256 v3 = _mm256_loadu_ps(x + i + 24u);
+        s0 = _mm256_fmadd_ps(v0, v0, s0);
+        s1 = _mm256_fmadd_ps(v1, v1, s1);
+        s2 = _mm256_fmadd_ps(v2, v2, s2);
+        s3 = _mm256_fmadd_ps(v3, v3, s3);
+    }
+    __m256 st = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    __m128 l = _mm_add_ps(_mm256_castps256_ps128(st), _mm256_extractf128_ps(st, 1));
+    l = _mm_hadd_ps(l, l);
+    l = _mm_hadd_ps(l, l);
+    float ss = _mm_cvtss_f32(l);
+    for (; i < n; i++) ss += x[i] * x[i];
+    float inv = 1.0f / sqrtf(ss / (float) n + eps);
+    __m256 vinv = _mm256_set1_ps(inv);
+    i = 0;
+    for (; i + 7u < n; i += 8u) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vg = _mm256_loadu_ps(gamma + i);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(vx, vinv), vg));
+    }
+    for (; i < n; i++) out[i] = x[i] * inv * gamma[i];
+}
+
+static SPEC_AVX2 inline int spec_madd_check_2048_avx2(float *dst, const float *src, float w) {
+    __m256 vw = _mm256_set1_ps(w);
+    __m256 acc_nan = _mm256_setzero_ps();
+    const __m256 exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
+    for (int d = 0; d < 2048; d += 16) {
+        __m256 y0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(src + d + 0), _mm256_loadu_ps(dst + d + 0));
+        __m256 y1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(src + d + 8), _mm256_loadu_ps(dst + d + 8));
+        _mm256_storeu_ps(dst + d + 0, y0);
+        _mm256_storeu_ps(dst + d + 8, y1);
+        acc_nan = _mm256_or_ps(acc_nan, _mm256_cmp_ps(_mm256_and_ps(y0, exp_mask), exp_mask, _CMP_EQ_OQ));
+        acc_nan = _mm256_or_ps(acc_nan, _mm256_cmp_ps(_mm256_and_ps(y1, exp_mask), exp_mask, _CMP_EQ_OQ));
+    }
+    return _mm256_movemask_ps(acc_nan) != 0 ? -1 : 0;
 }
 #endif
 #if defined(QWEN4_HAVE_XE)
@@ -78,6 +126,12 @@ static inline void spec_swiglu_apply(float *dst, const float *gs, const float *u
 
 static void spec_rms_norm_copy(const float *x, const float *gamma, size_t n,
                                float eps, float *out) {
+#if defined(__x86_64__)
+    if (qwen4_x86_get_kernels()->has_avx2) {
+        spec_rms_norm_copy_avx2(x, gamma, n, eps, out);
+        return;
+    }
+#endif
     double sum_sq = 0.0;
     for (size_t i = 0; i < n; i++) sum_sq += (double) x[i] * (double) x[i];
     float inv = 1.0f / sqrtf((float) (sum_sq / (double) n) + eps);
@@ -396,7 +450,7 @@ void qwen4_mtp_reset(qwen4_mtp_ctx *mtp) {
     if (!mtp || !mtp->ready) return;
     mtp->pos = 0;
     mtp->has_spec_kv0 = 0;
-    mtp->has_deferred_tok = 0;
+    mtp->n_deferred = 0;
     memset(mtp->pending_h, 0, sizeof(mtp->pending_h));
     qwen4_attention_state_reset(mtp->kv_cache);
 }
@@ -404,7 +458,7 @@ void qwen4_mtp_reset(qwen4_mtp_ctx *mtp) {
 int qwen4_mtp_truncate(qwen4_mtp_ctx *mtp, int new_pos) {
     if (!mtp || !mtp->ready) return 0;
     mtp->has_spec_kv0 = 0;
-    mtp->has_deferred_tok = 0;
+    mtp->n_deferred = 0;
     if (new_pos < 0 || new_pos > mtp->pos) return -1;
     if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) new_pos) != 0) return -1;
     mtp->pos = new_pos;
@@ -660,10 +714,15 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
 #endif
             {
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+                int tid = omp_get_thread_num();
+                int nth = omp_get_num_threads();
+#else
+                int tid = 0, nth = 1;
 #endif
-                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
-                    int k = kt / 4, s = kt % 4;
+                size_t kt_beg = 0, kt_end = (size_t) QWEN4_TOP_K * 4u;
+                qwen4_omp_range((size_t) QWEN4_TOP_K * 4u, tid, nth, &kt_beg, &kt_end);
+                for (size_t ktu = kt_beg; ktu < kt_end; ktu++) {
+                    int k = (int)(ktu / 4u), s = (int)(ktu % 4u);
                     int eid = sel_ids[t * QWEN4_TOP_K + k];
                     size_t r0 = (size_t) s * 128u;
                     const uint8_t *gw = mtp->gate_exps + (size_t) eid * mtp->gate_exp_stride + r0 * gu_rb;
@@ -677,17 +736,17 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
                     }
                 }
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp barrier
 #endif
-                for (int k = 0; k < QWEN4_TOP_K; k++) {
+                for (int k = tid; k < QWEN4_TOP_K; k += nth) {
                     if (!any_m_fail) q8k_quant_row(act_m[k], act_qm[k], QWEN4_FFN_EXP);
                 }
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp barrier
 #endif
-                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
+                for (size_t ktu = kt_beg; ktu < kt_end; ktu++) {
                     if (any_m_fail) continue;
-                    int k = kt / 4, s = kt % 4;
+                    int k = (int)(ktu / 4u), s = (int)(ktu % 4u);
                     int eid = sel_ids[t * QWEN4_TOP_K + k];
                     size_t r0 = (size_t) s * 512u;
                     const uint8_t *dw = mtp->down_exps + (size_t) eid * mtp->down_exp_stride + r0 * dn_rb;
@@ -710,9 +769,16 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
         if (any_m_fail) goto cleanup;
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             float w = sel_w[t * QWEN4_TOP_K + k];
-            for (int d = 0; d < QWEN4_N_EMBD; d++) {
-                dst[d] += w * exp_out[k][d];
-                if (!isfinite(dst[d])) goto cleanup;
+#if defined(__x86_64__)
+            if (qwen4_x86_get_kernels()->has_avx2) {
+                if (spec_madd_check_2048_avx2(dst, exp_out[k], w) != 0) goto cleanup;
+            } else
+#endif
+            {
+                for (int d = 0; d < QWEN4_N_EMBD; d++) {
+                    dst[d] += w * exp_out[k][d];
+                    if (!isfinite(dst[d])) goto cleanup;
+                }
             }
         }
     }
@@ -747,21 +813,21 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
     const size_t q8_half_rb = (QWEN4_N_EMBD / 32u) * 34u;
     const size_t q8_full_rb = 2u * q8_half_rb;
 
-    float   concat_stack[2u * QWEN4_HC_STREAMS * 2u * QWEN4_N_EMBD];
-    uint8_t eh_q8_stack[2u * QWEN4_HC_STREAMS * 2u * (QWEN4_N_EMBD / 32u) * 34u];
-    float   res_stack[2u * QWEN4_HC_DIM];
-    float   mixed_stack[2u * QWEN4_N_EMBD];
-    float   inject_stack[2u * QWEN4_HC_STREAMS];
-    float   blk_stack[2u * QWEN4_N_EMBD];
+    float   concat_stack[5u * QWEN4_HC_STREAMS * 2u * QWEN4_N_EMBD];
+    uint8_t eh_q8_stack[5u * QWEN4_HC_STREAMS * 2u * (QWEN4_N_EMBD / 32u) * 34u];
+    float   res_stack[5u * QWEN4_HC_DIM];
+    float   mixed_stack[5u * QWEN4_N_EMBD];
+    float   inject_stack[5u * QWEN4_HC_STREAMS];
+    float   blk_stack[5u * QWEN4_N_EMBD];
 
     float   *concat_eh = fuse_eh_q8 ? concat_stack
-                       : (n_tokens <= 2 ? concat_stack : malloc(n_tokens * QWEN4_HC_STREAMS * concat_width * sizeof(float)));
+                       : (n_tokens <= 5 ? concat_stack : malloc(n_tokens * QWEN4_HC_STREAMS * concat_width * sizeof(float)));
     uint8_t *eh_q8     = !fuse_eh_q8 ? eh_q8_stack
-                       : (n_tokens <= 2 ? eh_q8_stack : malloc(n_tokens * QWEN4_HC_STREAMS * q8_full_rb));
-    float   *res_hc    = n_tokens <= 2 ? res_stack    : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
-    float   *mixed     = n_tokens <= 2 ? mixed_stack  : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
-    float   *inject    = n_tokens <= 2 ? inject_stack : malloc(n_tokens * QWEN4_HC_STREAMS * sizeof(float));
-    float   *blk_out   = n_tokens <= 2 ? blk_stack    : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
+                       : (n_tokens <= 5 ? eh_q8_stack : malloc(n_tokens * QWEN4_HC_STREAMS * q8_full_rb));
+    float   *res_hc    = n_tokens <= 5 ? res_stack    : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    float   *mixed     = n_tokens <= 5 ? mixed_stack  : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
+    float   *inject    = n_tokens <= 5 ? inject_stack : malloc(n_tokens * QWEN4_HC_STREAMS * sizeof(float));
+    float   *blk_out   = n_tokens <= 5 ? blk_stack    : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
     int rc = -1;
 
     if (!concat_eh || !eh_q8 || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
@@ -847,8 +913,18 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
     }
 
     if (hc_mix(&mtp->hc_attn, res_hc, n_tokens, mixed, inject) != 0) goto cleanup;
-    if (attention_run(&mtp->qsa, mixed, blk_out, mtp->kv_cache, mtp->pos, (int) n_tokens) != 0)
-        goto cleanup;
+    if (only_last_ffn && n_tokens > 1u) {
+        const size_t n_kv = n_tokens - 1u;
+        if (attention_populate_kv(&mtp->qsa, mixed, mtp->kv_cache, mtp->pos, (int) n_kv) != 0)
+            goto cleanup;
+        if (attention_run(&mtp->qsa, mixed + n_kv * QWEN4_N_EMBD,
+                          blk_out + n_kv * QWEN4_N_EMBD,
+                          mtp->kv_cache, mtp->pos + (int) n_kv, 1) != 0)
+            goto cleanup;
+    } else {
+        if (attention_run(&mtp->qsa, mixed, blk_out, mtp->kv_cache, mtp->pos, (int) n_tokens) != 0)
+            goto cleanup;
+    }
 
     const size_t ffn_off = (only_last_ffn && n_tokens > 1u) ? (n_tokens - 1u) : 0u;
     const size_t ffn_len = n_tokens - ffn_off;
@@ -915,14 +991,17 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
 }
 
 static int mtp_flush_deferred(qwen4_mtp_ctx *mtp) {
-    if (!mtp || !mtp->ready || !mtp->has_deferred_tok) return 0;
+    if (!mtp || !mtp->ready || mtp->n_deferred <= 0) return 0;
     if (mtp->has_spec_kv0) {
         if (qwen4_attention_state_truncate(mtp->kv_cache, (size_t) mtp->pos) != 0) return -1;
         mtp->has_spec_kv0 = 0;
     }
-    int tok = mtp->deferred_tok;
-    mtp->has_deferred_tok = 0;
-    return qwen4_mtp_forward(mtp, &tok, mtp->deferred_h_in, 1, 0, NULL, NULL, NULL, NULL);
+    int n_def = mtp->n_deferred;
+    int toks[QWEN4_MTP_MAX_DEFERRED];
+    memcpy(toks, mtp->deferred_toks, (size_t) n_def * sizeof(int));
+    mtp->n_deferred = 0;
+    return qwen4_mtp_forward(mtp, toks, mtp->deferred_h_in, (size_t) n_def,
+                             0, NULL, NULL, NULL, NULL);
 }
 
 int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
@@ -930,7 +1009,24 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
     if (!mtp || !mtp->ready || n_tokens == 0) return 0;
     if (!tokens || !h_after_rows) return -1;
 
-    if (mtp_flush_deferred(mtp) != 0) return -1;
+    /* Fast append onto existing deferred queue when within `QWEN4_MTP_MAX_DEFERRED` */
+    if (mtp->n_deferred > 0) {
+        if (!mtp->has_spec_kv0 &&
+            (size_t) mtp->n_deferred + n_tokens <= (size_t) QWEN4_MTP_MAX_DEFERRED) {
+            for (size_t i = 0; i < n_tokens; i++) {
+                int slot = mtp->n_deferred + (int) i;
+                mtp->deferred_toks[slot] = tokens[i];
+                const float *src_h = (i == 0) ? mtp->pending_h : (h_after_rows + (i - 1u) * QWEN4_HC_DIM);
+                memcpy(mtp->deferred_h_in + (size_t) slot * QWEN4_HC_DIM,
+                       src_h, QWEN4_HC_DIM * sizeof(float));
+            }
+            mtp->n_deferred += (int) n_tokens;
+            memcpy(mtp->pending_h, h_after_rows + (n_tokens - 1u) * QWEN4_HC_DIM,
+                   QWEN4_HC_DIM * sizeof(float));
+            return 0;
+        }
+        if (mtp_flush_deferred(mtp) != 0) return -1;
+    }
 
     /* Zero-redundancy check: if `qwen4_mtp_draft` ALREADY evaluated `(tokens[0], pending_h)`
      * into `kv_cache[mtp->pos]`, reuse it in 0.000 ms without re-running blk.40! */
@@ -946,8 +1042,6 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
             memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
             return 0;
         }
-        /* n_tokens >= 2: skip already-computed tokens[0] and run ultra-fast KV-only catchup
-         * (~0.42 ms/token!) on tokens[1..n-1]! */
         memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
         tokens += 1;
         h_after_rows += QWEN4_HC_DIM;
@@ -957,13 +1051,17 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
         mtp->has_spec_kv0 = 0;
     }
 
-    if (n_tokens == 1u) {
-        /* Defer single-token KV catchup (`accepted == 1`) so the next `qwen4_mtp_draft`
-         * fuses `[deferred_tok, id_last]` into a single T=2 `eh_proj + hc_attn + KV` pass! */
-        mtp->has_deferred_tok = 1;
-        mtp->deferred_tok     = tokens[0];
-        memcpy(mtp->deferred_h_in, mtp->pending_h, QWEN4_HC_DIM * sizeof(float));
-        memcpy(mtp->pending_h, h_after_rows, QWEN4_HC_DIM * sizeof(float));
+    if (n_tokens <= (size_t) QWEN4_MTP_MAX_DEFERRED) {
+        /* Defer 1..4 committed tokens (`accepted == 1..3`) in 0.000 ms so the next
+         * `qwen4_mtp_draft` fuses `[deferred[0..d-1], id_last]` into one `eh_proj + hc_attn + KV` pass! */
+        for (size_t i = 0; i < n_tokens; i++) {
+            mtp->deferred_toks[i] = tokens[i];
+            const float *src_h = (i == 0) ? mtp->pending_h : (h_after_rows + (i - 1u) * QWEN4_HC_DIM);
+            memcpy(mtp->deferred_h_in + i * QWEN4_HC_DIM, src_h, QWEN4_HC_DIM * sizeof(float));
+        }
+        mtp->n_deferred = (int) n_tokens;
+        memcpy(mtp->pending_h, h_after_rows + (n_tokens - 1u) * QWEN4_HC_DIM,
+               QWEN4_HC_DIM * sizeof(float));
         return 0;
     }
 
@@ -1059,7 +1157,7 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
     } else if (p_min <= 0.0f) {
         p_min = 0.15f;
     }
-    float chain_pmin = 0.75f;
+    float chain_pmin = 0.90f;
     const char *epc = getenv("QWEN4_MTP_CHAIN_PMIN");
     if (epc && *epc) chain_pmin = strtof(epc, NULL);
 
@@ -1077,18 +1175,19 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
         float req_p = (i == 0) ? p_min : (p_min > chain_pmin ? p_min : chain_pmin);
         int need_prob = (req_p > 0.0f || (i + 1 < n_max) || (i == 0 && (out_top1_prob || out_top2_prob)));
 
-        int fused_t2 = (i == 0 && mtp->has_deferred_tok);
-        int pair_toks[2];
-        float pair_h[2 * QWEN4_HC_DIM];
-        if (fused_t2) {
-            pair_toks[0] = mtp->deferred_tok;
-            pair_toks[1] = cur_tok;
-            memcpy(pair_h, mtp->deferred_h_in, QWEN4_HC_DIM * sizeof(float));
-            memcpy(pair_h + QWEN4_HC_DIM, cur_h, QWEN4_HC_DIM * sizeof(float));
+        const int n_def = (i == 0) ? mtp->n_deferred : 0;
+        const int fused_def = (n_def > 0);
+        int fuse_toks[QWEN4_MTP_MAX_DEFERRED + 1];
+        float fuse_h[(QWEN4_MTP_MAX_DEFERRED + 1) * QWEN4_HC_DIM];
+        if (fused_def) {
+            memcpy(fuse_toks, mtp->deferred_toks, (size_t) n_def * sizeof(int));
+            fuse_toks[n_def] = cur_tok;
+            memcpy(fuse_h, mtp->deferred_h_in, (size_t) n_def * QWEN4_HC_DIM * sizeof(float));
+            memcpy(fuse_h + (size_t) n_def * QWEN4_HC_DIM, cur_h, QWEN4_HC_DIM * sizeof(float));
         }
-        const int   *f_toks = fused_t2 ? pair_toks : &cur_tok;
-        const float *f_h    = fused_t2 ? pair_h    : cur_h;
-        const size_t f_n    = fused_t2 ? 2u        : 1u;
+        const int   *f_toks = fused_def ? fuse_toks : &cur_tok;
+        const float *f_h    = fused_def ? fuse_h    : cur_h;
+        const size_t f_n    = fused_def ? (size_t)(n_def + 1) : 1u;
 
         if (need_prob && !mtp->output_q2h) {
             if (!logits) {
@@ -1098,14 +1197,14 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
                 }
                 logits = mtp->logits_scratch;
             }
-            if (qwen4_mtp_forward_ex(mtp, f_toks, f_h, f_n, fused_t2, 1, logits,
+            if (qwen4_mtp_forward_ex(mtp, f_toks, f_h, f_n, fused_def, 1, logits,
                                      NULL, NULL, NULL, NULL, (n_max > 1) ? step_h : NULL) != 0) {
                 rc = -1;
                 break;
             }
             best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
         } else {
-            if (qwen4_mtp_forward_ex(mtp, f_toks, f_h, f_n, fused_t2, 1, NULL,
+            if (qwen4_mtp_forward_ex(mtp, f_toks, f_h, f_n, fused_def, 1, NULL,
                                      &best_id, need_prob ? &top_p : NULL,
                                      (i == 0 && out_alt_tok0) ? &second_id : NULL,
                                      (i == 0 && out_top2_prob) ? &second_p : NULL,
@@ -1114,9 +1213,9 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
                 break;
             }
         }
-        if (fused_t2) {
-            mtp->has_deferred_tok = 0;
-            saved_pos += 1; /* `deferred_tok` at old `saved_pos` is now permanently committed! */
+        if (fused_def) {
+            mtp->n_deferred = 0;
+            saved_pos += n_def; /* `deferred_toks[0..n_def-1]` are now permanently committed! */
         }
         if (i == 0) {
             step0_eval = 1;
@@ -2317,7 +2416,7 @@ static int session_restore_branched_checkpoint(qwen4_session *sess, int slot, in
         if (c->kv_has_mtp && sess->mtp && sess->mtp->ready) {
             sess->mtp->pos = c->pos;
             sess->mtp->has_spec_kv0 = 0;
-            sess->mtp->has_deferred_tok = 0;
+            sess->mtp->n_deferred = 0;
         }
         free(c->kv_tail_blob);
         c->kv_tail_blob   = NULL;
