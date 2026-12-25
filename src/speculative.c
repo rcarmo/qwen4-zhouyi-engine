@@ -3148,6 +3148,9 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         forward_pass_engram_stats(sess->engine, &pe_h1, &pe_m1);
         res.engram_hits_delta   = pe_h1 - eng_h0;
         res.engram_misses_delta = pe_m1 - eng_m0;
+        if (QWEN4_N_BLOCKS > 1 && sess->engine->blocks[1].ple.owned_ple_file) {
+            ple_reclaim_external_pages(&sess->engine->blocks[1].ple);
+        }
         if (npu) {
             uint64_t npu_m1 = npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs;
             res.npu_dense_jobs_delta  = npu->completed_dense_jobs - npu_d0;
@@ -3737,6 +3740,9 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     forward_pass_engram_stats(sess->engine, &eng_h1, &eng_m1);
     res.engram_hits_delta   = eng_h1 - eng_h0;
     res.engram_misses_delta = eng_m1 - eng_m0;
+    if (QWEN4_N_BLOCKS > 1 && sess->engine->blocks[1].ple.owned_ple_file) {
+        ple_reclaim_external_pages(&sess->engine->blocks[1].ple);
+    }
     if (npu) {
         uint64_t npu_m1 = npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs;
         res.npu_dense_jobs_delta  = npu->completed_dense_jobs - npu_d0;

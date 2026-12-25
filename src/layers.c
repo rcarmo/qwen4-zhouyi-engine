@@ -2160,6 +2160,28 @@ static void ple_advise_span(const gguf_file *shard, const gguf_tensor_info *t, i
 }
 #endif
 
+void ple_reclaim_external_pages(ple_ctx *ctx) {
+    if (!ctx || !ctx->enabled || !ctx->owned_ple_file) return;
+    if (ctx->engram_misses - ctx->last_reclaim_misses < 5000u) return;
+    ctx->last_reclaim_misses = ctx->engram_misses;
+#if defined(__linux__)
+    const gguf_file *f = ctx->owned_ple_file;
+    if (!f->base || f->base == MAP_FAILED || f->file_size < (2ULL << 30)) return;
+    const gguf_tensor_info *ov = gguf_find_tensor(f, "per_layer_token_embd.weight");
+    if (!ov) return;
+    uint64_t nbytes = 0;
+    if (gguf_tensor_nbytes(ov, &nbytes) != 0 || nbytes == 0) return;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page = (ps > 0) ? (size_t) ps : 4096u;
+    uintptr_t a0 = ((uintptr_t) gguf_tensor_ptr(f, ov) + page - 1u) & ~(uintptr_t)(page - 1u);
+    uintptr_t a1 = ((uintptr_t) gguf_tensor_ptr(f, ov) + (uintptr_t) nbytes) & ~(uintptr_t)(page - 1u);
+    if (a1 > a0) {
+        (void) madvise((void *) a0, (size_t)(a1 - a0), MADV_DONTNEED);
+        if (f->fd >= 0) (void) posix_fadvise(f->fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
+}
+
 int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
     if (!ctx || !set) return -1;
     memset(ctx, 0, sizeof(*ctx));

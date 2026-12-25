@@ -78,7 +78,7 @@ int hc_combine(const float *block_out, const float *inject, size_t n_tokens, flo
 #define QWEN4_SSM_CONV_HISTORY    3
 #define QWEN4_PLE_MAX_NGRAM       8
 #define QWEN4_PLE_CONV_HISTORY    9
-#define QWEN4_PLE_ENGRAM_SETS     1024u
+#define QWEN4_PLE_ENGRAM_SETS     2048u
 #define QWEN4_PLE_ENGRAM_WAYS     4u
 #define QWEN4_SSM_COW_SLABS       40
 #define QWEN4_MAX_INLINE_SNAPS    8
@@ -142,6 +142,7 @@ typedef struct {
     uint64_t     engram_clock;
     uint64_t     engram_hits;
     uint64_t     engram_misses;
+    uint64_t     last_reclaim_misses;
     size_t       verify_cap;
     float       *verify_norm_hist; /* [verify_cap * QWEN4_HC_DIM] for matmul-free partial rollback */
     float       *owned_conv_t;     /* [4, QWEN4_HC_DIM] pre-transposed F32 ple_conv1d weights */
@@ -152,6 +153,7 @@ int  ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx);
 int  ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, float *streams);
 int  ple_run_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
                 float *streams, int snap_idx, qwen4_ple_snapshot *out_snap);
+void ple_reclaim_external_pages(ple_ctx *ctx);
 int  ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state,
                       float *streams, int n_snaps, const int *snap_indices,
                       qwen4_ple_snapshot *const *out_snaps);
