@@ -75,6 +75,9 @@ int matmul_q8_0_prequant(const uint8_t *A_q8, const uint8_t *B_q8, float *C, siz
 int matmul_q8_0_prequant_cpu(const uint8_t *A, const uint8_t *B, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant_cols_cpu(const uint8_t *A_q8, const uint8_t *B_q8, float *C,
                                   size_t M, size_t N, size_t ldc, size_t K);
+int matmul_multi_q8_0_prequant_cpu(const uint8_t *A_q8, size_t n_mats,
+                                   const uint8_t *const *B_list, const size_t *N_list,
+                                   float *const *C_list, size_t M, size_t K);
 int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_f32_cols_cpu(const float *A, const uint8_t *B_q8, float *C,
                              size_t M, size_t N, size_t K, size_t col_beg, size_t col_end);
