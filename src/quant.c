@@ -698,6 +698,46 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
     return matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
 }
 
+#if defined(__x86_64__)
+static int                 g_q8_pack_busy = 0;
+static size_t              g_q8_pack_cap  = 0;
+static qwen4_q8_pack8_blk *g_q8_pack_buf  = NULL;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+static void q8_pack_shared_dtor(void) {
+    free(g_q8_pack_buf);
+    g_q8_pack_buf = NULL;
+    g_q8_pack_cap = 0;
+}
+#endif
+
+static qwen4_q8_pack8_blk *q8_acquire_pack8_ws(size_t n_blks, int *out_claimed) {
+    *out_claimed = 0;
+    if (__atomic_exchange_n(&g_q8_pack_busy, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (n_blks > g_q8_pack_cap) {
+            size_t ncap = n_blks < 8192u ? 8192u : n_blks;
+            qwen4_q8_pack8_blk *nb = realloc(g_q8_pack_buf, ncap * sizeof(*nb));
+            if (nb) {
+                g_q8_pack_buf = nb;
+                g_q8_pack_cap = ncap;
+            }
+        }
+        if (g_q8_pack_cap >= n_blks && g_q8_pack_buf) {
+            *out_claimed = 1;
+            return g_q8_pack_buf;
+        }
+        __atomic_store_n(&g_q8_pack_busy, 0, __ATOMIC_RELEASE);
+    }
+    return malloc(n_blks * sizeof(qwen4_q8_pack8_blk));
+}
+
+static void q8_release_pack8_ws(qwen4_q8_pack8_blk *p, int claimed) {
+    if (claimed) __atomic_store_n(&g_q8_pack_busy, 0, __ATOMIC_RELEASE);
+    else free(p);
+}
+#endif
+
 int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
                                   size_t M, size_t N, size_t ldc, size_t K) {
     if (!aq || !B_q8 || !C || M == 0 || N == 0 || ldc < N || K == 0 || K % 32 ||
@@ -708,6 +748,93 @@ int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float 
     size_t tail = 0;
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (M >= 8u && nb <= 256u && N >= 4u && xk->q8_pack8 && xk->q8_pack8x8 && xk->q8_pack8x4 &&
+        xk->q8_mx4 && xk->q8_prep) {
+        const size_t bm_step = 1024u;
+        const size_t quads   = N / 4u;
+        const size_t octs    = N / 8u;
+        const int    has_q4  = ((quads & 1u) != 0);
+        const size_t max_m8  = ((M < bm_step ? M : bm_step) / 8u);
+        int claimed_pk = 0;
+        qwen4_q8_pack8_blk *ap = q8_acquire_pack8_ws(max_m8 * nb, &claimed_pk);
+        if (ap) {
+            float   ad_tail[8 * 256];
+            int32_t as_tail[8 * 256];
+            for (size_t m0 = 0; m0 < M; m0 += bm_step) {
+                const size_t m_len = (m0 + bm_step < M) ? bm_step : (M - m0);
+                const size_t n_m8  = m_len / 8u;
+                const size_t m8    = n_m8 * 8u;
+                const size_t m_rem = m_len - m8;
+                if (n_m8 > 0) {
+                    xk->q8_pack8(aq + m0 * row_bytes, row_bytes, m8, nb, ap);
+                }
+                if (m_rem > 0) {
+                    xk->q8_prep(aq + (m0 + m8) * row_bytes, row_bytes, m_rem, nb, ad_tail, as_tail);
+                }
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(N, K))
+#endif
+                {
+#ifdef _OPENMP
+                    int tid = omp_get_thread_num();
+                    int nth = omp_get_num_threads();
+#else
+                    int tid = 0, nth = 1;
+#endif
+                    if (n_m8 > 0 && octs > 0) {
+                        size_t o_beg = 0, o_end = octs;
+                        qwen4_omp_range(octs, tid, nth, &o_beg, &o_end);
+                        for (size_t o = o_beg; o < o_end; o++) {
+                            const size_t nn = 8u * o;
+                            xk->q8_pack8x8(ap, n_m8, B_q8 + nn * row_bytes, nb,
+                                           &C[m0 * ldc + nn], ldc);
+                        }
+                        if (has_q4 && tid == 0) {
+                            const size_t nn = octs * 8u;
+                            xk->q8_pack8x4(ap, n_m8, B_q8 + nn * row_bytes, nb,
+                                           &C[m0 * ldc + nn], ldc);
+                        }
+                    } else if (n_m8 > 0 && has_q4 && tid == 0) {
+                        xk->q8_pack8x4(ap, n_m8, B_q8, nb, &C[m0 * ldc], ldc);
+                    }
+                    if (m_rem > 0) {
+                        size_t q_beg = 0, q_end = quads;
+                        qwen4_omp_range(quads, tid, nth, &q_beg, &q_end);
+                        for (size_t q = q_beg; q < q_end; q++) {
+                            const size_t nn = 4u * q;
+                            const uint8_t *b0 = B_q8 + (nn + 0u) * row_bytes;
+                            const uint8_t *b1 = B_q8 + (nn + 1u) * row_bytes;
+                            const uint8_t *b2 = B_q8 + (nn + 2u) * row_bytes;
+                            const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
+                            size_t tm = 0;
+                            for (; tm + 3u < m_rem; tm += 4u) {
+                                xk->q8_mx4(aq + (m0 + m8 + tm) * row_bytes, row_bytes,
+                                           ad_tail + tm * nb, as_tail + tm * nb,
+                                           b0, b1, b2, b3, nb, 4u,
+                                           &C[(m0 + m8 + tm + 0u) * ldc + nn],
+                                           &C[(m0 + m8 + tm + 1u) * ldc + nn],
+                                           &C[(m0 + m8 + tm + 2u) * ldc + nn],
+                                           &C[(m0 + m8 + tm + 3u) * ldc + nn]);
+                            }
+                            if (tm < m_rem) {
+                                const size_t r = m_rem - tm;
+                                xk->q8_mx4(aq + (m0 + m8 + tm) * row_bytes, row_bytes,
+                                           ad_tail + tm * nb, as_tail + tm * nb,
+                                           b0, b1, b2, b3, nb, r,
+                                           &C[(m0 + m8 + tm + 0u) * ldc + nn],
+                                           r > 1u ? &C[(m0 + m8 + tm + 1u) * ldc + nn] : NULL,
+                                           r > 2u ? &C[(m0 + m8 + tm + 2u) * ldc + nn] : NULL,
+                                           NULL);
+                            }
+                        }
+                    }
+                }
+            }
+            q8_release_pack8_ws(ap, claimed_pk);
+            tail = quads * 4u;
+            goto col_tail;
+        }
+    }
     if (xk->q8_mx4 && xk->q8_prep && N >= 4u) {
         const size_t quads = N / 4u;
         const size_t bm_step = 1024u;
@@ -829,6 +956,7 @@ int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float 
         if (as_buf != as_stk) free(as_buf);
         tail = pairs * 2u;
     }
+col_tail:;
 #endif
 #ifdef __ARM_FEATURE_SVE
     if (svcntb() == 16) {
@@ -937,6 +1065,92 @@ int matmul_multi_q8_0_prequant_cpu(const uint8_t *aq, size_t n_mats,
             const size_t nb = K / 32u;
             const size_t row_bytes = nb * 34u;
             const size_t bm_step = 1024u;
+            if (M >= 8u && nb <= 256u && xk->q8_pack8 && xk->q8_pack8x8 && xk->q8_pack8x4) {
+                size_t o_offs[9];
+                o_offs[0] = 0;
+                int all_div8 = 1;
+                for (size_t i = 0; i < n_mats; i++) {
+                    if ((N_list[i] & 7u) != 0) { all_div8 = 0; break; }
+                    o_offs[i + 1u] = o_offs[i] + (N_list[i] / 8u);
+                }
+                if (all_div8) {
+                    const size_t total_octs = o_offs[n_mats];
+                    const size_t max_m8 = ((M < bm_step ? M : bm_step) / 8u);
+                    int claimed_pk = 0;
+                    qwen4_q8_pack8_blk *ap = q8_acquire_pack8_ws(max_m8 * nb, &claimed_pk);
+                    if (ap) {
+                        float   ad_tail[8 * 256];
+                        int32_t as_tail[8 * 256];
+                        for (size_t m0 = 0; m0 < M; m0 += bm_step) {
+                            const size_t m_len = (m0 + bm_step < M) ? bm_step : (M - m0);
+                            const size_t n_m8  = m_len / 8u;
+                            const size_t m8    = n_m8 * 8u;
+                            const size_t m_rem = m_len - m8;
+                            if (n_m8 > 0) xk->q8_pack8(aq + m0 * row_bytes, row_bytes, m8, nb, ap);
+                            if (m_rem > 0) xk->q8_prep(aq + (m0 + m8) * row_bytes, row_bytes, m_rem, nb, ad_tail, as_tail);
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(total_octs * 8u, K))
+#endif
+                            {
+#ifdef _OPENMP
+                                int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+                                int tid = 0, nth = 1;
+#endif
+                                if (n_m8 > 0) {
+                                    size_t o_beg = 0, o_end = total_octs;
+                                    qwen4_omp_range(total_octs, tid, nth, &o_beg, &o_end);
+                                    size_t mi = 0;
+                                    for (size_t o = o_beg; o < o_end; o++) {
+                                        while (mi + 1u < n_mats && o >= o_offs[mi + 1u]) mi++;
+                                        const size_t nn = 8u * (o - o_offs[mi]);
+                                        xk->q8_pack8x8(ap, n_m8, B_list[mi] + nn * row_bytes, nb,
+                                                       &C_list[mi][m0 * N_list[mi] + nn], N_list[mi]);
+                                    }
+                                }
+                                if (m_rem > 0) {
+                                    size_t q_beg = 0, q_end = total_quads;
+                                    qwen4_omp_range(total_quads, tid, nth, &q_beg, &q_end);
+                                    size_t mi = 0;
+                                    for (size_t q = q_beg; q < q_end; q++) {
+                                        while (mi + 1u < n_mats && q >= q_offs[mi + 1u]) mi++;
+                                        const size_t nn = 4u * (q - q_offs[mi]);
+                                        const size_t ldc = N_list[mi];
+                                        const uint8_t *B_q8 = B_list[mi];
+                                        float *C = C_list[mi];
+                                        const uint8_t *b0 = B_q8 + (nn + 0u) * row_bytes;
+                                        const uint8_t *b1 = B_q8 + (nn + 1u) * row_bytes;
+                                        const uint8_t *b2 = B_q8 + (nn + 2u) * row_bytes;
+                                        const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
+                                        size_t tm = 0;
+                                        for (; tm + 3u < m_rem; tm += 4u) {
+                                            xk->q8_mx4(aq + (m0 + m8 + tm) * row_bytes, row_bytes,
+                                                       ad_tail + tm * nb, as_tail + tm * nb,
+                                                       b0, b1, b2, b3, nb, 4u,
+                                                       &C[(m0 + m8 + tm + 0u) * ldc + nn],
+                                                       &C[(m0 + m8 + tm + 1u) * ldc + nn],
+                                                       &C[(m0 + m8 + tm + 2u) * ldc + nn],
+                                                       &C[(m0 + m8 + tm + 3u) * ldc + nn]);
+                                        }
+                                        if (tm < m_rem) {
+                                            const size_t r = m_rem - tm;
+                                            xk->q8_mx4(aq + (m0 + m8 + tm) * row_bytes, row_bytes,
+                                                       ad_tail + tm * nb, as_tail + tm * nb,
+                                                       b0, b1, b2, b3, nb, r,
+                                                       &C[(m0 + m8 + tm + 0u) * ldc + nn],
+                                                       r > 1u ? &C[(m0 + m8 + tm + 1u) * ldc + nn] : NULL,
+                                                       r > 2u ? &C[(m0 + m8 + tm + 2u) * ldc + nn] : NULL,
+                                                       NULL);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        q8_release_pack8_ws(ap, claimed_pk);
+                        return 0;
+                    }
+                }
+            }
             float   ad_stk[32 * 256];
             int32_t as_stk[32 * 256];
             const size_t need = (M < bm_step ? M : bm_step) * nb;

@@ -107,8 +107,8 @@ static int spec_linear(const float *x, const void *w, uint32_t w_type,
         long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 384;
         if (qwen4_xe_is_enabled() && min_r > 0 && M >= (size_t)(min_r * 4) &&
             N >= 512u && (N & 3u) == 0 && (K & 63u) == 0) {
-            if (M <= 192u) {
-                size_t xe_n = ((N * 65u / 100u + 3u) / 4u) * 4u;
+            if (M <= 256u) {
+                size_t xe_n = ((N * 20u / 100u + 3u) / 4u) * 4u;
                 if (xe_n < 64u || xe_n > N) xe_n = N;
                 spec_xe_ncol_job tail = {
                     .a_f32 = x, .w_q8 = (const uint8_t *) w,
@@ -119,7 +119,7 @@ static int spec_linear(const float *x, const void *w, uint32_t w_type,
                     return 0;
                 }
             } else {
-                size_t xe_m = ((M * 65u / 100u + 3u) / 4u) * 4u;
+                size_t xe_m = ((M * 20u / 100u + 3u) / 4u) * 4u;
                 if (xe_m < 4u || xe_m > M) xe_m = M;
                 spec_xe_ncol_job rtail = {
                     .a_f32 = x + xe_m * K, .w_q8 = (const uint8_t *) w,
@@ -741,23 +741,37 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
     if (!mtp || !mtp->ready || !tokens || !h_in_rows || n_tokens == 0) return -1;
 
     const size_t concat_width = 2u * QWEN4_N_EMBD; /* 4096 */
-    float concat_stack[2u * QWEN4_HC_STREAMS * 2u * QWEN4_N_EMBD];
-    float res_stack[2u * QWEN4_HC_DIM];
-    float mixed_stack[2u * QWEN4_N_EMBD];
-    float inject_stack[2u * QWEN4_HC_STREAMS];
-    float blk_stack[2u * QWEN4_N_EMBD];
+    const int use_npu_eh = (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->qsa.npu && mtp->qsa.npu->ready &&
+                            (n_tokens * QWEN4_HC_STREAMS) >= NPU_DENSE_MIN_ROWS);
+    const int fuse_eh_q8 = (mtp->eh_proj_type == GGML_T_Q8_0 && !use_npu_eh);
+    const size_t q8_half_rb = (QWEN4_N_EMBD / 32u) * 34u;
+    const size_t q8_full_rb = 2u * q8_half_rb;
 
-    float *concat_eh = n_tokens <= 2 ? concat_stack : malloc(n_tokens * QWEN4_HC_STREAMS * concat_width * sizeof(float));
-    float *res_hc    = n_tokens <= 2 ? res_stack    : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
-    float *mixed     = n_tokens <= 2 ? mixed_stack  : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
-    float *inject    = n_tokens <= 2 ? inject_stack : malloc(n_tokens * QWEN4_HC_STREAMS * sizeof(float));
-    float *blk_out   = n_tokens <= 2 ? blk_stack    : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
+    float   concat_stack[2u * QWEN4_HC_STREAMS * 2u * QWEN4_N_EMBD];
+    uint8_t eh_q8_stack[2u * QWEN4_HC_STREAMS * 2u * (QWEN4_N_EMBD / 32u) * 34u];
+    float   res_stack[2u * QWEN4_HC_DIM];
+    float   mixed_stack[2u * QWEN4_N_EMBD];
+    float   inject_stack[2u * QWEN4_HC_STREAMS];
+    float   blk_stack[2u * QWEN4_N_EMBD];
+
+    float   *concat_eh = fuse_eh_q8 ? concat_stack
+                       : (n_tokens <= 2 ? concat_stack : malloc(n_tokens * QWEN4_HC_STREAMS * concat_width * sizeof(float)));
+    uint8_t *eh_q8     = !fuse_eh_q8 ? eh_q8_stack
+                       : (n_tokens <= 2 ? eh_q8_stack : malloc(n_tokens * QWEN4_HC_STREAMS * q8_full_rb));
+    float   *res_hc    = n_tokens <= 2 ? res_stack    : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    float   *mixed     = n_tokens <= 2 ? mixed_stack  : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
+    float   *inject    = n_tokens <= 2 ? inject_stack : malloc(n_tokens * QWEN4_HC_STREAMS * sizeof(float));
+    float   *blk_out   = n_tokens <= 2 ? blk_stack    : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
     int rc = -1;
 
-    if (!concat_eh || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
+    if (!concat_eh || !eh_q8 || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        if (tokens[t] < 0 || tokens[t] >= QWEN4_VOCAB_SIZE) goto cleanup;
+    }
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 4)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 2)
 #endif
     for (size_t t = 0; t < n_tokens; t++) {
         float emb[QWEN4_N_EMBD], e_norm[QWEN4_N_EMBD];
@@ -781,21 +795,37 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
         spec_rms_norm_copy(src_emb, mtp->enorm, QWEN4_N_EMBD, mtp->rms_eps, e_norm);
 
         const float *h_tok = h_in_rows + t * QWEN4_HC_DIM;
-        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-            float *dst_row = concat_eh + (t * QWEN4_HC_STREAMS + (size_t) s) * concat_width;
-            memcpy(dst_row, e_norm, QWEN4_N_EMBD * sizeof(float));
-            spec_rms_norm_copy(h_tok + (size_t) s * QWEN4_N_EMBD,
-                               mtp->hnorm + (size_t) s * QWEN4_N_EMBD,
-                               QWEN4_N_EMBD, mtp->rms_eps,
-                               dst_row + QWEN4_N_EMBD);
+        if (fuse_eh_q8) {
+            /* Quantise `e_norm` ONCE per token and fuse `h_norm` -> Q8_0 directly in L1 cache! */
+            uint8_t eq_loc[(QWEN4_N_EMBD / 32u) * 34u];
+            q8_0_quant_row(e_norm, eq_loc, QWEN4_N_EMBD);
+            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                float h_ns[QWEN4_N_EMBD];
+                spec_rms_norm_copy(h_tok + (size_t) s * QWEN4_N_EMBD,
+                                   mtp->hnorm + (size_t) s * QWEN4_N_EMBD,
+                                   QWEN4_N_EMBD, mtp->rms_eps, h_ns);
+                uint8_t *qdst = eh_q8 + (t * QWEN4_HC_STREAMS + (size_t) s) * q8_full_rb;
+                memcpy(qdst, eq_loc, q8_half_rb);
+                q8_0_quant_row(h_ns, qdst + q8_half_rb, QWEN4_N_EMBD);
+            }
+        } else {
+            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                float *dst_row = concat_eh + (t * QWEN4_HC_STREAMS + (size_t) s) * concat_width;
+                memcpy(dst_row, e_norm, QWEN4_N_EMBD * sizeof(float));
+                spec_rms_norm_copy(h_tok + (size_t) s * QWEN4_N_EMBD,
+                                   mtp->hnorm + (size_t) s * QWEN4_N_EMBD,
+                                   QWEN4_N_EMBD, mtp->rms_eps,
+                                   dst_row + QWEN4_N_EMBD);
+            }
         }
     }
-    for (size_t t = 0; t < n_tokens; t++) {
-        if (tokens[t] < 0 || tokens[t] >= QWEN4_VOCAB_SIZE) goto cleanup;
-    }
 
-    if (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->qsa.npu && mtp->qsa.npu->ready &&
-        (n_tokens * QWEN4_HC_STREAMS) >= NPU_DENSE_MIN_ROWS) {
+    if (fuse_eh_q8) {
+        if (matmul_q8_0_prequant_cols_cpu(eh_q8, (const uint8_t *) mtp->eh_proj, res_hc,
+                                          n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD,
+                                          QWEN4_N_EMBD, concat_width) != 0)
+            goto cleanup;
+    } else if (use_npu_eh) {
         if (npu_run_dense_q8_0(mtp->qsa.npu, 82, concat_eh, (const uint8_t *) mtp->eh_proj,
                                res_hc, n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0) {
             if (spec_linear(concat_eh, mtp->eh_proj, mtp->eh_proj_type, res_hc,
@@ -867,6 +897,7 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
 
 cleanup:
     if (concat_eh != concat_stack) free(concat_eh);
+    if (eh_q8     != eh_q8_stack)  free(eh_q8);
     if (res_hc    != res_stack)    free(res_hc);
     if (mixed     != mixed_stack)  free(mixed);
     if (inject    != inject_stack) free(inject);
@@ -936,14 +967,22 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
         return 0;
     }
 
-    float *h_in = malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    /* Strip-mine catchup in 128-token L3-resident slices (`4 MiB` max, zero 128 MiB mmap/munmap!) */
+    const size_t mtp_strip = 128u;
+    float *h_in = malloc((n_tokens < mtp_strip ? n_tokens : mtp_strip) * QWEN4_HC_DIM * sizeof(float));
     if (!h_in) return -1;
 
-    memcpy(h_in, mtp->pending_h, QWEN4_HC_DIM * sizeof(float));
-    memcpy(h_in + QWEN4_HC_DIM, h_after_rows,
-           (n_tokens - 1u) * QWEN4_HC_DIM * sizeof(float));
-
-    int rc = qwen4_mtp_forward(mtp, tokens, h_in, n_tokens, 0, NULL, NULL, NULL, NULL);
+    int rc = 0;
+    for (size_t off = 0; off < n_tokens; off += mtp_strip) {
+        const size_t sl = (off + mtp_strip <= n_tokens) ? mtp_strip : (n_tokens - off);
+        for (size_t i = 0; i < sl; i++) {
+            const size_t g = off + i;
+            const float *src = (g == 0) ? mtp->pending_h : (h_after_rows + (g - 1u) * QWEN4_HC_DIM);
+            memcpy(h_in + i * QWEN4_HC_DIM, src, QWEN4_HC_DIM * sizeof(float));
+        }
+        rc = qwen4_mtp_forward(mtp, tokens + off, h_in, sl, 0, NULL, NULL, NULL, NULL);
+        if (rc != 0) break;
+    }
     if (rc == 0) {
         memcpy(mtp->pending_h, h_after_rows + (n_tokens - 1u) * QWEN4_HC_DIM,
                QWEN4_HC_DIM * sizeof(float));
