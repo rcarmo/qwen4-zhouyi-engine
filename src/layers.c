@@ -2808,15 +2808,12 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
             }
 #ifdef _OPENMP
 #pragma omp barrier
+#pragma omp for schedule(dynamic, 1) nowait
 #endif
-            size_t kh_beg = 0, kh_end = (size_t) QWEN4_SSM_K_HEADS;
-            qwen4_omp_range((size_t) QWEN4_SSM_K_HEADS, tid, nth, &kh_beg, &kh_end);
-
-            for (size_t kh_u = kh_beg; kh_u < kh_end; kh_u++) {
-                const int kh = (int) kh_u;
+            for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) {
                 float Q_blk[64][128], K_blk[64][128], V_blk[64][128];
                 float KK_mat[64][64], KQ_mat[64][64];
-                float Delta[64][128], P_mat[64][128], L_mat[64][64], D_mat[64][64];
+                float Delta[64][128], P_mat[64][128], U_mat[64][128], L_mat[64][64], D_mat[64][64];
                 double gamma[64];
                 float egamma[64], inv_egamma[64], beta_c[64];
 
@@ -3023,6 +3020,8 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             inv_egamma[b] = (g_acc > -80.0) ? (1.0f / egamma[b]) : 0.0f;
                         }
 
+                        /* Single-pass `s_prev` stream: computes BOTH `P_mat = S_prev * K^T`
+                         * and `U_mat = S_prev * Q^T` while `s0..s3` stay hot in L1! */
                         for (int j = 0; j < 128; j += 4) {
                             const float *s0 = s_prev + (size_t)(j + 0) * 128u;
                             const float *s1 = s_prev + (size_t)(j + 1) * 128u;
@@ -3032,19 +3031,28 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #if defined(__x86_64__)
                             if (qwen4_x86_get_kernels()->has_avx2) {
                                 for (; b + 3 < B; b += 4) {
-                                    float t4[4][4];
-                                    wy_gemm_4x4_x86(s0, s1, s2, s3, K_blk[b+0], K_blk[b+1], K_blk[b+2], K_blk[b+3], t4);
-                                    for (int db = 0; db < 4; db++)
-                                        for (int dj = 0; dj < 4; dj++) P_mat[b + db][j + dj] = t4[db][dj];
+                                    float tk[4][4], tq[4][4];
+                                    wy_gemm_4x4_x86(s0, s1, s2, s3, K_blk[b+0], K_blk[b+1], K_blk[b+2], K_blk[b+3], tk);
+                                    wy_gemm_4x4_x86(s0, s1, s2, s3, Q_blk[b+0], Q_blk[b+1], Q_blk[b+2], Q_blk[b+3], tq);
+                                    for (int db = 0; db < 4; db++) {
+                                        for (int dj = 0; dj < 4; dj++) {
+                                            P_mat[b + db][j + dj] = tk[db][dj];
+                                            U_mat[b + db][j + dj] = tq[db][dj];
+                                        }
+                                    }
                                 }
                             }
 #endif
                             for (; b < B; b++) {
                                 for (int dj = 0; dj < 4; dj++) {
                                     const float *sr = s_prev + (size_t)(j + dj) * 128u;
-                                    float sum = 0.0f;
-                                    for (int i = 0; i < 128; i++) sum += sr[i] * K_blk[b][i];
-                                    P_mat[b][j + dj] = sum;
+                                    float sk = 0.0f, sq = 0.0f;
+                                    for (int i = 0; i < 128; i++) {
+                                        sk += sr[i] * K_blk[b][i];
+                                        sq += sr[i] * Q_blk[b][i];
+                                    }
+                                    P_mat[b][j + dj] = sk;
+                                    U_mat[b][j + dj] = sq;
                                 }
                             }
                         }
@@ -3074,44 +3082,18 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             }
                         }
 
-                        for (int j = 0; j < 128; j += 4) {
-                            const float *s0 = s_prev + (size_t)(j + 0) * 128u;
-                            const float *s1 = s_prev + (size_t)(j + 1) * 128u;
-                            const float *s2 = s_prev + (size_t)(j + 2) * 128u;
-                            const float *s3 = s_prev + (size_t)(j + 3) * 128u;
-                            int b = 0;
-#if defined(__x86_64__)
-                            if (qwen4_x86_get_kernels()->has_avx2) {
-                                for (; b + 3 < B; b += 4) {
-                                    float t4[4][4];
-                                    wy_gemm_4x4_x86(s0, s1, s2, s3, Q_blk[b+0], Q_blk[b+1], Q_blk[b+2], Q_blk[b+3], t4);
-                                    for (int db = 0; db < 4; db++)
-                                        for (int dj = 0; dj < 4; dj++) P_mat[b + db][j + dj] = t4[db][dj];
-                                }
-                            }
-#endif
-                            for (; b < B; b++) {
-                                for (int dj = 0; dj < 4; dj++) {
-                                    const float *sr = s_prev + (size_t)(j + dj) * 128u;
-                                    float sum = 0.0f;
-                                    for (int i = 0; i < 128; i++) sum += sr[i] * Q_blk[b][i];
-                                    P_mat[b][j + dj] = sum;
-                                }
-                            }
-                        }
-
                         for (int b = 0; b < B; b++) {
                             float *core_ht = core + (size_t)(c0 + b) * 4096u + h * 128;
                             const float eg = egamma[b];
                             for (int r = 0; r <= b; r++) L_mat[b][r] = D_mat[b][r] * KQ_mat[b][r];
 #if defined(__x86_64__)
                             if (qwen4_x86_get_kernels()->has_avx2) {
-                                wy_core_row_x86(core_ht, P_mat[b], Delta, L_mat[b], b, eg, inv_sqrt_dim);
+                                wy_core_row_x86(core_ht, U_mat[b], Delta, L_mat[b], b, eg, inv_sqrt_dim);
                             } else
 #endif
                             {
                                 for (int j = 0; j < 128; j++) {
-                                    float oj = eg * P_mat[b][j];
+                                    float oj = eg * U_mat[b][j];
                                     for (int r = 0; r <= b; r++) oj += L_mat[b][r] * Delta[r][j];
                                     core_ht[j] = oj * inv_sqrt_dim;
                                 }
