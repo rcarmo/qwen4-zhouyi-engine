@@ -182,6 +182,7 @@ typedef struct {
     float       *verify_conv;       /* [verify_cap * 8192] */
     float       *verify_gates;      /* [verify_cap * 32] */
     float       *verify_betas;      /* [verify_cap * 32] */
+    uint8_t     *owned_ba_q8;       /* optional --compact-hc Q8_0 [64, 2048] */
     struct prefill_ctx *npu;
 } ssm_ctx;
 
@@ -233,6 +234,8 @@ typedef struct {
     const void  *idx_k_proj;    /* blk.N.indexer.k_proj.weight */
     const float *idx_q_norm;    /* blk.N.indexer.q_norm.weight */
     const float *idx_k_norm;    /* blk.N.indexer.k_norm.weight */
+    uint8_t     *owned_idx_q_q8;/* optional --compact-hc Q8_0 [512, 2048] */
+    uint8_t     *owned_idx_k_q8;/* optional --compact-hc Q8_0 [128, 2048] */
     float        rms_eps;
     float        rope_base;
     double       rope_inv_freq[32];

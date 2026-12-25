@@ -901,6 +901,101 @@ int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
     return matmul_q8_0_prequant_cols_cpu(aq, B_q8, C, M, N, N, K);
 }
 
+int matmul_multi_q8_0_prequant_cpu(const uint8_t *aq, size_t n_mats,
+                                   const uint8_t *const *B_list, const size_t *N_list,
+                                   float *const *C_list, size_t M, size_t K) {
+    if (!aq || n_mats == 0 || n_mats > 8u || !B_list || !N_list || !C_list ||
+        M == 0 || K == 0 || (K % 32u) != 0) return -1;
+#if defined(__x86_64__)
+    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if (xk->q8_mx4 && xk->q8_prep) {
+        size_t q_offs[9];
+        q_offs[0] = 0;
+        int all_div4 = 1;
+        for (size_t i = 0; i < n_mats; i++) {
+            if (!B_list[i] || !C_list[i] || N_list[i] == 0 || (N_list[i] & 3u) != 0) {
+                all_div4 = 0;
+                break;
+            }
+            q_offs[i + 1u] = q_offs[i] + (N_list[i] / 4u);
+        }
+        const size_t total_quads = q_offs[n_mats];
+        if (all_div4 && total_quads > 0) {
+            const size_t nb = K / 32u;
+            const size_t row_bytes = nb * 34u;
+            const size_t bm_step = 256u;
+            float   ad_stk[32 * 256];
+            int32_t as_stk[32 * 256];
+            const size_t need = (M < bm_step ? M : bm_step) * nb;
+            float   *ad_buf = need <= (sizeof(ad_stk) / sizeof(ad_stk[0])) ? ad_stk : malloc(need * sizeof(float));
+            int32_t *as_buf = need <= (sizeof(as_stk) / sizeof(as_stk[0])) ? as_stk : malloc(need * sizeof(int32_t));
+            if (!ad_buf || !as_buf) {
+                if (ad_buf != ad_stk) free(ad_buf);
+                if (as_buf != as_stk) free(as_buf);
+                return -1;
+            }
+            for (size_t m0 = 0; m0 < M; m0 += bm_step) {
+                const size_t m_len = (m0 + bm_step < M) ? bm_step : (M - m0);
+                xk->q8_prep(aq + m0 * row_bytes, row_bytes, m_len, nb, ad_buf, as_buf);
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(total_quads * 4u, K))
+#endif
+                {
+#ifdef _OPENMP
+                    int tid = omp_get_thread_num();
+                    int nth = omp_get_num_threads();
+#else
+                    int tid = 0, nth = 1;
+#endif
+                    size_t q_beg = 0, q_end = total_quads;
+                    qwen4_omp_range(total_quads, tid, nth, &q_beg, &q_end);
+                    size_t mi = 0;
+                    for (size_t q = q_beg; q < q_end; q++) {
+                        while (mi + 1u < n_mats && q >= q_offs[mi + 1u]) mi++;
+                        const size_t lq = q - q_offs[mi];
+                        const size_t nn = 4u * lq;
+                        const size_t ldc = N_list[mi];
+                        const uint8_t *B_q8 = B_list[mi];
+                        float *C = C_list[mi];
+                        if (q + 1u < q_offs[mi + 1u]) {
+                            __builtin_prefetch(B_q8 + (nn + 4u) * row_bytes, 0, 0);
+                        }
+                        const uint8_t *b0 = B_q8 + (nn + 0u) * row_bytes;
+                        const uint8_t *b1 = B_q8 + (nn + 1u) * row_bytes;
+                        const uint8_t *b2 = B_q8 + (nn + 2u) * row_bytes;
+                        const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
+                        size_t m = 0;
+                        for (; m + 3u < m_len; m += 4u) {
+                            xk->q8_mx4(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
+                                       b0, b1, b2, b3, nb, 4u,
+                                       &C[(m0 + m + 0u) * ldc + nn], &C[(m0 + m + 1u) * ldc + nn],
+                                       &C[(m0 + m + 2u) * ldc + nn], &C[(m0 + m + 3u) * ldc + nn]);
+                        }
+                        if (m < m_len) {
+                            const size_t rem = m_len - m;
+                            xk->q8_mx4(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
+                                       b0, b1, b2, b3, nb, rem,
+                                       &C[(m0 + m + 0u) * ldc + nn],
+                                       rem > 1u ? &C[(m0 + m + 1u) * ldc + nn] : NULL,
+                                       rem > 2u ? &C[(m0 + m + 2u) * ldc + nn] : NULL,
+                                       NULL);
+                        }
+                    }
+                }
+            }
+            if (ad_buf != ad_stk) free(ad_buf);
+            if (as_buf != as_stk) free(as_buf);
+            return 0;
+        }
+    }
+#endif
+    for (size_t i = 0; i < n_mats; i++) {
+        if (matmul_q8_0_prequant_cpu(aq, B_list[i], C_list[i], M, N_list[i], K) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 int matmul_q8_0_f32_cols_cpu(const float *A, const uint8_t *B_q8, float *C,
                              size_t M, size_t N, size_t K, size_t col_beg, size_t col_end) {
     if (!A || !B_q8 || !C || M == 0 || N == 0 || K == 0 || (K % 32) != 0) return -1;
@@ -2211,8 +2306,9 @@ int matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, const 
     memset(h_used, 0, (size_t) max_th * sizeof(int));
     const size_t row_pairs = N / 2u;
 
+    int nonfinite = 0;
 #ifdef _OPENMP
-#pragma omp parallel if (!omp_in_parallel() && N >= 512u)
+#pragma omp parallel reduction(|:nonfinite) if (!omp_in_parallel() && N >= 512u)
 #endif
     {
 #ifdef _OPENMP
@@ -2227,7 +2323,28 @@ int matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, const 
         int   *my_i = h_ids  + (size_t) tid * Q2H_LOCAL_TOPK;
         int    used = 0;
 
-        for (size_t rp = p_beg; rp < p_end; rp++) {
+        size_t rp = p_beg;
+#if defined(__x86_64__)
+        qwen4_q2h_quad_fn q2h_qfn = qwen4_x86_get_kernels()->q2h_quad;
+        if (q2h_qfn) {
+            for (; rp + 1u < p_end; rp += 2u) {
+                size_t n0 = 2u * rp;
+                if (rp + 4u < p_end) __builtin_prefetch(B_q2h + (n0 + 8u) * q2h_stride, 0, 0);
+                float out4[4];
+                q2h_qfn(aq, a2, abias,
+                        B_q2h + (n0 + 0u) * q2h_stride,
+                        B_q2h + (n0 + 1u) * q2h_stride,
+                        B_q2h + (n0 + 2u) * q2h_stride,
+                        B_q2h + (n0 + 3u) * q2h_stride,
+                        npairs, out4);
+                for (size_t d = 0; d < 4u; d++) {
+                    if (used < Q2H_LOCAL_TOPK || out4[d] > my_v[0])
+                        q2h_heap_push(my_v, my_i, &used, out4[d], (int)(n0 + d));
+                }
+            }
+        }
+#endif
+        for (; rp < p_end; rp++) {
             size_t n0 = 2u * rp;
             if (rp + 3u < p_end) __builtin_prefetch(B_q2h + (n0 + 6u) * q2h_stride, 0, 0);
             float v0, v1;
@@ -2259,78 +2376,54 @@ int matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, const 
             float vl = q2h_dot_scalar(aq, a2, abias, B_q2h + last_n * q2h_stride, npairs);
             if (used < Q2H_LOCAL_TOPK || vl > my_v[0]) q2h_heap_push(my_v, my_i, &used, vl, (int) last_n);
         }
-        h_used[tid] = used;
-    }
 
-    /* Rescore shortlist candidates across all threads using EXACT `Q8_0` `B_q8` rows! */
-    int   cand_ids_stk[16 * Q2H_LOCAL_TOPK];
-    float cand_ex_stk[16 * Q2H_LOCAL_TOPK];
-    int   *cand_ids   = max_th <= 16 ? cand_ids_stk : malloc((size_t) max_th * Q2H_LOCAL_TOPK * sizeof(int));
-    float *cand_exact = max_th <= 16 ? cand_ex_stk  : malloc((size_t) max_th * Q2H_LOCAL_TOPK * sizeof(float));
-    int n_cands = 0;
-    if (cand_ids && cand_exact) {
-        for (int t = 0; t < max_th; t++) {
-            for (int k = 0; k < h_used[t]; k++) {
-                cand_ids[n_cands++] = h_ids[(size_t) t * Q2H_LOCAL_TOPK + (size_t) k];
+        /* Rescore this thread's own local top-K directly in place against exact Q8_0 (no extra barrier!) */
+        for (int k = 0; k < used; k++) {
+            if (k + 3 < used) {
+                __builtin_prefetch(B_q8 + (size_t) my_i[k + 3] * q8_stride, 0, 0);
             }
-        }
-    }
-    if (h_vals != h_vals_stk) free(h_vals);
-    if (h_ids  != h_ids_stk)  free(h_ids);
-    if (h_used != h_used_stk) free(h_used);
-    if (!cand_ids || !cand_exact) {
-        if (cand_ids   != cand_ids_stk) free(cand_ids);
-        if (cand_exact != cand_ex_stk)  free(cand_exact);
-        if (aq    != aq_stack)    free(aq);
-        if (a2    != a2_stack)    free(a2);
-        if (abias != abias_stack) free(abias);
-        return -1;
-    }
-
-    int nonfinite = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:nonfinite) if (!omp_in_parallel() && n_cands >= 32)
-#endif
-    for (int c = 0; c < n_cands; c++) {
-        if (c + 3 < n_cands) {
-            __builtin_prefetch(B_q8 + (size_t) cand_ids[c + 3] * q8_stride, 0, 0);
-        }
-        int id = cand_ids[c];
-        float ex;
+            int id = my_i[k];
+            float ex;
 #ifdef __ARM_FEATURE_SVE
-        if (svcntb() == 16) {
-            ex = q8_0_q8_0_dot_sve128(aq, B_q8 + (size_t) id * q8_stride, nb);
-        } else
+            if (svcntb() == 16) {
+                ex = q8_0_q8_0_dot_sve128(aq, B_q8 + (size_t) id * q8_stride, nb);
+            } else
 #elif defined(__x86_64__)
-        qwen4_quant_dot q8_fn = qwen4_x86_get_kernels()->q8;
-        if (q8_fn) {
-            ex = q8_fn(aq, B_q8 + (size_t) id * q8_stride, nb);
-        } else
+            qwen4_quant_dot q8_fn = qwen4_x86_get_kernels()->q8;
+            if (q8_fn) {
+                ex = q8_fn(aq, B_q8 + (size_t) id * q8_stride, nb);
+            } else
 #endif
-        {
-            ex = 0.0f;
-            for (size_t b = 0; b < nb; b++) {
-                uint16_t raw_ad, raw_bd;
-                memcpy(&raw_ad, aq + b * 34u, 2u);
-                const uint8_t *bb = B_q8 + (size_t) id * q8_stride + b * 34u;
-                memcpy(&raw_bd, bb, 2u);
-                const int8_t *qa = (const int8_t *)(aq + b * 34u + 2u);
-                const int8_t *qb = (const int8_t *)(bb + 2u);
-                int32_t s = 0;
-                for (int i = 0; i < 32; i++) s += (int32_t) qa[i] * (int32_t) qb[i];
-                ex += f16_to_f32_fast(raw_ad) * f16_to_f32_fast(raw_bd) * (float) s;
+            {
+                ex = 0.0f;
+                for (size_t b = 0; b < nb; b++) {
+                    uint16_t raw_ad, raw_bd;
+                    memcpy(&raw_ad, aq + b * 34u, 2u);
+                    const uint8_t *bb = B_q8 + (size_t) id * q8_stride + b * 34u;
+                    memcpy(&raw_bd, bb, 2u);
+                    const int8_t *qa = (const int8_t *)(aq + b * 34u + 2u);
+                    const int8_t *qb = (const int8_t *)(bb + 2u);
+                    int32_t s = 0;
+                    for (int i = 0; i < 32; i++) s += (int32_t) qa[i] * (int32_t) qb[i];
+                    ex += f16_to_f32_fast(raw_ad) * f16_to_f32_fast(raw_bd) * (float) s;
+                }
             }
+            if (!isfinite(ex)) nonfinite = 1;
+            my_v[k] = ex;
         }
-        if (!isfinite(ex)) nonfinite = 1;
-        cand_exact[c] = ex;
+        h_used[tid] = used;
     }
 
     if (aq != aq_stack) free(aq);
     if (a2 != a2_stack) free(a2);
     if (abias != abias_stack) free(abias);
-    if (nonfinite || n_cands == 0) {
-        if (cand_ids   != cand_ids_stk) free(cand_ids);
-        if (cand_exact != cand_ex_stk)  free(cand_exact);
+
+    int total_cands = 0;
+    for (int t = 0; t < max_th; t++) total_cands += h_used[t];
+    if (nonfinite || total_cands == 0) {
+        if (h_vals != h_vals_stk) free(h_vals);
+        if (h_ids  != h_ids_stk)  free(h_ids);
+        if (h_used != h_used_stk) free(h_used);
         return -1;
     }
 
@@ -2338,36 +2431,41 @@ int matmul_q2h_rescore_q8_0_top2(const float *arow, const uint8_t *B_q2h, const 
     int   top_ids[10];
     float top_vals[10];
     int k_used = 0;
-    for (int c = 0; c < n_cands; c++) {
-        int id = cand_ids[c];
-        float v = cand_exact[c];
-        int dup = 0;
-        for (int j = 0; j < k_used; j++) {
-            if (top_ids[j] == id) { dup = 1; break; }
-        }
-        if (dup) continue;
-        if (k_used < 10) {
-            int pos = k_used++;
-            while (pos > 0 && (v > top_vals[pos - 1] || (v == top_vals[pos - 1] && id < top_ids[pos - 1]))) {
-                top_vals[pos] = top_vals[pos - 1];
-                top_ids[pos]  = top_ids[pos - 1];
-                pos--;
+    for (int t = 0; t < max_th; t++) {
+        const float *tv = h_vals + (size_t) t * Q2H_LOCAL_TOPK;
+        const int   *ti = h_ids  + (size_t) t * Q2H_LOCAL_TOPK;
+        for (int k = 0; k < h_used[t]; k++) {
+            int id = ti[k];
+            float v = tv[k];
+            int dup = 0;
+            for (int j = 0; j < k_used; j++) {
+                if (top_ids[j] == id) { dup = 1; break; }
             }
-            top_vals[pos] = v;
-            top_ids[pos]  = id;
-        } else if (v > top_vals[9] || (v == top_vals[9] && id < top_ids[9])) {
-            int pos = 9;
-            while (pos > 0 && (v > top_vals[pos - 1] || (v == top_vals[pos - 1] && id < top_ids[pos - 1]))) {
-                top_vals[pos] = top_vals[pos - 1];
-                top_ids[pos]  = top_ids[pos - 1];
-                pos--;
+            if (dup) continue;
+            if (k_used < 10) {
+                int pos = k_used++;
+                while (pos > 0 && (v > top_vals[pos - 1] || (v == top_vals[pos - 1] && id < top_ids[pos - 1]))) {
+                    top_vals[pos] = top_vals[pos - 1];
+                    top_ids[pos]  = top_ids[pos - 1];
+                    pos--;
+                }
+                top_vals[pos] = v;
+                top_ids[pos]  = id;
+            } else if (v > top_vals[9] || (v == top_vals[9] && id < top_ids[9])) {
+                int pos = 9;
+                while (pos > 0 && (v > top_vals[pos - 1] || (v == top_vals[pos - 1] && id < top_ids[pos - 1]))) {
+                    top_vals[pos] = top_vals[pos - 1];
+                    top_ids[pos]  = top_ids[pos - 1];
+                    pos--;
+                }
+                top_vals[pos] = v;
+                top_ids[pos]  = id;
             }
-            top_vals[pos] = v;
-            top_ids[pos]  = id;
         }
     }
-    if (cand_ids   != cand_ids_stk) free(cand_ids);
-    if (cand_exact != cand_ex_stk)  free(cand_exact);
+    if (h_vals != h_vals_stk) free(h_vals);
+    if (h_ids  != h_ids_stk)  free(h_ids);
+    if (h_used != h_used_stk) free(h_used);
 
     *out_best_id = top_ids[0];
     if (out_top2_id) *out_top2_id = (k_used >= 2) ? top_ids[1] : top_ids[0];
