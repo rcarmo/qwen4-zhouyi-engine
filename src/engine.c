@@ -1943,6 +1943,12 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         memset(eff_ckpts[s]->mtp_pending_h, 0, sizeof(eff_ckpts[s]->mtp_pending_h));
     }
 
+    /* Kick off asynchronous NVMe `MADV_WILLNEED` DMA for Block 1's 41 GB PLE rows
+     * BEFORE Block 0 starts, hiding NVMe latency behind Block 0's ~2.2 ms compute! */
+    if (T <= 16u && QWEN4_N_BLOCKS > 1 && ctx->blocks[1].ple.enabled && ctx->ssm_state[1]) {
+        ple_prefetch_async(&ctx->blocks[1].ple, input_tokens, T, ctx->ssm_state[1], tree_fork);
+    }
+
     /* 1. Embed each token (or inject multimodal visual embeddings) and replicate across 4 HC streams */
     for (size_t t = 0; t < T; t++) {
         float emb[QWEN4_N_EMBD];

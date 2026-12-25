@@ -144,6 +144,7 @@ typedef struct {
     uint64_t     engram_misses;
     size_t       verify_cap;
     float       *verify_norm_hist; /* [verify_cap * QWEN4_HC_DIM] for matmul-free partial rollback */
+    float       *owned_conv_t;     /* [4, QWEN4_HC_DIM] pre-transposed F32 ple_conv1d weights */
     gguf_file   *owned_ple_file;   /* optional --ple / QWEN4_PLE_PATH sidecar GGUF */
 } ple_ctx;
 
@@ -158,6 +159,8 @@ int  ple_run_tree2_ex(ple_ctx *ctx, const int tokens[3], void *conv_state,
                       float *streams, qwen4_ple_snapshot *out_snap0);
 int  ple_fast_forward(const ple_ctx *ctx, void *conv_state,
                       const int *tokens_after_t0, size_t count);
+void ple_prefetch_async(const ple_ctx *ctx, const int *tokens, size_t n_tokens,
+                        const void *conv_state, int tree_fork);
 void ple_engram_cache_clear(ple_ctx *ctx);
 void ple_cleanup(ple_ctx *ctx);
 

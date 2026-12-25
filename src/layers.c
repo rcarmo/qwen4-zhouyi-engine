@@ -117,6 +117,20 @@ static LAYERS_AVX2 inline void ssm_conv1d_128_x86(float *dst,
     }
 }
 
+static LAYERS_AVX2 inline void ple_conv1d_8192_x86(float *dst,
+                                                   const float *s0, const float *s1,
+                                                   const float *s2, const float *s3,
+                                                   const float *w0, const float *w1,
+                                                   const float *w2, const float *w3) {
+    for (int c = 0; c < QWEN4_HC_DIM; c += 8) {
+        __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(w0 + c), _mm256_loadu_ps(s0 + c));
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w1 + c), _mm256_loadu_ps(s1 + c), acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + c), _mm256_loadu_ps(s2 + c), acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + c), _mm256_loadu_ps(s3 + c), acc);
+        _mm256_storeu_ps(dst + c, acc);
+    }
+}
+
 static LAYERS_AVX2 inline void ssm_l2norm_128_x86(float *dst, float eps) {
     __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
     for (int d = 0; d < 128; d += 16) {
@@ -1867,6 +1881,15 @@ int ple_init(ple_ctx *ctx, const gguf_model_set *set, int block_idx) {
         ple_cleanup(ctx);
         return -1;
     }
+    ctx->owned_conv_t = malloc((size_t) ctx->conv_kernel * QWEN4_HC_DIM * sizeof(float));
+    if (ctx->owned_conv_t) {
+        for (int c = 0; c < QWEN4_HC_DIM; c++) {
+            for (int k = 0; k < ctx->conv_kernel; k++) {
+                ctx->owned_conv_t[(size_t) k * QWEN4_HC_DIM + (size_t) c] =
+                    bf16_to_f32(ctx->conv1d[c * ctx->conv_kernel + k]);
+            }
+        }
+    }
     return 0;
 }
 
@@ -1924,6 +1947,102 @@ static void ple_engram_insert(ple_ctx *ctx, const int *context,
     memcpy(ways[victim].value, value, QWEN4_N_EMBD * sizeof(float));
 }
 
+static int ple_engram_has_hit_ro(const ple_ctx *ctx, const int *context) {
+    if (!ctx->engram_cache || !ctx->engram_sets) return 0;
+    uint32_t set_idx = ple_hash_context(context, ctx->ngram_size, ctx->engram_sets - 1u);
+    const ple_engram_entry *ways = ctx->engram_cache + (size_t) set_idx * QWEN4_PLE_ENGRAM_WAYS;
+    for (size_t w = 0; w < QWEN4_PLE_ENGRAM_WAYS; w++) {
+        if (ways[w].valid &&
+            memcmp(ways[w].context, context, (size_t) ctx->ngram_size * sizeof(int)) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ple_prefetch_async(const ple_ctx *ctx, const int *tokens, size_t n_tokens,
+                        const void *conv_state, int tree_fork) {
+#if defined(__linux__)
+    if (!ctx || !ctx->enabled || !tokens || !conv_state || n_tokens == 0 || n_tokens > 16u)
+        return;
+    if (ctx->ngram_size < 2 || ctx->ngram_size > QWEN4_PLE_MAX_NGRAM || ctx->n_heads <= 0)
+        return;
+    const qwen4_recurrent_state *state = (const qwen4_recurrent_state *) conv_state;
+    int base_prev[QWEN4_PLE_MAX_NGRAM - 1], sim_prev[QWEN4_PLE_MAX_NGRAM - 1];
+    memcpy(base_prev, state->ple_prev_tokens, sizeof(base_prev));
+    memcpy(sim_prev,  state->ple_prev_tokens, sizeof(sim_prev));
+    int base_cnt = state->ple_prev_count;
+    int sim_cnt  = state->ple_prev_count;
+    int post_t0_prev[QWEN4_PLE_MAX_NGRAM - 1];
+    int post_t0_cnt = 0;
+
+    uintptr_t pages[16 * 128];
+    size_t n_pages = 0;
+    const uint8_t *tab = (const uint8_t *) ctx->table_iq4nl;
+    const size_t rb = ctx->table_row_bytes;
+
+    for (size_t t = 0; t < n_tokens; t++) {
+        if (tree_fork && t == 2u) {
+            memcpy(sim_prev, post_t0_prev, sizeof(sim_prev));
+            sim_cnt = post_t0_cnt;
+        }
+        int context[QWEN4_PLE_MAX_NGRAM] = {0};
+        int tok = tokens[t];
+        context[0] = tok;
+        int cut = 0;
+        for (int j = 1; j < ctx->ngram_size; j++) {
+            int have_idx = sim_cnt - j;
+            int prev = have_idx >= 0 ? sim_prev[have_idx] : -1;
+            if (cut || prev < 0 || prev == ctx->eos_token_id) {
+                cut = 1;
+                context[j] = ctx->eos_token_id;
+            } else {
+                context[j] = prev;
+            }
+        }
+        if (sim_cnt < ctx->ngram_size - 1) {
+            sim_prev[sim_cnt++] = tok;
+        } else {
+            if (ctx->ngram_size > 2)
+                memmove(sim_prev, sim_prev + 1, (size_t)(ctx->ngram_size - 2) * sizeof(int));
+            sim_prev[ctx->ngram_size - 2] = tok;
+        }
+        if (tree_fork && t == 0u) {
+            memcpy(post_t0_prev, sim_prev, sizeof(post_t0_prev));
+            post_t0_cnt = sim_cnt;
+        }
+        (void) base_prev; (void) base_cnt;
+        if (ple_engram_has_hit_ro(ctx, context)) continue;
+
+        for (int n = 2; n <= ctx->ngram_size; n++) {
+            uint64_t mixed = (uint64_t) context[0] * ctx->multipliers[0];
+            for (int j = 1; j < n; j++) mixed ^= (uint64_t) context[j] * ctx->multipliers[j];
+            int base = (n - 2) * ctx->heads_per_ngram;
+            for (int h = 0; h < ctx->heads_per_ngram; h++) {
+                int head = base + h;
+                uint64_t vocab = ctx->head_vocab_sizes[head];
+                uint64_t offset = ctx->head_offsets[head];
+                if (vocab == 0 || offset > ctx->table_rows || vocab > ctx->table_rows - offset)
+                    continue;
+                uint64_t row = (mixed % vocab) + offset;
+                uintptr_t pg = ((uintptr_t)(tab + (size_t) row * rb)) & ~(uintptr_t) 4095u;
+                pages[n_pages++] = pg;
+            }
+        }
+    }
+    if (n_pages > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 2) if (!omp_in_parallel() && n_pages >= 8u)
+#endif
+        for (size_t i = 0; i < n_pages; i++) {
+            (void) madvise((void *) pages[i], 4096u, MADV_WILLNEED);
+        }
+    }
+#else
+    (void) ctx; (void) tokens; (void) n_tokens; (void) conv_state; (void) tree_fork;
+#endif
+}
+
 void ple_engram_cache_clear(ple_ctx *ctx) {
     if (!ctx || !ctx->engram_cache || !ctx->engram_sets) return;
     memset(ctx->engram_cache, 0,
@@ -1944,140 +2063,36 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
     if (n_snaps > 0 && (!snap_indices || !out_snaps)) return -1;
 
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) conv_state;
-    float query[QWEN4_HC_DIM], gated_value[QWEN4_HC_DIM];
-    float normalized[QWEN4_HC_DIM], conv_out[QWEN4_HC_DIM];
+    float conv_out[QWEN4_HC_DIM];
     const size_t ple_row_bytes = ctx->table_row_bytes;
 
-    /* Fast path for single-token decode (zero heap allocation). */
-    if (n_tokens == 1) {
-        int token = tokens[0];
-        int context[QWEN4_PLE_MAX_NGRAM];
-        memset(context, 0, sizeof(context));
-        context[0] = token;
-        int cut = 0;
-        for (int j = 1; j < ctx->ngram_size; j++) {
-            int have_idx = state->ple_prev_count - j;
-            int prev = have_idx >= 0 ? state->ple_prev_tokens[have_idx] : -1;
-            if (cut || prev < 0 || prev == ctx->eos_token_id) {
-                cut = 1;
-                context[j] = ctx->eos_token_id;
-            } else {
-                context[j] = prev;
-            }
-        }
+    /* Zero-malloc stack fast path for `n_tokens <= 8` (100% of decode, tree2, & speculative verify!) */
+    int    contexts_stk[8][QWEN4_PLE_MAX_NGRAM];
+    float  keys_stk[8 * QWEN4_HC_DIM];
+    float  vals_stk[8 * QWEN4_N_EMBD];
+    float  gated_stk[8 * QWEN4_HC_DIM];
+    float  norm_stk[8 * QWEN4_HC_DIM];
+    size_t miss_idx_stk[8];
+    int    miss_src_stk[8];
+    float  miss_emb_stk[8 * 2048u];
+    int    batch_ht_stk[64];
 
-        float emb[2048], key_local[QWEN4_HC_DIM], val_local[QWEN4_N_EMBD];
-        const float *key_ptr = NULL;
-        const float *val_ptr = NULL;
-        const ple_engram_entry *hit = ple_engram_lookup(ctx, context);
-        if (hit) {
-            key_ptr = hit->key_normed;
-            val_ptr = hit->value;
-        } else {
-            for (int n = 2; n <= ctx->ngram_size; n++) {
-                uint64_t mixed = (uint64_t) context[0] * ctx->multipliers[0];
-                for (int j = 1; j < n; j++) mixed ^= (uint64_t) context[j] * ctx->multipliers[j];
-                int base = (n - 2) * ctx->heads_per_ngram;
-                for (int h = 0; h < ctx->heads_per_ngram; h++) {
-                    int head = base + h;
-                    uint64_t vocab = ctx->head_vocab_sizes[head];
-                    uint64_t offset = ctx->head_offsets[head];
-                    if (vocab == 0 || offset > ctx->table_rows || vocab > ctx->table_rows - offset)
-                        return -1;
-                    uint64_t row = (mixed % vocab) + offset;
-                    const uint8_t *src = (const uint8_t *) ctx->table_iq4nl + (size_t) row * ple_row_bytes;
-                    if (ggml_dequant_row_f32(ctx->table_type, src,
-                                             emb + head * ctx->head_dim,
-                                             (size_t) ctx->head_dim) != 0)
-                        return -1;
-                }
-            }
-            if (matmul_any_f32(emb, ctx->ple_key, ctx->ple_key_type, key_local,
-                               1, QWEN4_HC_DIM, 2048) != 0 ||
-                matmul_any_f32(emb, ctx->ple_value, ctx->ple_value_type, val_local,
-                               1, QWEN4_N_EMBD, 2048) != 0) return -1;
-            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-                rms_norm_inplace(key_local + (size_t) s * QWEN4_N_EMBD,
-                                 ctx->norm_key + (size_t) s * QWEN4_N_EMBD,
-                                 QWEN4_N_EMBD, ctx->rms_eps);
-            }
-            ple_engram_insert(ctx, context, key_local, val_local);
-            key_ptr = key_local;
-            val_ptr = val_local;
-        }
-
-        memcpy(query, streams, QWEN4_HC_DIM * sizeof(float));
-        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-            rms_norm_inplace(query + (size_t) s * QWEN4_N_EMBD,
-                             ctx->norm_query + (size_t) s * QWEN4_N_EMBD,
-                             QWEN4_N_EMBD, ctx->rms_eps);
-            double dot = 0.0;
-            for (int d = 0; d < QWEN4_N_EMBD; d++)
-                dot += (double) key_ptr[s * QWEN4_N_EMBD + d] * (double) query[s * QWEN4_N_EMBD + d];
-            float score = (float) (dot / sqrt((double) QWEN4_N_EMBD));
-            float gate = sigmoid_f32(copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score));
-            float *stream = gated_value + s * QWEN4_N_EMBD;
-            for (int d = 0; d < QWEN4_N_EMBD; d++) stream[d] = val_ptr[d] * gate;
-        }
-        memcpy(normalized, gated_value, sizeof(normalized));
-        for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
-            rms_norm_inplace(normalized + (size_t) s * QWEN4_N_EMBD,
-                             ctx->norm_conv + (size_t) s * QWEN4_N_EMBD,
-                             QWEN4_N_EMBD, ctx->rms_eps);
-        }
-        for (int c = 0; c < QWEN4_HC_DIM; c++) {
-            float sum = 0.0f;
-            for (int k = 0; k < ctx->conv_kernel; k++) {
-                int age = (ctx->conv_kernel - 1 - k) * ctx->ngram_size;
-                float sample = age == 0 ? normalized[c] :
-                    state->ple_conv_history[(size_t) (QWEN4_PLE_CONV_HISTORY - age) * QWEN4_HC_DIM + c];
-                sum += bf16_to_f32(ctx->conv1d[c * ctx->conv_kernel + k]) * sample;
-            }
-            conv_out[c] = silu_f32(sum);
-            if (!isfinite(conv_out[c])) return -1;
-        }
-        for (int d = 0; d < QWEN4_HC_DIM; d++) streams[d] += gated_value[d] + conv_out[d];
-
-        memmove(state->ple_conv_history,
-                state->ple_conv_history + QWEN4_HC_DIM,
-                (QWEN4_PLE_CONV_HISTORY - 1) * QWEN4_HC_DIM * sizeof(float));
-        memcpy(state->ple_conv_history + (QWEN4_PLE_CONV_HISTORY - 1) * QWEN4_HC_DIM,
-               normalized, QWEN4_HC_DIM * sizeof(float));
-        if (state->ple_prev_count < ctx->ngram_size - 1) {
-            state->ple_prev_tokens[state->ple_prev_count++] = token;
-        } else {
-            memmove(state->ple_prev_tokens, state->ple_prev_tokens + 1,
-                    (size_t) (ctx->ngram_size - 2) * sizeof(int));
-            state->ple_prev_tokens[ctx->ngram_size - 2] = token;
-        }
-        for (int s = 0; s < n_snaps; s++) {
-            if (out_snaps[s] && snap_indices[s] == 0) {
-                memcpy(out_snaps[s]->ple_conv_history, state->ple_conv_history,
-                       sizeof(state->ple_conv_history));
-                memcpy(out_snaps[s]->ple_prev_tokens, state->ple_prev_tokens,
-                       sizeof(state->ple_prev_tokens));
-                out_snaps[s]->ple_prev_count = state->ple_prev_count;
-            }
-        }
-        return 0;
-    }
-
-    /* Multi-token batch: resolve Engram cache hits AND intra-batch duplicate n-grams
-     * first so each unique miss is dequantized and projected only ONCE. */
-    int (*contexts)[QWEN4_PLE_MAX_NGRAM] = calloc(n_tokens, sizeof(*contexts));
-    float *keys_all = malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
-    float *vals_all = malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
-    float *gated_all = malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
-    float *norm_all  = malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
-    size_t *miss_idx = malloc(n_tokens * sizeof(size_t));
-    int    *miss_src = malloc(n_tokens * sizeof(int));
-    float *miss_emb = malloc(n_tokens * 2048u * sizeof(float));
+    const int use_stk = (n_tokens <= 8u);
+    int (*contexts)[QWEN4_PLE_MAX_NGRAM] = use_stk ? contexts_stk : calloc(n_tokens, sizeof(*contexts));
+    float  *keys_all  = use_stk ? keys_stk     : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    float  *vals_all  = use_stk ? vals_stk     : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
+    float  *gated_all = use_stk ? gated_stk    : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    float  *norm_all  = use_stk ? norm_stk     : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
+    size_t *miss_idx  = use_stk ? miss_idx_stk : malloc(n_tokens * sizeof(size_t));
+    int    *miss_src  = use_stk ? miss_src_stk : malloc(n_tokens * sizeof(int));
+    float  *miss_emb  = use_stk ? miss_emb_stk : malloc(n_tokens * 2048u * sizeof(float));
     size_t hcap = 64u;
     while (hcap < n_tokens * 2u) hcap *= 2u;
-    int *batch_ht = malloc(hcap * sizeof(int));
+    int *batch_ht = use_stk ? batch_ht_stk : malloc(hcap * sizeof(int));
     int rc = -1;
     if (!contexts || !keys_all || !vals_all || !gated_all || !norm_all ||
         !miss_idx || !miss_src || !miss_emb || !batch_ht) goto batch_out;
+    if (use_stk) memset(contexts_stk, 0, n_tokens * sizeof(*contexts));
     for (size_t i = 0; i < hcap; i++) batch_ht[i] = -1;
 
     int sim_prev[QWEN4_PLE_MAX_NGRAM - 1];
@@ -2132,43 +2147,82 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
             memcpy(keys_all + t * QWEN4_HC_DIM, hit->key_normed, QWEN4_HC_DIM * sizeof(float));
             memcpy(vals_all + t * QWEN4_N_EMBD, hit->value, QWEN4_N_EMBD * sizeof(float));
         } else {
-            float *emb_heads = miss_emb + n_miss * 2048u;
-            for (int n = 2; n <= ctx->ngram_size; n++) {
-                uint64_t mixed = (uint64_t) contexts[t][0] * ctx->multipliers[0];
-                for (int j = 1; j < n; j++) mixed ^= (uint64_t) contexts[t][j] * ctx->multipliers[j];
-                int base = (n - 2) * ctx->heads_per_ngram;
-                for (int h = 0; h < ctx->heads_per_ngram; h++) {
-                    int head = base + h;
-                    uint64_t vocab = ctx->head_vocab_sizes[head];
-                    uint64_t offset = ctx->head_offsets[head];
-                    if (vocab == 0 || offset > ctx->table_rows || vocab > ctx->table_rows - offset)
-                        goto batch_out;
-                    uint64_t row = (mixed % vocab) + offset;
-                    const uint8_t *src = (const uint8_t *) ctx->table_iq4nl + (size_t) row * ple_row_bytes;
-                    if (ggml_dequant_row_f32(ctx->table_type, src,
-                                             emb_heads + head * ctx->head_dim,
-                                             (size_t) ctx->head_dim) != 0)
-                        goto batch_out;
-                }
-            }
             batch_ht[bh] = (int) n_miss;
             miss_idx[n_miss++] = t;
         }
     }
 
     if (n_miss > 0) {
-        float *miss_keys = malloc(n_miss * QWEN4_HC_DIM * sizeof(float));
-        float *miss_vals = malloc(n_miss * QWEN4_N_EMBD * sizeof(float));
-        if (!miss_keys || !miss_vals) { free(miss_keys); free(miss_vals); goto batch_out; }
-        if (matmul_any_f32(miss_emb, ctx->ple_key, ctx->ple_key_type, miss_keys,
-                           n_miss, QWEN4_HC_DIM, 2048) != 0 ||
-            matmul_any_f32(miss_emb, ctx->ple_value, ctx->ple_value_type, miss_vals,
-                           n_miss, QWEN4_N_EMBD, 2048) != 0) {
-            free(miss_keys); free(miss_vals);
+        /* Gather & dequantize all `n_miss * n_heads` PLE rows in parallel across 12 threads (`QD = 12` NVMe!) */
+        int gather_fail = 0;
+        const size_t total_heads = n_miss * (size_t) ctx->n_heads;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:gather_fail) if (!omp_in_parallel() && total_heads >= 4u)
+#endif
+        for (size_t mh = 0; mh < total_heads; mh++) {
+            const size_t m = mh / (size_t) ctx->n_heads;
+            const int head = (int)(mh % (size_t) ctx->n_heads);
+            const size_t t = miss_idx[m];
+            const int n = 2 + (head / ctx->heads_per_ngram);
+            uint64_t mixed = (uint64_t) contexts[t][0] * ctx->multipliers[0];
+            for (int j = 1; j < n; j++) mixed ^= (uint64_t) contexts[t][j] * ctx->multipliers[j];
+            uint64_t vocab = ctx->head_vocab_sizes[head];
+            uint64_t offset = ctx->head_offsets[head];
+            if (vocab == 0 || offset > ctx->table_rows || vocab > ctx->table_rows - offset) {
+                gather_fail = 1;
+                continue;
+            }
+            uint64_t row = (mixed % vocab) + offset;
+            const uint8_t *src = (const uint8_t *) ctx->table_iq4nl + (size_t) row * ple_row_bytes;
+            if (ggml_dequant_row_f32(ctx->table_type, src,
+                                     miss_emb + m * 2048u + (size_t) head * (size_t) ctx->head_dim,
+                                     (size_t) ctx->head_dim) != 0) {
+                gather_fail = 1;
+            }
+        }
+        if (gather_fail) goto batch_out;
+
+        float miss_keys_stk[8 * QWEN4_HC_DIM];
+        float miss_vals_stk[8 * QWEN4_N_EMBD];
+        float *miss_keys = n_miss <= 8u ? miss_keys_stk : malloc(n_miss * QWEN4_HC_DIM * sizeof(float));
+        float *miss_vals = n_miss <= 8u ? miss_vals_stk : malloc(n_miss * QWEN4_N_EMBD * sizeof(float));
+        if (!miss_keys || !miss_vals) {
+            if (miss_keys != miss_keys_stk) free(miss_keys);
+            if (miss_vals != miss_vals_stk) free(miss_vals);
+            goto batch_out;
+        }
+        int proj_ok = 0;
+        if (ctx->ple_key_type == GGML_T_Q8_0 && ctx->ple_value_type == GGML_T_Q8_0) {
+            const size_t q8_rb = (2048u / 32u) * 34u;
+            uint8_t emb_q8_stk[8 * (2048u / 32u) * 34u];
+            uint8_t *emb_q8 = n_miss <= 8u ? emb_q8_stk : malloc(n_miss * q8_rb);
+            if (emb_q8) {
+                for (size_t m = 0; m < n_miss; m++) {
+                    q8_0_quant_row(miss_emb + m * 2048u, emb_q8 + m * q8_rb, 2048u);
+                }
+                const uint8_t *b_list[2] = {
+                    (const uint8_t *) ctx->ple_key,
+                    (const uint8_t *) ctx->ple_value,
+                };
+                const size_t n_list[2] = { QWEN4_HC_DIM, QWEN4_N_EMBD };
+                float *c_list[2] = { miss_keys, miss_vals };
+                proj_ok = (matmul_multi_q8_0_prequant_cpu(emb_q8, 2u, b_list, n_list, c_list,
+                                                          n_miss, 2048u) == 0);
+                if (emb_q8 != emb_q8_stk) free(emb_q8);
+            }
+        } else {
+            proj_ok = (matmul_any_f32(miss_emb, ctx->ple_key, ctx->ple_key_type, miss_keys,
+                                      n_miss, QWEN4_HC_DIM, 2048) == 0 &&
+                       matmul_any_f32(miss_emb, ctx->ple_value, ctx->ple_value_type, miss_vals,
+                                      n_miss, QWEN4_N_EMBD, 2048) == 0);
+        }
+        if (!proj_ok) {
+            if (miss_keys != miss_keys_stk) free(miss_keys);
+            if (miss_vals != miss_vals_stk) free(miss_vals);
             goto batch_out;
         }
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_miss >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_miss >= 2)
 #endif
         for (size_t m = 0; m < n_miss; m++) {
             float *mk = miss_keys + m * QWEN4_HC_DIM;
@@ -2194,13 +2248,13 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
                 ctx->engram_hits--; /* already counted when matched in batch_ht */
             }
         }
-        free(miss_keys);
-        free(miss_vals);
+        if (miss_keys != miss_keys_stk) free(miss_keys);
+        if (miss_vals != miss_vals_stk) free(miss_vals);
     }
 
-    /* Compute per-token query norm, gated_value, and conv norm in parallel across all tokens */
+    /* Compute per-token query norm, gated_value, and conv norm */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 8)
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 2)
 #endif
     for (size_t t = 0; t < n_tokens; t++) {
         float q_loc[QWEN4_HC_DIM];
@@ -2220,7 +2274,7 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
                 dot += (double) key_t[s * QWEN4_N_EMBD + d] * (double) q_loc[s * QWEN4_N_EMBD + d];
             float score = (float) (dot / sqrt((double) QWEN4_N_EMBD));
             float gate = sigmoid_f32(copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score));
-            float *stream = gv_t + s * QWEN4_N_EMBD;
+            float *stream = gv_t + (size_t) s * QWEN4_N_EMBD;
             for (int d = 0; d < QWEN4_N_EMBD; d++) stream[d] = val_t[d] * gate;
         }
         memcpy(nm_t, gv_t, QWEN4_HC_DIM * sizeof(float));
@@ -2229,6 +2283,120 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
                              ctx->norm_conv + (size_t) s * QWEN4_N_EMBD,
                              QWEN4_N_EMBD, ctx->rms_eps);
         }
+    }
+
+    if (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 && n_tokens > 2u && n_tokens <= 128u) {
+        if (n_tokens > ctx->verify_cap) {
+            float *nh = realloc(ctx->verify_norm_hist, n_tokens * QWEN4_HC_DIM * sizeof(float));
+            if (!nh) goto batch_out;
+            ctx->verify_norm_hist = nh;
+            ctx->verify_cap = n_tokens;
+        }
+        memcpy(ctx->verify_norm_hist, norm_all, n_tokens * QWEN4_HC_DIM * sizeof(float));
+    }
+
+    /* Fast parallel AVX2 conv1d + residual add + O(1)-shift PLE history (handles all n_snaps!) */
+    if (ctx->conv_kernel == 4 && ctx->owned_conv_t) {
+        int conv_bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:conv_bad) if (!omp_in_parallel())
+#endif
+        for (size_t t = 0; t < n_tokens; t++) {
+            float *tok_streams = streams + t * QWEN4_HC_DIM;
+            const float *gv_t  = gated_all + t * QWEN4_HC_DIM;
+            const float *s_rows[4];
+            for (int k = 0; k < 4; k++) {
+                size_t age = (size_t)(3 - k) * (size_t) ctx->ngram_size;
+                if (t >= age) {
+                    s_rows[k] = norm_all + (t - age) * QWEN4_HC_DIM;
+                } else {
+                    size_t back = age - t;
+                    s_rows[k] = state->ple_conv_history + (QWEN4_PLE_CONV_HISTORY - back) * QWEN4_HC_DIM;
+                }
+            }
+            float co_loc[QWEN4_HC_DIM];
+#if defined(__x86_64__)
+            if (qwen4_x86_get_kernels()->silu_vec) {
+                ple_conv1d_8192_x86(co_loc, s_rows[0], s_rows[1], s_rows[2], s_rows[3],
+                                    ctx->owned_conv_t + 0u * QWEN4_HC_DIM,
+                                    ctx->owned_conv_t + 1u * QWEN4_HC_DIM,
+                                    ctx->owned_conv_t + 2u * QWEN4_HC_DIM,
+                                    ctx->owned_conv_t + 3u * QWEN4_HC_DIM);
+                qwen4_x86_get_kernels()->silu_vec(co_loc, co_loc, QWEN4_HC_DIM);
+            } else
+#endif
+            {
+                for (int c = 0; c < QWEN4_HC_DIM; c++) {
+                    float sum = ctx->owned_conv_t[0u * QWEN4_HC_DIM + c] * s_rows[0][c] +
+                                ctx->owned_conv_t[1u * QWEN4_HC_DIM + c] * s_rows[1][c] +
+                                ctx->owned_conv_t[2u * QWEN4_HC_DIM + c] * s_rows[2][c] +
+                                ctx->owned_conv_t[3u * QWEN4_HC_DIM + c] * s_rows[3][c];
+                    co_loc[c] = silu_f32(sum);
+                }
+            }
+            for (int d = 0; d < QWEN4_HC_DIM; d++) {
+                if (!isfinite(co_loc[d])) { conv_bad = 1; break; }
+                tok_streams[d] += gv_t[d] + co_loc[d];
+            }
+        }
+        if (conv_bad) goto batch_out;
+
+        /* Export any requested snapshots directly from `state->ple_conv_history` + `norm_all` */
+        for (int s = 0; s < n_snaps; s++) {
+            if (!out_snaps[s] || snap_indices[s] < 0 || (size_t) snap_indices[s] >= n_tokens)
+                continue;
+            const size_t cnt_s = (size_t) snap_indices[s] + 1u;
+            if (cnt_s >= QWEN4_PLE_CONV_HISTORY) {
+                memcpy(out_snaps[s]->ple_conv_history,
+                       norm_all + (cnt_s - QWEN4_PLE_CONV_HISTORY) * QWEN4_HC_DIM,
+                       QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM * sizeof(float));
+            } else {
+                const size_t keep_s = QWEN4_PLE_CONV_HISTORY - cnt_s;
+                memcpy(out_snaps[s]->ple_conv_history,
+                       state->ple_conv_history + cnt_s * QWEN4_HC_DIM,
+                       keep_s * QWEN4_HC_DIM * sizeof(float));
+                memcpy(out_snaps[s]->ple_conv_history + keep_s * QWEN4_HC_DIM,
+                       norm_all, cnt_s * QWEN4_HC_DIM * sizeof(float));
+            }
+            int sp_toks[QWEN4_PLE_MAX_NGRAM - 1];
+            memcpy(sp_toks, state->ple_prev_tokens, sizeof(sp_toks));
+            int sp_cnt = state->ple_prev_count;
+            for (size_t ti = 0; ti < cnt_s; ti++) {
+                if (sp_cnt < ctx->ngram_size - 1) {
+                    sp_toks[sp_cnt++] = tokens[ti];
+                } else {
+                    memmove(sp_toks, sp_toks + 1, (size_t)(ctx->ngram_size - 2) * sizeof(int));
+                    sp_toks[ctx->ngram_size - 2] = tokens[ti];
+                }
+            }
+            memcpy(out_snaps[s]->ple_prev_tokens, sp_toks, sizeof(sp_toks));
+            out_snaps[s]->ple_prev_count = sp_cnt;
+        }
+
+        if (n_tokens >= QWEN4_PLE_CONV_HISTORY) {
+            memcpy(state->ple_conv_history,
+                   norm_all + (n_tokens - QWEN4_PLE_CONV_HISTORY) * QWEN4_HC_DIM,
+                   QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM * sizeof(float));
+        } else {
+            const size_t keep = QWEN4_PLE_CONV_HISTORY - n_tokens;
+            memmove(state->ple_conv_history,
+                    state->ple_conv_history + n_tokens * QWEN4_HC_DIM,
+                    keep * QWEN4_HC_DIM * sizeof(float));
+            memcpy(state->ple_conv_history + keep * QWEN4_HC_DIM,
+                   norm_all, n_tokens * QWEN4_HC_DIM * sizeof(float));
+        }
+        for (size_t t = 0; t < n_tokens; t++) {
+            int token = tokens[t];
+            if (state->ple_prev_count < ctx->ngram_size - 1) {
+                state->ple_prev_tokens[state->ple_prev_count++] = token;
+            } else {
+                memmove(state->ple_prev_tokens, state->ple_prev_tokens + 1,
+                        (size_t) (ctx->ngram_size - 2) * sizeof(int));
+                state->ple_prev_tokens[ctx->ngram_size - 2] = token;
+            }
+        }
+        rc = 0;
+        goto batch_out;
     }
 
     for (size_t t = 0; t < n_tokens; t++) {
@@ -2250,17 +2418,6 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
         }
 
         for (int d = 0; d < QWEN4_HC_DIM; d++) tok_streams[d] += gv_t[d] + conv_out[d];
-
-        if (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 && n_tokens > 2u && n_tokens <= 128u) {
-            if (n_tokens > ctx->verify_cap) {
-                float *nh = realloc(ctx->verify_norm_hist, n_tokens * QWEN4_HC_DIM * sizeof(float));
-                if (!nh) goto batch_out;
-                ctx->verify_norm_hist = nh;
-                ctx->verify_cap = n_tokens;
-            }
-            memcpy(ctx->verify_norm_hist + t * QWEN4_HC_DIM,
-                   nm_t, QWEN4_HC_DIM * sizeof(float));
-        }
 
         memmove(state->ple_conv_history,
                 state->ple_conv_history + QWEN4_HC_DIM,
@@ -2289,15 +2446,17 @@ int ple_run_multi_ex(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *con
     rc = 0;
 
 batch_out:
-    free(contexts);
-    free(keys_all);
-    free(vals_all);
-    free(gated_all);
-    free(norm_all);
-    free(miss_idx);
-    free(miss_src);
-    free(miss_emb);
-    free(batch_ht);
+    if (!use_stk) {
+        free(contexts);
+        free(keys_all);
+        free(vals_all);
+        free(gated_all);
+        free(norm_all);
+        free(miss_idx);
+        free(miss_src);
+        free(miss_emb);
+        free(batch_ht);
+    }
     return rc;
 }
 
@@ -2349,22 +2508,28 @@ int ple_run_tree2_ex(ple_ctx *ctx, const int tokens[3], void *conv_state,
     return 0;
 }
 
-int ple_fast_forward(const ple_ctx *ctx, void *conv_state,
-                     const int *tokens_after_t0, size_t count) {
+static int ple_fast_forward_from(const ple_ctx *ctx, void *conv_state,
+                                 const int *tokens, size_t start_step, size_t count) {
     if (!ctx || !conv_state) return -1;
     if (!ctx->enabled || count == 0) return 0;
-    if (!tokens_after_t0 || !ctx->verify_norm_hist || count + 1u > ctx->verify_cap) return -1;
+    if (!tokens || !ctx->verify_norm_hist || start_step + count > ctx->verify_cap) return -1;
 
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) conv_state;
-    for (size_t i = 0; i < count; i++) {
-        const float *norm_row = ctx->verify_norm_hist + (1u + i) * QWEN4_HC_DIM;
+    const float *src_rows = ctx->verify_norm_hist + start_step * QWEN4_HC_DIM;
+    if (count >= QWEN4_PLE_CONV_HISTORY) {
+        memcpy(state->ple_conv_history,
+               src_rows + (count - QWEN4_PLE_CONV_HISTORY) * QWEN4_HC_DIM,
+               QWEN4_PLE_CONV_HISTORY * QWEN4_HC_DIM * sizeof(float));
+    } else {
+        const size_t keep = QWEN4_PLE_CONV_HISTORY - count;
         memmove(state->ple_conv_history,
-                state->ple_conv_history + QWEN4_HC_DIM,
-                (QWEN4_PLE_CONV_HISTORY - 1) * QWEN4_HC_DIM * sizeof(float));
-        memcpy(state->ple_conv_history + (QWEN4_PLE_CONV_HISTORY - 1) * QWEN4_HC_DIM,
-               norm_row, QWEN4_HC_DIM * sizeof(float));
-
-        int token = tokens_after_t0[i];
+                state->ple_conv_history + count * QWEN4_HC_DIM,
+                keep * QWEN4_HC_DIM * sizeof(float));
+        memcpy(state->ple_conv_history + keep * QWEN4_HC_DIM,
+               src_rows, count * QWEN4_HC_DIM * sizeof(float));
+    }
+    for (size_t i = 0; i < count; i++) {
+        int token = tokens[i];
         if (state->ple_prev_count < ctx->ngram_size - 1) {
             state->ple_prev_tokens[state->ple_prev_count++] = token;
         } else {
@@ -2374,6 +2539,11 @@ int ple_fast_forward(const ple_ctx *ctx, void *conv_state,
         }
     }
     return 0;
+}
+
+int ple_fast_forward(const ple_ctx *ctx, void *conv_state,
+                     const int *tokens_after_t0, size_t count) {
+    return ple_fast_forward_from(ctx, conv_state, tokens_after_t0, 1u, count);
 }
 
 int ple_run(ple_ctx *ctx, const int *tokens, size_t n_tokens, void *conv_state, float *streams) {
@@ -2388,6 +2558,7 @@ void ple_cleanup(ple_ctx *ctx) {
     }
     free(ctx->engram_cache);
     free(ctx->verify_norm_hist);
+    free(ctx->owned_conv_t);
     memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -3867,7 +4038,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         }
     }
 
-    if (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 && seq_len > 2 && seq_len <= 128) {
+    if (need_verify_conv) {
         size_t need = (size_t) seq_len;
         if (need > ctx->verify_cap) {
             float *vq = realloc(ctx->verify_qkv,   need * QWEN4_SSM_CONV_CHANNELS * sizeof(float));
@@ -3922,16 +4093,16 @@ int ssm_run_tree2_ex(ssm_ctx *ctx, const float *input, float *output, void *stat
     return ssm_run_impl(ctx, input, output, state_cache, 3, 1, 1, &s0, &out_snap0);
 }
 
-int ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count) {
-    if (!ctx || !state_cache || count < 0) return -1;
+static int ssm_fast_forward_from(const ssm_ctx *ctx, void *state_cache, int start_step, int count) {
+    if (!ctx || !state_cache || start_step < 0 || count < 0) return -1;
     if (count == 0) return 0;
     if (!ctx->verify_qkv || !ctx->verify_conv || !ctx->verify_gates || !ctx->verify_betas ||
-        (size_t) (count + 1) > ctx->verify_len) {
+        (size_t) (start_step + count) > ctx->verify_len) {
         return -1;
     }
 
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) state_cache;
-    for (int step = 1; step <= count; step++) {
+    for (int step = start_step; step < start_step + count; step++) {
         const float *qkv = ctx->verify_qkv + (size_t) step * QWEN4_SSM_CONV_CHANNELS;
         memmove(state->conv_history,
                 state->conv_history + QWEN4_SSM_CONV_CHANNELS,
@@ -3948,72 +4119,90 @@ int ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count) {
     }
     const float *src_base = state->slabs[old_slab];
     float *dst_base       = state->slabs[dst_slab];
+    const int stream_ff   = (dst_base != src_base);
 
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
 #endif
-    for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
-        int kh = h % QWEN4_SSM_K_HEADS;
-        const float *m_src = src_base + (size_t) h * head_elems;
-        float *m_dst       = dst_base + (size_t) h * head_elems;
-        for (int j = 0; j < QWEN4_SSM_STATE_DIM; j++) {
-            const size_t r_off = (size_t) j * QWEN4_SSM_STATE_DIM;
-            float *dst_row = m_dst + r_off;
-            for (int step = 1; step <= count; step++) {
-                const float *src_row = (step == 1) ? (m_src + r_off) : dst_row;
-                const float *conv_t = ctx->verify_conv + (size_t) step * QWEN4_SSM_CONV_CHANNELS;
-                const float gate_ht = ctx->verify_gates[(size_t) step * QWEN4_SSM_V_HEADS + h];
-                const float beta_ht = ctx->verify_betas[(size_t) step * QWEN4_SSM_V_HEADS + h];
-                const float *k = conv_t + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
-                const float vj = conv_t[(2 * QWEN4_SSM_K_HEADS + h) * QWEN4_SSM_STATE_DIM + j];
+    {
+#ifdef _OPENMP
+        int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+        int tid = 0, nth = 1;
+#endif
+        size_t t_beg = 0, t_end = (size_t) QWEN4_SSM_V_HEADS * 4u;
+        qwen4_omp_range((size_t) QWEN4_SSM_V_HEADS * 4u, tid, nth, &t_beg, &t_end);
+        for (size_t tile = t_beg; tile < t_end; tile++) {
+            int h  = (int)(tile / 4u);
+            int kh = h % QWEN4_SSM_K_HEADS;
+            int j0 = (int)(tile % 4u) * 32;
+            const float *m_src = src_base + (size_t) h * head_elems;
+            float *m_dst       = dst_base + (size_t) h * head_elems;
+            for (int j = j0; j < j0 + 32; j++) {
+                const size_t r_off = (size_t) j * QWEN4_SSM_STATE_DIM;
+                float *dst_row = m_dst + r_off;
+                float row_l1[QWEN4_SSM_STATE_DIM] __attribute__((aligned(32)));
+                for (int step = start_step; step < start_step + count; step++) {
+                    const float *src_row = (step == start_step) ? (m_src + r_off) : row_l1;
+                    const float *conv_t = ctx->verify_conv + (size_t) step * QWEN4_SSM_CONV_CHANNELS;
+                    const float gate_ht = ctx->verify_gates[(size_t) step * QWEN4_SSM_V_HEADS + h];
+                    const float beta_ht = ctx->verify_betas[(size_t) step * QWEN4_SSM_V_HEADS + h];
+                    const float *k = conv_t + (QWEN4_SSM_K_HEADS + kh) * QWEN4_SSM_STATE_DIM;
+                    const float vj = conv_t[(2 * QWEN4_SSM_K_HEADS + h) * QWEN4_SSM_STATE_DIM + j];
 #ifdef __ARM_FEATURE_SVE
-                float dot = gdn_scale_dot_cow_128(dst_row, src_row, k, gate_ht);
-                float delta = (vj - dot) * beta_ht;
-                if (svcntb() == 16) {
-                    const svbool_t pg = svptrue_b32();
-                    for (int i = 0; i < QWEN4_SSM_STATE_DIM; i += 16) {
-                        svst1_f32(pg, dst_row + i +  0, svmla_n_f32_x(pg, svld1_f32(pg, dst_row + i +  0), svld1_f32(pg, k + i +  0), delta));
-                        svst1_f32(pg, dst_row + i +  4, svmla_n_f32_x(pg, svld1_f32(pg, dst_row + i +  4), svld1_f32(pg, k + i +  4), delta));
-                        svst1_f32(pg, dst_row + i +  8, svmla_n_f32_x(pg, svld1_f32(pg, dst_row + i +  8), svld1_f32(pg, k + i +  8), delta));
-                        svst1_f32(pg, dst_row + i + 12, svmla_n_f32_x(pg, svld1_f32(pg, dst_row + i + 12), svld1_f32(pg, k + i + 12), delta));
-                    }
-                } else {
-                    for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) dst_row[i] += delta * k[i];
-                }
-#elif defined(__x86_64__)
-                if (qwen4_x86_get_kernels()->has_avx2) {
-                    float dot = gdn_scale_dot_cow_x86(dst_row, src_row, k, gate_ht);
+                    float dot = gdn_scale_dot_cow_128(row_l1, src_row, k, gate_ht);
                     float delta = (vj - dot) * beta_ht;
-                    gdn_mad_only_x86(dst_row, k, delta);
-                } else {
+                    for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) row_l1[i] += delta * k[i];
+#elif defined(__x86_64__)
+                    if (qwen4_x86_get_kernels()->has_avx2) {
+                        float dot = gdn_scale_dot_cow_x86(row_l1, src_row, k, gate_ht);
+                        float delta = (vj - dot) * beta_ht;
+                        gdn_mad_only_x86(row_l1, k, delta);
+                    } else {
+                        float dot = 0.0f;
+                        for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) {
+                            float v = src_row[i] * gate_ht;
+                            row_l1[i] = v;
+                            dot += v * k[i];
+                        }
+                        float delta = (vj - dot) * beta_ht;
+                        for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) row_l1[i] += delta * k[i];
+                    }
+#else
                     float dot = 0.0f;
                     for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) {
                         float v = src_row[i] * gate_ht;
-                        dst_row[i] = v;
+                        row_l1[i] = v;
                         dot += v * k[i];
                     }
                     float delta = (vj - dot) * beta_ht;
-                    for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) dst_row[i] += delta * k[i];
-                }
-#else
-                float dot = 0.0f;
-                for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) {
-                    float v = src_row[i] * gate_ht;
-                    dst_row[i] = v;
-                    dot += v * k[i];
-                }
-                float delta = (vj - dot) * beta_ht;
-                for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) dst_row[i] += delta * k[i];
+                    for (int i = 0; i < QWEN4_SSM_STATE_DIM; i++) row_l1[i] += delta * k[i];
 #endif
+                }
+#if defined(__x86_64__)
+                if (stream_ff && qwen4_x86_get_kernels()->has_avx2 && (((uintptr_t) dst_row & 31u) == 0)) {
+                    gdn_stream128_x86(dst_row, row_l1);
+                } else
+#endif
+                {
+                    memcpy(dst_row, row_l1, QWEN4_SSM_STATE_DIM * sizeof(float));
+                }
             }
         }
+#if defined(__x86_64__)
+        if (stream_ff && qwen4_x86_get_kernels()->has_avx2) _mm_sfence();
+#endif
     }
     if (dst_slab != old_slab) {
         ssm_cow_release_slab(state, old_slab);
         state->active_slab = dst_slab;
     }
     return 0;
+}
+
+int ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count) {
+    return ssm_fast_forward_from(ctx, state_cache, 1, count);
 }
 
 int ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
