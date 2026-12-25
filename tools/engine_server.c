@@ -3305,10 +3305,13 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
     struct stat st_raw;
     if (stat(raw_path, &st_raw) != 0 || !S_ISREG(st_raw.st_mode)) return 0;
 
-    const int inject_speed_html = (strcmp(rel, "index.html") == 0);
-    const int patch_sw_version  = (strcmp(rel, "service-worker.js") == 0);
+    const int inject_speed_html  = (strcmp(rel, "index.html") == 0);
+    const int patch_sw_version   = (strcmp(rel, "service-worker.js") == 0);
+    const int custom_fav_light   = (strcmp(rel, "favicon.svg") == 0);
+    const int custom_fav_dark    = (strcmp(rel, "favicon-dark.svg") == 0);
+    const int is_dynamic_asset   = (inject_speed_html || patch_sw_version || custom_fav_light || custom_fav_dark);
     const char *enc_hdr = find_header_ci(hdr_buf, hdr_len, "Accept-Encoding");
-    const int allow_gzip = (!inject_speed_html && !patch_sw_version && header_line_contains(enc_hdr, "gzip"));
+    const int allow_gzip = (!is_dynamic_asset && header_line_contains(enc_hdr, "gzip"));
     int use_gz = 0;
     struct stat st_send = st_raw;
     const char *send_path = raw_path;
@@ -3327,7 +3330,7 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
     snprintf(etag, sizeof(etag), "W/\"%lx-%lx%s%s\"",
              (unsigned long) st_raw.st_mtime, (unsigned long) st_raw.st_size,
              use_gz ? "-gz" : "",
-             (inject_speed_html || patch_sw_version) ? "-sp1" : "");
+             is_dynamic_asset ? "-q4logo1" : "");
 
     const char *inm = find_header_ci(hdr_buf, hdr_len, "If-None-Match");
     const int immutable = (strncmp(rel, "_app/immutable/", 15) == 0);
@@ -3347,11 +3350,52 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
         return 1;
     }
 
+    /* Serve light/dark-aware Faceted Tensor Q-Core SVG favicons directly from memory
+     * while leaving on-disk `webui/` untouched (`make check-webui` SHA-256s stay intact!). */
+    if (custom_fav_light || custom_fav_dark) {
+        static const char k_fav_light_svg[] =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512\" height=\"512\" viewBox=\"0 0 64 64\" fill=\"none\">"
+            "<style>"
+            ".c{fill:#4F46E5}.p{fill:#141417}.w{fill:#3F3F46}.r{fill:#0284C7}"
+            "@media(prefers-color-scheme:dark){.c{fill:#818CF8}.p{fill:#F4F4F5}.w{fill:#A1A1AA}.r{fill:#38BDF8}}"
+            "</style>"
+            "<path class=\"c\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M32 5.6L55.2 19L32 32.4L8.8 19ZM32 14L42.4 20L32 26L21.6 20Z\"/>"
+            "<path class=\"p\" d=\"M7.2 22.8L29.8 35.8V58.6L7.2 45.6Z\"/>"
+            "<path class=\"w\" d=\"M34.2 35.8L56.8 22.8V34.8L34.2 47.8Z\"/>"
+            "<path class=\"r\" d=\"M36.5 51L45.5 45.8L59.5 53.9L50.5 59.1Z\"/>"
+            "</svg>\n";
+        static const char k_fav_dark_svg[] =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512\" height=\"512\" viewBox=\"0 0 64 64\" fill=\"none\">"
+            "<path fill=\"#818CF8\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M32 5.6L55.2 19L32 32.4L8.8 19ZM32 14L42.4 20L32 26L21.6 20Z\"/>"
+            "<path fill=\"#F4F4F5\" d=\"M7.2 22.8L29.8 35.8V58.6L7.2 45.6Z\"/>"
+            "<path fill=\"#A1A1AA\" d=\"M34.2 35.8L56.8 22.8V34.8L34.2 47.8Z\"/>"
+            "<path fill=\"#38BDF8\" d=\"M36.5 51L45.5 45.8L59.5 53.9L50.5 59.1Z\"/>"
+            "</svg>\n";
+        const char *svg_body = custom_fav_dark ? k_fav_dark_svg : k_fav_light_svg;
+        const size_t svg_len = strlen(svg_body);
+        jbuf hdr;
+        jbuf_init(&hdr);
+        jbuf_printf(&hdr,
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: image/svg+xml\r\n"
+                    "Content-Length: %zu\r\n"
+                    "ETag: %s\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n\r\n",
+                    svg_len, etag);
+        if (hdr.data && send_all(client_fd, hdr.data, hdr.len) == 0 && !is_head) {
+            (void) send_all(client_fd, svg_body, svg_len);
+        }
+        jbuf_free(&hdr);
+        return 1;
+    }
+
     int fd = open(send_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
 
-    /* For `index.html` and `service-worker.js`, serve the in-memory speed-profile bootstrap
-     * without modifying the SHA-256-verified files on disk (`make check-webui` stays intact!). */
+    /* For `index.html` and `service-worker.js`, serve the in-memory speed-profile + Qwen4 SVG brand
+     * bootstrap without modifying the SHA-256-verified files on disk (`make check-webui` stays intact!). */
     if ((inject_speed_html || patch_sw_version) && st_send.st_size > 0 && st_send.st_size < (1 << 20)) {
         size_t fsz = (size_t) st_send.st_size;
         char *raw = malloc(fsz + 1u);
@@ -3369,7 +3413,13 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                 jbuf dyn;
                 jbuf_init(&dyn);
                 if (inject_speed_html) {
-                    static const char k_speed_boot[] =
+                    static const char k_speed_and_logo_boot[] =
+                        "<style>"
+                        ":root{--q4-crown:#4F46E5;--q4-pillar:#141417;--q4-wing:#3F3F46;--q4-ray:#0284C7}"
+                        "@media(prefers-color-scheme:dark){:root:not(.light){--q4-crown:#818CF8;--q4-pillar:#F4F4F5;--q4-wing:#A1A1AA;--q4-ray:#38BDF8}}"
+                        ":root.dark,html.dark,.dark{--q4-crown:#818CF8;--q4-pillar:#F4F4F5;--q4-wing:#A1A1AA;--q4-ray:#38BDF8}"
+                        "div.svelte-1jwuteh>svg[viewBox=\"0 0 600 600\"]{visibility:hidden}"
+                        "</style>"
                         "<script>try{"
                         "const V='sigma-speed-v1';"
                         "if(localStorage.getItem('LlamaUi.speedProfile')!==V){"
@@ -3384,13 +3434,35 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                         "if(!localStorage.getItem('LlamaUi.reasoningEffortDefault'))"
                         "localStorage.setItem('LlamaUi.reasoningEffortDefault','low');"
                         "localStorage.setItem('LlamaUi.speedProfile',V);}"
+                        "const QPATHS='<path fill=\"var(--q4-crown)\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M32 5.6L55.2 19L32 32.4L8.8 19ZM32 14L42.4 20L32 26L21.6 20Z\"/>'"
+                        "+'<path fill=\"var(--q4-pillar)\" d=\"M7.2 22.8L29.8 35.8V58.6L7.2 45.6Z\"/>'"
+                        "+'<path fill=\"var(--q4-wing)\" d=\"M34.2 35.8L56.8 22.8V34.8L34.2 47.8Z\"/>'"
+                        "+'<path fill=\"var(--q4-ray)\" d=\"M36.5 51L45.5 45.8L59.5 53.9L50.5 59.1Z\"/>';"
+                        "const swapLogos=()=>{"
+                        "document.querySelectorAll('svg[viewBox=\"0 0 600 600\"]').forEach(svg=>{"
+                        "svg.setAttribute('viewBox','0 0 64 64');"
+                        "svg.removeAttribute('width');svg.removeAttribute('height');"
+                        "svg.setAttribute('data-q4-logo','1');"
+                        "svg.innerHTML=QPATHS;"
+                        "});};"
+                        "new MutationObserver(swapLogos).observe(document.documentElement,{childList:true,subtree:true});"
+                        "addEventListener('DOMContentLoaded',swapLogos);"
                         "if('serviceWorker'in navigator)navigator.serviceWorker.getRegistrations()"
                         ".then(rs=>rs.forEach(r=>r.update())).catch(()=>{});"
                         "}catch{}</script>";
-                    const char *hclose = strstr(raw, "</head>");
+                    /* Strip legacy raster 48x48 `.ico` link so browsers always use vector `favicon.svg`! */
+                    const char *ico_tag = "<link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\" />";
+                    const char *ico_pos = strstr(raw, ico_tag);
+                    const char *hclose  = strstr(raw, "</head>");
                     if (hclose) {
-                        jbuf_append_mem(&dyn, raw, (size_t)(hclose - raw));
-                        jbuf_append_str(&dyn, k_speed_boot);
+                        if (ico_pos && ico_pos < hclose) {
+                            jbuf_append_mem(&dyn, raw, (size_t)(ico_pos - raw));
+                            const char *after_ico = ico_pos + strlen(ico_tag);
+                            jbuf_append_mem(&dyn, after_ico, (size_t)(hclose - after_ico));
+                        } else {
+                            jbuf_append_mem(&dyn, raw, (size_t)(hclose - raw));
+                        }
+                        jbuf_append_str(&dyn, k_speed_and_logo_boot);
                         jbuf_append_mem(&dyn, hclose, fsz - (size_t)(hclose - raw));
                     } else {
                         jbuf_append_mem(&dyn, raw, fsz);
@@ -3399,7 +3471,7 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                     const char *ver = strstr(raw, "version:`1797870910493`");
                     if (ver) {
                         jbuf_append_mem(&dyn, raw, (size_t)(ver - raw));
-                        jbuf_append_str(&dyn, "version:`1797870910495`");
+                        jbuf_append_str(&dyn, "version:`1797870910496`");
                         size_t rest_off = (size_t)(ver - raw) + strlen("version:`1797870910493`");
                         jbuf_append_mem(&dyn, raw + rest_off, fsz - rest_off);
                     } else {
