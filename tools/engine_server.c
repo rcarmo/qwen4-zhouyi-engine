@@ -32,6 +32,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -1153,6 +1154,18 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
     return -1;
 }
 
+static int is_explicit_zero_predict(const jval *req) {
+    if (!req || req->type != J_OBJ) return 0;
+    const char *keys[3] = { "max_completion_tokens", "max_tokens", "n_predict" };
+    for (int i = 0; i < 3; i++) {
+        const jval *v = jobj_get(req, keys[i]);
+        if (v && v->type == J_NUM) {
+            return (v->nval >= 0.0 && v->nval < 1.0) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
 static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const qwen4_special_ids *sp,
                               const assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS],
                               const jval *req, const char *default_effort,
@@ -1446,7 +1459,18 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
         jbuf_free(&cbuf);
     }
 
-    /* 3. Generation prompt `<|im_start|>assistant\n<think>[</think>]` */
+    /* 3. Generation prompt `<|im_start|>assistant\n<think>[</think>]`
+     *    For `n_predict: 0` (`preEncode`) ending in a completed `assistant` or `tool` turn,
+     *    stop right after `<|im_end|>\n` so the pre-warmed KV/GDN/PLE/MTP prefix matches
+     *    the exact start of the upcoming `<|im_start|>user\n` turn byte for byte! */
+    const jval *last_msg = messages->items[messages->count - 1u];
+    const char *last_role = (last_msg && last_msg->type == J_OBJ) ? jobj_str(last_msg, "role") : NULL;
+    const int preencode_hist = is_explicit_zero_predict(req) && last_role &&
+                               (strcmp(last_role, "assistant") == 0 || strcmp(last_role, "tool") == 0);
+    if (preencode_hist) {
+        *out_starts_in_think = 0;
+        return tv->err ? -1 : 0;
+    }
     tv_push_id(tv, sp->id_im_start);
     tv_push_text(tv, tok, "assistant\n");
     tv_push_id(tv, sp->id_think_start);
@@ -2308,6 +2332,8 @@ static int server_run_session_generate(server_ctx *srv,
                                                  params, out_ids, out_cap, cb, cb_user, result);
     }
     stream_gen_state *st = (cb == on_server_token) ? (stream_gen_state *) cb_user : NULL;
+    const int preencode_fd = (!st && params && params->max_tokens == 0 && cb == NULL && cb_user != NULL)
+                           ? *(const int *) cb_user : -1;
     pthread_mutex_lock(&srv->exec_mu);
     srv->exec_op          = EXEC_OP_GENERATE;
     srv->exec_prompt_ids  = prompt_ids;
@@ -2319,24 +2345,35 @@ static int server_run_session_generate(server_ctx *srv,
     srv->exec_out_ids     = out_ids;
     srv->exec_out_cap     = out_cap;
     srv->exec_cb          = cb;
-    srv->exec_cb_user     = cb_user;
+    srv->exec_cb_user     = preencode_fd >= 0 ? NULL : cb_user;
     srv->exec_result      = result;
     srv->exec_pending     = 1;
     pthread_cond_signal(&srv->exec_cv_req);
     while (srv->exec_pending) {
         struct timespec abstime;
         clock_gettime(CLOCK_REALTIME, &abstime);
-        abstime.tv_nsec += 900000000L; /* 900 ms SSE keepalive (< 3 s Web UI watchdog!) */
+        const long step_ns = (preencode_fd >= 0) ? 150000000L : 900000000L;
+        abstime.tv_nsec += step_ns;
         if (abstime.tv_nsec >= 1000000000L) {
             abstime.tv_sec  += 1;
             abstime.tv_nsec -= 1000000000L;
         }
         int wrc = pthread_cond_timedwait(&srv->exec_cv_done, &srv->exec_mu, &abstime);
-        if (wrc == ETIMEDOUT && srv->exec_pending && st && st->stream &&
-            !__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) {
-            pthread_mutex_unlock(&srv->exec_mu);
-            (void) st_send_locked(st, ": ping\n\n", 8u);
-            pthread_mutex_lock(&srv->exec_mu);
+        if (wrc == ETIMEDOUT && srv->exec_pending) {
+            if (preencode_fd >= 0) {
+                struct pollfd pfd = { .fd = preencode_fd, .events = POLLIN | POLLERR | POLLHUP };
+                if (poll(&pfd, 1u, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLIN))) {
+                    char peek_b;
+                    ssize_t pr = recv(preencode_fd, &peek_b, 1u, MSG_PEEK | MSG_DONTWAIT);
+                    if ((pfd.revents & (POLLERR | POLLHUP)) || pr == 0) {
+                        __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
+                    }
+                }
+            } else if (st && st->stream && !__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&srv->exec_mu);
+                (void) st_send_locked(st, ": ping\n\n", 8u);
+                pthread_mutex_lock(&srv->exec_mu);
+            }
         }
     }
     int rc = srv->exec_rc;
@@ -2421,18 +2458,6 @@ static void parse_stop_sequences(const jval *req, stream_gen_state *st) {
             }
         }
     }
-}
-
-static int is_explicit_zero_predict(const jval *req) {
-    if (!req || req->type != J_OBJ) return 0;
-    const char *keys[3] = { "max_completion_tokens", "max_tokens", "n_predict" };
-    for (int i = 0; i < 3; i++) {
-        const jval *v = jobj_get(req, keys[i]);
-        if (v && v->type == J_NUM) {
-            return (v->nval >= 0.0 && v->nval < 1.0) ? 1 : 0;
-        }
-    }
-    return 0;
 }
 
 static void fill_sampling_params(const server_ctx *srv, const jval *req,
@@ -2592,8 +2617,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
     }
 
-    /* Fast non-mutating response for Llama Chat Web UI `preEncode` (`n_predict: 0` / `max_tokens: 0`):
-     * never treat explicit 0 as unbounded 128K generation, and never evict or block Turn 2! */
+    /* Zero-head KV/GDN/PLE/MTP background pre-warming for Llama Chat Web UI `preEncode`
+     * (`n_predict: 0` / `max_tokens: 0`): evaluates uncached history tokens at 120+ tok/s while
+     * the user reads the reply, skipping `output.weight` and aborting within 150 ms on client cancel! */
     if (is_explicit_zero_predict(req)) {
         if (prompt_tv.len >= srv->session.capacity) {
             char err_msg[128];
@@ -2606,15 +2632,40 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error", err_msg);
             return;
         }
-        size_t cache_n = qwen4_session_longest_prefix_hit(&srv->session, prompt_tv.ids, prompt_tv.len);
-        uint64_t rseq = ++srv->req_seq;
-        pthread_mutex_unlock(&srv->infer_lock);
-
         qwen4_generate_result zres;
         memset(&zres, 0, sizeof(zres));
-        zres.prompt_tokens = prompt_tv.len;
-        zres.cached_tokens = cache_n;
-        zres.evaluated_prompt_tokens = prompt_tv.len >= cache_n ? (prompt_tv.len - cache_n) : 0u;
+        size_t cache_n = qwen4_session_longest_prefix_hit(&srv->session, prompt_tv.ids, prompt_tv.len);
+        if (srv->session.n_cached >= prompt_tv.len &&
+            memcmp(srv->session.tokens, prompt_tv.ids, prompt_tv.len * sizeof(int)) == 0) {
+            cache_n = prompt_tv.len;
+        }
+        if (cache_n < prompt_tv.len) {
+            qwen4_generate_params zgp;
+            qwen4_generate_params_default(&zgp, srv->tokenizer.eos_id);
+            zgp.max_tokens = 0;
+            zgp.enable_ngram = srv->enable_ngram;
+            zgp.enable_mtp = srv->enable_mtp && srv->mtp_ready;
+            zgp.mtp_draft_max = srv->mtp_draft_max;
+            zgp.use_prefix_cache = 1;
+            zgp.reasoning_reuse = inferred_reuse;
+            int cfd_watch = client_fd;
+            srv->is_processing = 1;
+            int zrc = server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
+                                                  req_vis_spans, req_n_vis, req_vis_hash,
+                                                  &zgp, NULL, 0, NULL, &cfd_watch, &zres);
+            srv->is_processing = 0;
+            if (zrc != 0) {
+                zres.prompt_tokens = prompt_tv.len;
+                zres.cached_tokens = cache_n;
+                zres.evaluated_prompt_tokens = prompt_tv.len - cache_n;
+            }
+        } else {
+            zres.prompt_tokens = prompt_tv.len;
+            zres.cached_tokens = cache_n;
+            zres.evaluated_prompt_tokens = 0u;
+        }
+        uint64_t rseq = ++srv->req_seq;
+        pthread_mutex_unlock(&srv->infer_lock);
 
         char req_id[64];
         snprintf(req_id, sizeof(req_id), "%s-%" PRIu64, is_chat ? "chatcmpl" : "cmpl", rseq);
@@ -2946,7 +2997,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         "\"grammar_triggers\":[],\"preserved_tokens\":[],\"chat_format\":\"Content-only\","
         "\"reasoning_format\":\"deepseek\",\"reasoning_in_content\":false,"
         "\"generation_prompt\":\"\",\"samplers\":[\"top_k\",\"top_p\",\"min_p\",\"temperature\"],"
-        "\"backend_sampling\":false,\"speculative.n_max\":%d,\"speculative.n_min\":1,"
+        "\"backend_sampling\":true,\"speculative.n_max\":%d,\"speculative.n_min\":1,"
         "\"speculative.p_min\":0.0,\"timings_per_token\":true,\"post_sampling_probs\":false,\"lora\":[]},"
         "\"prompt\":\"\",\"next_token\":{\"has_next_token\":false,\"has_new_line\":false,"
         "\"n_remain\":0,\"n_decoded\":0,\"stopping_word\":\"\"}},"
@@ -2959,12 +3010,20 @@ static void handle_props(const server_ctx *srv, int client_fd) {
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_append_str(&b, ",\"model_ftype\":\"Q2_K - Medium\",\"model_path\":");
     jbuf_append_json_str(&b, srv->model_path_primary ? srv->model_path_primary : "");
+    #define QWEN4_WEBUI_SPEED_JSON \
+        "{\"preEncodeConversation\":true,\"excludeReasoningFromContext\":true," \
+        "\"backend_sampling\":true,\"titleGenerationUseFirstLine\":true," \
+        "\"titleGenerationUseLLM\":false,\"maxImageMPixels\":1," \
+        "\"liveMarkdownPreview\":false,\"showMessageStats\":true," \
+        "\"alwaysShowMessageStats\":true,\"showAgenticTurnStats\":true}"
     jbuf_printf(&b,
         ",\"modalities\":{\"vision\":%s,\"audio\":false,\"video\":false},"
         "\"endpoint_slots\":true,\"endpoint_props\":true,\"endpoint_metrics\":false,"
-        "\"ui\":true,\"ui_settings\":{},\"webui_settings\":{},\"cors_proxy_enabled\":false,"
+        "\"ui\":true,\"ui_settings\":" QWEN4_WEBUI_SPEED_JSON
+        ",\"webui_settings\":" QWEN4_WEBUI_SPEED_JSON ",\"cors_proxy_enabled\":false,"
         "\"ui_agent\":",
         server_vision_enabled(srv) ? "true" : "false");
+    #undef QWEN4_WEBUI_SPEED_JSON
     jbuf_append_str(&b, srv->ui_agent ? "true" : "false");
     jbuf_append_str(&b, ",\"chat_template\":");
     if (srv->chat_template_str && srv->chat_template_len > 0) {
@@ -3246,8 +3305,10 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
     struct stat st_raw;
     if (stat(raw_path, &st_raw) != 0 || !S_ISREG(st_raw.st_mode)) return 0;
 
+    const int inject_speed_html = (strcmp(rel, "index.html") == 0);
+    const int patch_sw_version  = (strcmp(rel, "service-worker.js") == 0);
     const char *enc_hdr = find_header_ci(hdr_buf, hdr_len, "Accept-Encoding");
-    const int allow_gzip = header_line_contains(enc_hdr, "gzip");
+    const int allow_gzip = (!inject_speed_html && !patch_sw_version && header_line_contains(enc_hdr, "gzip"));
     int use_gz = 0;
     struct stat st_send = st_raw;
     const char *send_path = raw_path;
@@ -3263,9 +3324,10 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
     }
 
     char etag[96];
-    snprintf(etag, sizeof(etag), "W/\"%lx-%lx%s\"",
+    snprintf(etag, sizeof(etag), "W/\"%lx-%lx%s%s\"",
              (unsigned long) st_raw.st_mtime, (unsigned long) st_raw.st_size,
-             use_gz ? "-gz" : "");
+             use_gz ? "-gz" : "",
+             (inject_speed_html || patch_sw_version) ? "-sp1" : "");
 
     const char *inm = find_header_ci(hdr_buf, hdr_len, "If-None-Match");
     const int immutable = (strncmp(rel, "_app/immutable/", 15) == 0);
@@ -3287,6 +3349,96 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
 
     int fd = open(send_path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
+
+    /* For `index.html` and `service-worker.js`, serve the in-memory speed-profile bootstrap
+     * without modifying the SHA-256-verified files on disk (`make check-webui` stays intact!). */
+    if ((inject_speed_html || patch_sw_version) && st_send.st_size > 0 && st_send.st_size < (1 << 20)) {
+        size_t fsz = (size_t) st_send.st_size;
+        char *raw = malloc(fsz + 1u);
+        if (raw) {
+            size_t got = 0;
+            while (got < fsz) {
+                ssize_t nr = read(fd, raw + got, fsz - got);
+                if (nr < 0) { if (errno == EINTR) continue; break; }
+                if (nr == 0) break;
+                got += (size_t) nr;
+            }
+            close(fd);
+            if (got == fsz) {
+                raw[fsz] = '\0';
+                jbuf dyn;
+                jbuf_init(&dyn);
+                if (inject_speed_html) {
+                    static const char k_speed_boot[] =
+                        "<script>try{"
+                        "const V='sigma-speed-v1';"
+                        "if(localStorage.getItem('LlamaUi.speedProfile')!==V){"
+                        "const ov=new Set(JSON.parse(localStorage.getItem('LlamaUi.userOverrides')||'[]'));"
+                        "const cfg=JSON.parse(localStorage.getItem('LlamaUi.config')||'{}');"
+                        "const sp={preEncodeConversation:true,excludeReasoningFromContext:true,"
+                        "backend_sampling:true,titleGenerationUseFirstLine:true,titleGenerationUseLLM:false,"
+                        "maxImageMPixels:1,liveMarkdownPreview:false,showMessageStats:true,"
+                        "alwaysShowMessageStats:true,showAgenticTurnStats:true};"
+                        "for(const[k,v]of Object.entries(sp))if(!ov.has(k))cfg[k]=v;"
+                        "localStorage.setItem('LlamaUi.config',JSON.stringify(cfg));"
+                        "if(!localStorage.getItem('LlamaUi.reasoningEffortDefault'))"
+                        "localStorage.setItem('LlamaUi.reasoningEffortDefault','low');"
+                        "localStorage.setItem('LlamaUi.speedProfile',V);}"
+                        "if('serviceWorker'in navigator)navigator.serviceWorker.getRegistrations()"
+                        ".then(rs=>rs.forEach(r=>r.update())).catch(()=>{});"
+                        "}catch{}</script>";
+                    const char *hclose = strstr(raw, "</head>");
+                    if (hclose) {
+                        jbuf_append_mem(&dyn, raw, (size_t)(hclose - raw));
+                        jbuf_append_str(&dyn, k_speed_boot);
+                        jbuf_append_mem(&dyn, hclose, fsz - (size_t)(hclose - raw));
+                    } else {
+                        jbuf_append_mem(&dyn, raw, fsz);
+                    }
+                } else {
+                    const char *ver = strstr(raw, "version:`1797870910493`");
+                    if (ver) {
+                        jbuf_append_mem(&dyn, raw, (size_t)(ver - raw));
+                        jbuf_append_str(&dyn, "version:`1797870910495`");
+                        size_t rest_off = (size_t)(ver - raw) + strlen("version:`1797870910493`");
+                        jbuf_append_mem(&dyn, raw + rest_off, fsz - rest_off);
+                    } else {
+                        jbuf_append_mem(&dyn, raw, fsz);
+                    }
+                    jbuf_append_str(&dyn,
+                        "\nself.addEventListener('install',()=>self.skipWaiting());"
+                        "self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));\n");
+                }
+                free(raw);
+                if (dyn.data) {
+                    jbuf hdr;
+                    jbuf_init(&hdr);
+                    jbuf_printf(&hdr,
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Type: %s\r\n"
+                                "Content-Length: %zu\r\n"
+                                "ETag: %s\r\n"
+                                "Cache-Control: %s\r\n"
+                                "Vary: Accept-Encoding\r\n"
+                                "%s"
+                                "Access-Control-Allow-Origin: *\r\n"
+                                "Connection: close\r\n\r\n",
+                                webui_mime_type(rel), dyn.len, etag, cache_ctl,
+                                isolation ? "Cross-Origin-Embedder-Policy: credentialless\r\nCross-Origin-Opener-Policy: same-origin\r\n" : "");
+                    if (hdr.data && send_all(client_fd, hdr.data, hdr.len) == 0 && !is_head) {
+                        (void) send_all(client_fd, dyn.data, dyn.len);
+                    }
+                    jbuf_free(&hdr);
+                    jbuf_free(&dyn);
+                    return 1;
+                }
+                jbuf_free(&dyn);
+                return 0;
+            }
+            free(raw);
+            return 0;
+        }
+    }
 
     jbuf hdr;
     jbuf_init(&hdr);

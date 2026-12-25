@@ -2733,7 +2733,9 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                       qwen4_token_cb on_token, void *cb_user,
                                       qwen4_generate_result *result) {
     if (!sess || !sess->engine || !prompt_tokens || n_prompt == 0 || !params) return -1;
-    if (params->max_tokens < 1 || n_prompt + (size_t) params->max_tokens > sess->capacity)
+    const int prefill_only = (params->max_tokens == 0);
+    if (params->max_tokens < 0 || n_prompt + (size_t) params->max_tokens > sess->capacity ||
+        (prefill_only && n_prompt > sess->capacity))
         return -1;
     if (n_vis_spans < 0 || (n_vis_spans > 0 && !vis_spans)) return -1;
 
@@ -2777,7 +2779,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     if (!params->use_prefix_cache || (!same_vis && n_vis_spans == 0 && sess->last_vis_hash != 0)) {
         qwen4_session_reset(sess);
     } else {
-        size_t max_reuse = n_prompt - 1u;
+        size_t max_reuse = prefill_only ? n_prompt : (n_prompt - 1u);
         if (!same_vis && n_vis_spans > 0) {
             size_t vis0 = vis_spans[0].kv_start > 0 ? (size_t) vis_spans[0].kv_start : 0u;
             if (vis0 < max_reuse) max_reuse = vis0;
@@ -2863,10 +2865,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     const int has_penalties = qwen4_params_has_penalties(params);
     const int fast_greedy   = (params->temperature <= 0.0f && !has_penalties);
     const size_t max_verify_rows = (size_t) (1 + max_draft_cap);
-    float *logits_buf = fast_greedy ? NULL : session_ensure_logits(sess, 1u);
+    float *logits_buf = (fast_greedy || prefill_only) ? NULL : session_ensure_logits(sess, 1u);
     float *h_buf = use_mtp ? session_ensure_h(sess, max_verify_rows < 64u ? 64u : max_verify_rows) : NULL;
     int rc = -1;
-    if ((!fast_greedy && !logits_buf) || (use_mtp && !h_buf)) goto cleanup;
+    if ((!fast_greedy && !prefill_only && !logits_buf) || (use_mtp && !h_buf)) goto cleanup;
 
     /* 2. Prefill `prompt_tokens[reuse_pos .. n_prompt - 1]` in wide unsplit 1,344-token chunks,
      *    exporting BOTH coarse block/match-unit fallback checkpoints AND the fine prompt state
@@ -2995,7 +2997,13 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         sess->engine->block_step_user = &pb_ctx;
 
         int p_rc;
-        if (is_last_chunk && fast_greedy) {
+        if (prefill_only) {
+            /* Zero-head background KV/GDN/MTP pre-warming (`max_tokens == 0`, Web UI `preEncode`):
+             * skips the 248,320-row `output.weight` LM head matmul completely! */
+            p_rc = forward_pass_run_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                             0, NULL, chunk_h,
+                                             n_snaps, snap_indices, snap_ptrs);
+        } else if (is_last_chunk && fast_greedy) {
             p_rc = forward_pass_run_greedy_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
                                                     0, &prefill_argmax, chunk_h,
                                                     n_snaps, snap_indices, snap_ptrs);
@@ -3061,6 +3069,35 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     }
     res.prefill_ms = spec_now_ms() - t_prefill_start;
     res.prefill_cpu_ms = spec_cpu_ms() - c_prefill_start;
+
+    if (prefill_only) {
+        if (use_ngram) session_sync_ngram_index(sess);
+        if (params->use_prefix_cache) {
+            int out_slot = session_save_checkpoint_ex(sess, CKPT_ROLE_OUTPUT, 1);
+            sess->lineage_prev_out_slot = out_slot;
+            if (sess->n_cached <= sess->capacity) {
+                memcpy(sess->lineage_full_tokens, sess->tokens, sess->n_cached * sizeof(int));
+                sess->lineage_full_len = sess->n_cached;
+            }
+        }
+        uint64_t pe_h1 = 0, pe_m1 = 0;
+        forward_pass_engram_stats(sess->engine, &pe_h1, &pe_m1);
+        res.engram_hits_delta   = pe_h1 - eng_h0;
+        res.engram_misses_delta = pe_m1 - eng_m0;
+        if (npu) {
+            uint64_t npu_m1 = npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs;
+            res.npu_dense_jobs_delta  = npu->completed_dense_jobs - npu_d0;
+            res.npu_moe_jobs_delta    = npu_m1 - npu_m0;
+            res.npu_routed_rows_delta = npu->routed_npu_rows - npu_r0;
+            res.cpu_routed_rows_delta = npu->routed_cpu_rows - cpu_r0;
+        }
+        sess->total_requests++;
+        sess->total_prompt_tokens += res.prompt_tokens;
+        sess->total_cached_tokens += res.cached_tokens;
+        if (result) *result = res;
+        rc = 0;
+        goto cleanup;
+    }
 
     sess->live_cached_tokens  = res.cached_tokens;
     sess->live_prompt_tokens  = res.evaluated_prompt_tokens;
