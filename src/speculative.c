@@ -3111,6 +3111,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         int alt_tok0 = -1;
         float mtp_p1 = 0.0f, mtp_p2 = 0.0f;
         if (!forced_end_think && n_draft == 0 && max_draft > 0 && use_mtp) {
+            if (QWEN4_N_BLOCKS > 1 && sess->engine->blocks[1].ple.enabled && sess->engine->ssm_state[1]) {
+                ple_prefetch_async(&sess->engine->blocks[1].ple, &id_last, 1u,
+                                   sess->engine->ssm_state[1], 0);
+            }
             int mtp_lim = params->mtp_draft_max < max_draft ? params->mtp_draft_max : max_draft;
             if (qwen4_mtp_draft_top2_pen(sess->mtp, id_last, mtp_lim, params->mtp_p_min,
                                          draft, &n_draft, &alt_tok0, &mtp_p1, &mtp_p2,
