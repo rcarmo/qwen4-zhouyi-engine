@@ -4310,7 +4310,7 @@ int main(int argc, char **argv) {
     int port = 9932;
     const char *api_key = NULL;
     const char *model_id = "qwen4-35b-a3b";
-    const char *default_effort = "high";
+    const char *default_effort = "low";
     const char *mtp_model = NULL;
     const char *mmproj_model = NULL;
     const char *warmup_file = NULL;
@@ -4321,14 +4321,25 @@ int main(int argc, char **argv) {
     int enable_webui = 1;
     int ui_agent = 1;
     int agent_enabled = 0;
+    int no_mtp = 0, no_mmproj = 0, no_warmup = 0;
+    int compact_hc = 1;
     {
+        const char *chc_env = getenv("QWEN4_COMPACT_HC");
+        if (chc_env && (strcmp(chc_env, "0") == 0 || strcasecmp(chc_env, "false") == 0)) {
+            compact_hc = 0;
+        }
         const char *ea = getenv("LLAMA_ARG_AGENT");
         if (!ea || !ea[0]) ea = getenv("QWEN4_AGENT");
         if (ea && (strcmp(ea, "1") == 0 || strcasecmp(ea, "true") == 0)) {
             agent_enabled = 1;
         }
     }
-    int use_npu = 0, use_xe = 0, cpu_only = 0;
+    int use_npu = 0, cpu_only = 0;
+#if defined(QWEN4_HAVE_XE)
+    int use_xe = getenv("QWEN4_NO_XE") ? 0 : 1;
+#else
+    int use_xe = 0;
+#endif
     int ngram_n = 6;
     int ngram_m = 127;
     int ngram_adaptive = 1;
@@ -4374,8 +4385,16 @@ int main(int argc, char **argv) {
                     strcmp(argv[i], "--spec-draft-model") == 0 ||
                     strcmp(argv[i], "-md") == 0) && i + 1 < argc) {
             mtp_model = argv[++i];
+            no_mtp = 0;
+        } else if (strcmp(argv[i], "--no-mtp") == 0) {
+            no_mtp = 1;
+            mtp_model = NULL;
         } else if ((strcmp(argv[i], "--mmproj") == 0 || strcmp(argv[i], "-mm") == 0) && i + 1 < argc) {
             mmproj_model = argv[++i];
+            no_mmproj = 0;
+        } else if (strcmp(argv[i], "--no-mmproj") == 0) {
+            no_mmproj = 1;
+            mmproj_model = NULL;
         } else if (strcmp(argv[i], "--ple") == 0 && i + 1 < argc) {
             setenv("QWEN4_PLE_PATH", argv[++i], 1);
         } else if (strcmp(argv[i], "--compact-mmproj") == 0) {
@@ -4384,6 +4403,9 @@ int main(int argc, char **argv) {
             compact_mmproj = 2;
         } else if (strcmp(argv[i], "--warmup-file") == 0 && i + 1 < argc) {
             warmup_file = argv[++i];
+            no_warmup = 0;
+        } else if (strcmp(argv[i], "--no-warmup") == 0) {
+            no_warmup = 1;
         } else if (strcmp(argv[i], "--spec-type") == 0 && i + 1 < argc) {
             spec_type = argv[++i];
         } else if (strcmp(argv[i], "--ngram-n") == 0 && i + 1 < argc) {
@@ -4410,23 +4432,28 @@ int main(int argc, char **argv) {
             use_npu = 1;
         } else if (strcmp(argv[i], "--xe") == 0) {
             use_xe = 1;
+        } else if (strcmp(argv[i], "--no-xe") == 0) {
+            use_xe = 0;
         } else if (strcmp(argv[i], "--no-npu") == 0) {
             use_npu = 0;
         } else if (strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = 1;
         } else if (strcmp(argv[i], "--compact-hc") == 0) {
-            setenv("QWEN4_COMPACT_HC", "1", 1);
+            compact_hc = 1;
+        } else if (strcmp(argv[i], "--no-compact-hc") == 0) {
+            compact_hc = 0;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("usage: %s [--host 0.0.0.0] [--port 9932] [--api-key KEY] [--alias NAME]\n"
                    "          [--ctx-size N] [--reasoning-effort off|low|high|xhigh]\n"
                    "          [--webui-dir <dir>] [--webui | --no-webui] [--ui-agent | --no-ui-agent]\n"
                    "          [--agent | --no-agent] [--agent-sandbox <dir>]\n"
-                   "          [--mtp-model <mtp.gguf>] [--mtp-draft-max N]\n"
-                   "          [--mmproj <mmproj.gguf>] [--compact-mmproj] [--ple <engram.gguf>] [--warmup-file <file>]\n"
+                   "          [--mtp-model <mtp.gguf> | --no-mtp] [--mtp-draft-max N]\n"
+                   "          [--mmproj <mmproj.gguf> | --no-mmproj] [--compact-mmproj] [--ple <engram.gguf>]\n"
+                   "          [--warmup-file <file> | --no-warmup]\n"
                    "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                    "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                    "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
-                   "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
+                   "          [--xe | --no-xe | --npu | --cpu-only] [--compact-hc | --no-compact-hc]\n"
                    "          <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
                    argv[0]);
             return 0;
@@ -4458,8 +4485,34 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (compact_hc) setenv("QWEN4_COMPACT_HC", "1", 1);
+    else unsetenv("QWEN4_COMPACT_HC");
+
+    /* Auto-discover sibling `mtp-Qwen4-35B-A3B-Q8_0.gguf` & `mmproj-Qwen4-35B-A3B-Q8_0.gguf`
+     * next to the primary shard when omitted on the CLI (`--no-mtp` / `--no-mmproj` opt out). */
+    char auto_mtp_path[PATH_MAX] = "";
+    char auto_mmproj_path[PATH_MAX] = "";
+    {
+        const char *sl = strrchr(paths[0], '/');
+        if (sl && sl > paths[0]) {
+            size_t dlen = (size_t)(sl - paths[0]);
+            if (!mtp_model && !no_mtp && (!spec_type || strcmp(spec_type, "none") != 0) &&
+                dlen + 40u < sizeof(auto_mtp_path)) {
+                snprintf(auto_mtp_path, sizeof(auto_mtp_path),
+                         "%.*s/mtp-Qwen4-35B-A3B-Q8_0.gguf", (int) dlen, paths[0]);
+                if (access(auto_mtp_path, R_OK) == 0) mtp_model = auto_mtp_path;
+            }
+            if (!mmproj_model && !no_mmproj && dlen + 44u < sizeof(auto_mmproj_path)) {
+                snprintf(auto_mmproj_path, sizeof(auto_mmproj_path),
+                         "%.*s/mmproj-Qwen4-35B-A3B-Q8_0.gguf", (int) dlen, paths[0]);
+                if (access(auto_mmproj_path, R_OK) == 0) mmproj_model = auto_mmproj_path;
+            }
+        }
+    }
+
     if (cpu_only) use_npu = use_xe = 0;
     if (getenv("QWEN4_NO_NPU")) use_npu = 0;
+    if (getenv("QWEN4_NO_XE"))  use_xe  = 0;
     if (use_xe && qwen4_xe_enable() != 0)
         fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
     server_ctx *srv = calloc(1, sizeof(*srv));
@@ -4648,6 +4701,65 @@ int main(int argc, char **argv) {
             }
         }
         if (wfp) fclose(wfp);
+    } else if (!no_warmup && !getenv("QWEN4_NO_WARMUP")) {
+        /* Default zero-head startup pre-warming: populates non-destructive prefix checkpoints
+         * for BOTH plain chat (`13` tokens) and `--agent` tool chat (`~350` tokens) while
+         * pre-compiling Iris Xe Vulkan compute pipelines before `/health` opens! */
+        qwen4_generate_params wgp;
+        qwen4_generate_params_default(&wgp, srv->tokenizer.eos_id);
+        wgp.max_tokens = 0;
+        wgp.enable_ngram = srv->enable_ngram;
+        wgp.enable_mtp = srv->enable_mtp && srv->mtp_ready;
+        wgp.mtp_draft_max = srv->mtp_draft_max;
+        wgp.use_prefix_cache = 1;
+        wgp.reasoning_reuse = QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP;
+
+        tok_vec wplain = {0};
+        tv_push_id(&wplain, srv->sp.id_im_start);
+        jbuf phdr;
+        jbuf_init(&phdr);
+        jbuf_printf(&phdr, "system\nReasoning effort is set to %s.", srv->default_effort);
+        if (phdr.data) tv_push_text(&wplain, &srv->tokenizer, phdr.data);
+        jbuf_free(&phdr);
+        tv_push_id(&wplain, srv->sp.id_im_end);
+        tv_push_text(&wplain, &srv->tokenizer, "\n");
+        if (!wplain.err && wplain.len > 0 && wplain.len + 4u <= srv->session.capacity) {
+            qwen4_generate_result wres;
+            if (server_run_session_generate(srv, wplain.ids, wplain.len, NULL, 0, 0,
+                                            &wgp, NULL, 0, NULL, NULL, &wres) == 0) {
+                fprintf(stderr, "[engine_server] Pre-warmed %zu plain preamble tokens in %.1f ms\n",
+                        wplain.len, wres.prefill_ms);
+            }
+        }
+        free(wplain.ids);
+
+        if (srv->agent_enabled) {
+            char *tjson = qwen4_agent_tools_list_json();
+            jval *tarr  = tjson ? json_parse(tjson, strlen(tjson)) : NULL;
+            if (tarr && tarr->type == J_ARR && tarr->count > 0) {
+                tok_vec wagent = {0};
+                tv_push_id(&wagent, srv->sp.id_im_start);
+                jbuf ahdr;
+                jbuf_init(&ahdr);
+                jbuf_printf(&ahdr, "system\nReasoning effort is set to %s.", srv->default_effort);
+                if (ahdr.data) tv_push_text(&wagent, &srv->tokenizer, ahdr.data);
+                jbuf_free(&ahdr);
+                append_tools_section_tokens(&wagent, &srv->tokenizer, &srv->sp, tarr);
+                tv_push_id(&wagent, srv->sp.id_im_end);
+                tv_push_text(&wagent, &srv->tokenizer, "\n");
+                if (!wagent.err && wagent.len > 0 && wagent.len + 4u <= srv->session.capacity) {
+                    qwen4_generate_result wares;
+                    if (server_run_session_generate(srv, wagent.ids, wagent.len, NULL, 0, 0,
+                                                    &wgp, NULL, 0, NULL, NULL, &wares) == 0) {
+                        fprintf(stderr, "[engine_server] Pre-warmed %zu --agent preamble tokens in %.1f ms\n",
+                                wagent.len, wares.prefill_ms);
+                    }
+                }
+                free(wagent.ids);
+            }
+            jval_free(tarr);
+            free(tjson);
+        }
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);

@@ -1,0 +1,38 @@
+[Unit]
+Description=Qwen4-35B-A3B Xe Engine (Iris Xe + 4P+8E Hybrid + RCO8 + BF16 PLE + Vision + MTP2/Tree2/N-Gram + Compact HC, OpenAI API & Web UI on 0.0.0.0:9932)
+Documentation=https://gitea.local/rcarmo/qwen4-zhouyi-engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/lib/qwen4-zhouyi-engine
+Environment=MALLOC_ARENA_MAX=2
+Environment=TMPDIR=%h/workspace/tmp/qwen4-zhouyi-engine/cache/service-tmp
+Environment=TMP=%h/workspace/tmp/qwen4-zhouyi-engine/cache/service-tmp
+Environment=TEMP=%h/workspace/tmp/qwen4-zhouyi-engine/cache/service-tmp
+ExecStart=%h/.local/lib/qwen4-zhouyi-engine/bin/engine_server \
+    --host 0.0.0.0 \
+    --port 9932 \
+    --alias qwen4-xe-mtp \
+    --ctx-size 131072 \
+    --webui-dir %h/.local/lib/qwen4-zhouyi-engine/webui \
+    --agent \
+    --agent-sandbox %h/workspace/tmp/qwen4-zhouyi-engine/agent-sandbox \
+    --ple %h/workspace/projects/models/qwen4-35b-a3b-gsq-rco-5ad37d0645bf/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf \
+    --mtp-model %h/workspace/projects/models/Qwen4-35B-A3B-Q2_K-RCO8/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    --mmproj %h/workspace/projects/models/Qwen4-35B-A3B-Q2_K-RCO8/mmproj-Qwen4-35B-A3B-Q8_0.gguf \
+    %h/workspace/projects/models/Qwen4-35B-A3B-Q2_K-RCO8/Qwen4-35B-A3B-Q2_K-RCO8-00001-of-00003.gguf \
+    %h/workspace/projects/models/Qwen4-35B-A3B-Q2_K-RCO8/Qwen4-35B-A3B-Q2_K-RCO8-00002-of-00003.gguf \
+    %h/workspace/projects/models/Qwen4-35B-A3B-Q2_K-RCO8/Qwen4-35B-A3B-Q2_K-RCO8-00003-of-00003.gguf
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+MemoryMax=90%
+MemorySwapMax=0
+TasksMax=256
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -186,7 +186,9 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `GOMP_SPINCOUNT` | `20000` (`--xe` / `>8` threads) | OpenMP worker spin iterations before sleeping (`~50 µs` at `20000` avoids `futex` overhead on CPU barriers while yielding package TDP during `vkWaitForFences`) |
 | `QWEN4_CTX_SIZE` | `131072` (server) / `32768` (CLI) | Context capacity when `--ctx-size` is omitted |
 | `QWEN4_CACHE_MB` | `12.5%` physical RAM | CPU routed-expert cache cap in MiB (`256`–`16384`) |
-| `QWEN4_COMPACT_HC` | unset | Set `1` (or pass `--compact-hc`) to quantise all remaining `BF16` `HC` matrices to `Q8_0` at load time |
+| `QWEN4_COMPACT_HC` | `1` (server) / unset (CLI) | Enabled by default in `engine_server` (pass `--no-compact-hc` or `QWEN4_COMPACT_HC=0` to disable); pass `--compact-hc` or `QWEN4_COMPACT_HC=1` in `engine_main` |
+| `QWEN4_NO_XE` | unset | Set `1` (or pass `--no-xe` / `--cpu-only`) to disable default Iris Xe offload in `ENABLE_XE=1` `engine_server` |
+| `QWEN4_NO_WARMUP` | unset | Set `1` (or pass `--no-warmup`) to skip default zero-head plain + `--agent` preamble startup pre-warming in `engine_server` |
 | `QWEN4_HC_FFN_BF16` | unset | Set `1` to keep `blk.*.hc_ffn_down_inject` in raw `BF16` instead of `Q8_0` |
 | `QWEN4_ENGRAM_SETS` | `1024` (`4096` entries) | Set count (`64`–`16384`, 4 ways/set) for the Block-1 PLE Engram cache |
 | `QWEN4_PLE_PATH` | unset | Path to external `--ple` `per_layer_token_embd.weight` GGUF override |

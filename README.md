@@ -4,53 +4,37 @@
   <img src="docs/xe-icon.svg" alt="Qwen4 Xe Engine icon" width="96" height="96" align="right" />
 </picture>
 
-# Qwen4-35B-A3B Engine (`xe` & Zhouyi)
+# Qwen4-35B-A3B Xe Engine
 
-A standalone, zero-dependency pure-C inference engine, multimodal vision encoder, and OpenAI-compatible HTTP/SSE server for **Qwen4-35B-A3B (`qwen4exp`)** across two unified-memory hardware targets:
+A standalone, zero-dependency pure-C inference engine, multimodal vision encoder, and OpenAI-compatible HTTP/SSE + Web UI server for **Qwen4-35B-A3B (`qwen4exp`)** on **Intel Core i5-1340P (`4P + 8E` AVX-VNNI/AVX2/F16C) + Iris Xe (`ENABLE_XE=1`)** unified-memory systems.
 
-- **Intel Core i5-1340P (`4P + 8E` AVX-VNNI/AVX2/F16C) + Iris Xe (`ENABLE_XE=1`, `--xe --compact-hc`):** persistent unified-RAM `HOST_CACHED` Vulkan compute arenas (`subgroupAdd` `Q2_K`/`Q4_K` MoE & `Q8_0` shaders), `1.02 TFLOP/s` `8×8` VNNI `Q8_0`, `8`-token L1d Flash-GQA, zero-copy shared `151.5 MiB` `q2h_mx4_vnni` head, lossless `40.96 GB` `BF16` `--ple` with async `MADV_WILLNEED` NVMe overlap, `--mmproj` ViT, and Landlock-sandboxed `--agent` tools.
-- **CIX P1 / Sky1 (`8× Armv9.2 SVE2` + Arm China Zhouyi v3 NPU `/dev/aipu`, `--npu`):** pure-C Zhouyi X2 VLIW machine-code generation (`q2k`, `q8f`, `f16`) and zero-copy ASID0 arenas.
-
-No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, and optional `libvulkan.so.1` (`ENABLE_XE=1`) or `/dev/aipu` `ioctl`s.
+No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, and `libvulkan.so.1` over persistent unified-RAM `HOST_CACHED` Vulkan compute arenas (`1×` weight footprint, zero `userptr` writeback). Upstream Armv9.2 SVE2 + Zhouyi v3 NPU (`/dev/aipu`) support remains intact under `ENABLE_XE=0` (see [`docs/arm-backports.md`](docs/arm-backports.md)).
 
 <br clear="right" />
 
 ---
 
-## Headline Performance — Intel Core i5-1340P + Iris Xe (`xe` Fork, Sigma)
+## Headline Performance (Post-Model-Load, Intel Core i5-1340P + Iris Xe)
 
-| Workload (`--xe --compact-hc`, `RCO8` + `40.96 GB` `BF16` `--ple` + `MTP2`) | Initial Port (`C07a`) | Current `xe` Engine | Gain |
+| Workload (`RCO8` + `40.96 GB` `BF16` `--ple` + `MTP2`, `128K` ctx) | Initial Port (`C07a`) | Current `xe` Engine | Gain |
 |---|---:|---:|---:|
 | **Target-only decode (`T = 1`, no speculation)** | `5.04 tok/s` (`198.4 ms`) | **`16.84 tok/s`** (`59.37 ms/tok`) | **`3.34×` faster** |
 | **Speculative C-code decode (`MTP2` + `N-Gram 6/127`)** | `3.86–4.27 tok/s` | **`22.31 tok/s`** (`44.83 ms/tok`) | **`5.2×` faster** |
-| **Web UI stochastic code / pure prose / `--agent` decode** | `3.86–4.27 tok/s` | **`21.16 / 18.33 / 21.31–24.12 tok/s`** | **`4.3–5.6×` faster** |
-| **Uncached live HTTP prefill (`958`–`1,824` tok)** | `~18–25 tok/s` | **`119.62–122.28 tok/s`** (`124.4–125.3 tok/s` trunk) | **`4.9–6.8×` faster** |
-| **Background `preEncode` Turn-2 TTFT (`229` tok, `202` cached)** | `~2.5 s` | **`0.49 s`** (`0.71 ms` on exact hit; `18.6 GiB` cgroup RAM) | **`5.1×` faster** |
-
----
-
-## Headline Performance (Post-Model-Load, CIX P1)
-
-| Workload | Baseline | Current Engine | Gain |
-|---|---:|---:|---:|
-| **Target-only decode (`T=1`, no speculation)** | `7.66 tok/s` (`llama.cpp`) / `9.57` (init C) | **`11.23–11.88 tok/s`** (`84.2–89.1 ms/tok`) | **+46.6% to +55.1%** vs `llama.cpp` |
-| **Pure prose / C-code decode (`MTP2` `q2h` + `Q4_K`)** | `10.26–12.50 tok/s` | **`15.20 / 16.59 tok/s`** (`65.8 / 60.3 ms/tok`) | **+59% to +73%** vs init `T=1` |
-| **Code & file-edit decode (`N-Gram 6/127 + MTP2`)** | `13.11 tok/s` | **`17.69–17.80 tok/s`** (`56.2 ms/tok`) | **+86.0%** vs init `T=1` |
-| **Live `pi` agentic tool loops (`2.5K–4.0K` ctx)** | `8.22–11.58 tok/s` | **`10.59–15.44 tok/s`** (`99.2–99.5%` tool-turn cache) | **+19% to +30%** |
-| **1.3K–3.9K prefill (`MTP2 + N-Gram`, `--npu`)** | `22.49 tok/s` (`26.08` CPU) | **`39.87` cold / `40.73 tok/s` resident** (`37.06` @ `3.9K`) | **+81.1%** vs baseline |
-| **1.3K–1.5K prefill (`40`-layer Trunk, `--npu`)** | `22.49 tok/s` (`26.08` CPU) | **`43.62` cold / `~52+ tok/s` resident** | **+93.9% to +131%** vs baseline |
-| **Prefix / Sibling / Reasoning-Drop TTFT (`1.4K–4.0K`)** | `38.1–104.7 s` uncached | **`0.13 s` exact / `1.37 s` `pi` @ `4K` / `2.84 s` `vllm#75697` / `3.40 s` `vllm#75424`** | **`11.3x–301x` faster** |
+| **Web UI stochastic code / pure prose decode** | `3.86–4.27 tok/s` | **`21.16 / 18.33 tok/s`** (`19.84 tok/s` CLI prose) | **`4.3–5.0×` faster** |
+| **Live `--agent` multi-turn tool loops (`128K` ctx)** | `1.90 tok/s` e2e (`125.7 s`) | **`21.31–24.12 tok/s` decode** (`9.62 s` warm 4-turn) | **`5.6–13.1×` faster** |
+| **Uncached live HTTP prefill (`958`–`1,824` tok)** | `~18–25 tok/s` | **`119.62–122.28 tok/s`** (`119.74 tok/s` `1.96K` CLI) | **`4.9–6.8×` faster** |
+| **`T = 1024` 40-layer trunk (`QWEN4_PROFILE=1`)** | `~44.9 s` (`22.8 tok/s`) | **`8.17–8.23 s`** (`124.4–125.3 tok/s`) | **`5.48×` faster** |
+| **Prefix / `preEncode` / `--agent` cached TTFT** | `16.8–22.4 s` uncached | **`69.5 ms` exact / `0.49 s` `preEncode` / `0.63 s` `--agent`** | **`27×–241×` faster** |
 
 ---
 
 ## Key Highlights
 
-- **Pure-C Zhouyi v3 NPU Prefill (`src/zhouyi_tec.c`, `src/npu_prefill.c`):** Assembles 128-bit Zhouyi X2 VLIW kernels (`q2k`, `q8f`, `f16`) in C, streams **fused single-launch `gate + up` (`22` N-groups)** + `q4m` `down` directly from a `720`-bundle zero-copy ASID0 arena (`5.84 ms` warm 24-row mixed MoE, `-32%` NPU job launches), and overlaps `80%`/`75%` dense `Q8_0` (`nrb = 2..28`) + MoE tiles asynchronously against CPU work.
-- **WY Chunked Gated Delta-Net (`BT = 64`) & CoW Slabs (`src/layers.c`):** Factors 64-token prefill recurrences into L1-resident `4x4` NEON matrix multiplications (`-23.6%` GDN prefill time, `< 1e-5` FP32 state parity) backed by $O(1)$ refcounted 2 MiB Copy-on-Write slabs.
-- **IEEE `FP16` QSA KV Cache & Register-Tiled 8:1 GQA (`src/layers.c`):** Halves scattered deep-context KV bandwidth (`pos = 2.4K` full-top-$k$ `QSA = 11.3 ms` `T=1` / `13.6 ms` `T=2`), saves **`704 MiB`** persistent KV RSS (`32K` ctx), and halves branched checkpoint KV tails.
-- **Compact `MTP2` (`q2h` + `Q4_K` `blk.40`) & `Q8_0` `hc_ffn_down` (`src/quant*.c`, `src/speculative.c`):** Shares trunk `mmap` pages (`-1.08 GiB`), packs a `151.5 MiB` 2-bit coarse + top-256 exact-`Q8_0` rescored draft head, re-quantizes `blk.40` routed experts from `Q8_0` to `Q4_K` at load (`-423 MiB` RSS via `MADV_DONTNEED`, zero acceptance loss), and packs `hc_ffn_down_inject` to `Q8_0` (`-77 MiB`, `16.59 tok/s` C-code decode).
-- **`vllm#75424` + `vllm#75697` Prefix Caching & Local Pi Provider (`src/speculative.c`, `tools/engine_server.c`):** Exports `256`/`64`/fine checkpoints in a single unsplit NPU pass, preserves divergent sibling KV tails, applies reasoning-aware tool-loop eviction (`WITHIN_TOOL_LOOP`), and replays native `call_chatcmpl-<seq>_0` token IDs (`99.2–99.5%` Pi tool-turn cache hits).
-- **Dynamic Hardware Auto-Discovery (`src/hw_caps.h`, `Makefile`):** Zero hardcoded core IDs, thread counts, ISA flags, or RAM caps — automatically detects heterogeneous big/P cores, SVE2/FP16/BF16 support, and host RAM.
+- **High-Performance Server Defaults (`tools/engine_server.c`):** Out of the box, `engine_server` enables `--xe` (`ENABLE_XE=1`), `--compact-hc` (SmoothQuant `Q8_0` HC + fast SIMD/VNNI dispatch), `--reasoning-effort low`, Ranked Adaptive `6/127` N-Gram + auto-discovered `MTP2` (`draft_max = 2`) and `--mmproj` sidecars, dual plain + `--agent` zero-head startup KV/Vulkan pre-warming, and all Web UI speed settings (`preEncodeConversation`, `excludeReasoningFromContext`, `backend_sampling`, `maxImageMPixels: 1`, and live `tok/s` telemetry).
+- **Cooperative Iris Xe + 12-Core (`4P + 8E`) Execution (`src/xe_backend.c`, `src/xe_moe.comp`, `src/xe_q8_0.comp`, `src/quant_simd.c`):** Persistent unified-RAM `HOST_CACHED` Vulkan arenas (`subgroupAdd` `Q2_K`/`Q4_K` MoE and `Q8_0` shaders), zero-copy `qwen4_xe_moe_coop_reduce_ex` (`46%` Iris Xe dense experts overlapped with 12-core `shared_expert` + `8`-column `q2k_mm_dual_vnni_fast`/`q4k_mm_dual_vnni_fast`), and `1.02 TFLOP/s` bit-exact `8×8` VNNI `Q8_0` (`q8_pack8x8_vnni`).
+- **`8`-Token L1d Flash-GQA & Fused `(kh, kh+16)` WY GDN (`src/layers.c`):** `qsa_flash8_gqa_x86` keeps a `16 KiB` `kv_tile` in `32 KiB` E-core L1d across `64` query heads (`8×` fewer causal `FP16` KV reads), while `(kh, kh+16)` K-head-paired `conv1d -> WY` GDN (`BT = 64`, `0`-`vhaddps` `hsum4x256_ps`) eliminates `32 MiB` intermediate DRAM round-trips on `2 MiB` Copy-on-Write slabs.
+- **Zero-Copy Shared `151.5 MiB` `q2h_mx4_vnni` Head & Async `41 GB` `BF16` `--ple` (`src/quant.c`, `src/engine.c`, `src/speculative.c`):** Shares one `151.5 MiB` `2`-bit coarse + exact-`Q8_0` top-`384` rescored head across trunk and `blk.40` MTP (`head` `4.23 ms` @ `T=1`, `5.90 ms` @ `T=2`, `0 B` extra RAM), splits `blk.40` `eh_proj` (`-37.5%` FLOPs), and overlaps `QD = 12` parallel `--ple` NVMe reads behind `MADV_WILLNEED` (`18.6 GiB` cgroup RAM at `128K` ctx, `0 B` swap).
+- **Pure-C Vision (`--mmproj`) & Landlock `--agent` Sandbox (`src/vision.c`, `src/agent_tools.c`):** 27-layer ViT + `2×2` `qwen3vl_merger` + 3D Interleaved M-RoPE `[11, 11, 10]` (`2.63 s` warm for `1,200` patches -> `300` visual tokens) and built-in `bash`, `read`, `write`, `edit` tools confined by `O_NOFOLLOW` and Linux Landlock LSM (`abi = 11`).
 
 ---
 
@@ -58,40 +42,37 @@ No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runti
 
 ### 1. Build & Verify
 
-Build outputs, caches and scratch stay under the workspace's `tmp/qwen4-zhouyi-engine/`.
+Build outputs, caches, and scratch stay under `<workspace>/tmp/qwen4-zhouyi-engine/`.
 
 ```bash
-bash scripts/project-env.sh make paths validate-paths
-bash scripts/project-env.sh make all check-offline
-bash scripts/project-env.sh make check-shards MODEL_DIR=/path/to/Qwen4-35B-A3B-Q2_K-ggml-org
+BUILD_CONFIG=sigma-e2e bash ./scripts/project-env.sh make paths validate-paths
+BUILD_CONFIG=sigma-e2e bash ./scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include \
+  all check-offline check-webui check-xe-fallback check-shards
 ```
 
-On Sigma, `check-shards` defaults to the original CIX three-shard Q2_K checkpoint. See [the Sigma `xe` runbook](docs/sigma-xe.md) for the exact MTP sidecar, optional Vulkan build and verification steps. See [the ARM backport note](docs/arm-backports.md) for portable fixes and the CIX verification checklist. Use `hw-m1` and `hw-prefill` only for authorised Zhouyi hardware checks.
+See [the Sigma `xe` runbook](docs/sigma-xe.md) for SPIR-V shader verification (`scripts/build-xe-shader.sh check`), `hw-xe` / `hw-xe-moe` hardware checks, `RCO8` weight repair, and `QWEN4_XE_*` options.
 
-### 2. Run the OpenAI API + Llama Chat Web UI Server (Foreground or `systemd`)
+### 2. Run the OpenAI API + Web UI Server
+
+All high-performance flags (`--xe`, `--compact-hc`, `--reasoning-effort low`, `N-Gram 6/127`, sibling `mtp-*`/`mmproj-*` auto-discovery, startup KV/Vulkan pre-warming, and Web UI speed settings) are enabled by default:
 
 ```bash
-# Stage self-contained runtime (~/.local/lib/qwen4-zhouyi-engine) & enable user service:
-make install-service
-systemctl --user status qwen4-zhouyi-engine.service
-
-# Or run directly in the foreground:
 "$BUILD/engine_server" \
-  --host 0.0.0.0 --port 9932 --npu \
-  --mtp-model /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  /path/to/Qwen4-35B-A3B-Q2_K-0000{1,2,3}-of-00003.gguf
+  --host 0.0.0.0 --port 9932 --alias qwen4-xe-mtp --agent \
+  --ple /path/to/per_layer_token_embd_bf16.gguf \
+  /path/to/Qwen4-35B-A3B-Q2_K-RCO8-0000{1,2,3}-of-00003.gguf
 ```
 
-Open `http://<host-ip>:9932/` for the bundled Chat UI (with `Off` / `Low` / `High` / `Extra High` thinking controls and live `tok/s` badges), or point OpenAI clients and **Pi** (`pi --model zhouyi-qwen4/qwen4-35b-a3b:low`) at `http://127.0.0.1:9932/v1`.
+Stage binaries + assets + Web UI to `~/.local/lib/qwen4-zhouyi-engine` with `make ENABLE_XE=1 ... stage-runtime` (see [`systemd/user/qwen4-cix-sigma-lan.service`](systemd/user/qwen4-cix-sigma-lan.service)). Open `http://<host-ip>:9932/` for the bundled Web UI or point OpenAI / PiClaw / `pi` clients (`local-cix/qwen4-xe-mtp`) at `http://<host-ip>:9932/v1`.
 
 ### 3. Standalone CLI
 
 ```bash
-"$BUILD/engine_main" --npu \
+"$BUILD/engine_main" --xe --compact-hc \
+  --ple /path/to/per_layer_token_embd_bf16.gguf \
   --mtp-model /path/to/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --spec-type ngram-simple,draft-mtp \
-  --prompt "Write a C function that sorts an array using quicksort." --max-tokens 128 \
-  /path/to/Qwen4-35B-A3B-Q2_K-0000{1,2,3}-of-00003.gguf
+  --prompt "Write a compact C function uint32_t fnv1a32(const void *data, size_t len)." --max-tokens 96 \
+  /path/to/Qwen4-35B-A3B-Q2_K-RCO8-0000{1,2,3}-of-00003.gguf
 ```
 
 ---
@@ -99,12 +80,11 @@ Open `http://<host-ip>:9932/` for the bundled Chat UI (with `Off` / `Low` / `Hig
 ## Documentation
 
 - **[Sigma Iris Xe Runbook & Options](docs/sigma-xe.md)** — Vulkan `ENABLE_XE=1` build, unified-RAM `HOST_CACHED` arenas, `qwen4-cix-sigma-lan.service` setup, Web UI speed settings, and `QWEN4_XE_*` tuning variables.
-- **[Architecture & Math Spec](docs/architecture.md)** — Module map, 3-shard GGUF layout, why `Q8_0` weights exist & how `output_q2h` eliminates `Q8_0` draft bottlenecks, and exact `qwen4exp` equations.
-- **[Zhouyi v3 NPU Kernels & VLIW Codegen](docs/npu-kernels.md)** — Pure-C X2 VLIW TEC assembler (`q2k`, `q8f`, `f16`), zero-copy ASID0 expert/dense arenas, cooperative NPU/CPU overlap, and driver safety rules.
-- **[Prefix Caching, CoW Slabs & Speculation](docs/prefix-caching-and-speculation.md)** — 2 MiB CoW GDN slabs, `vllm#75424` in-pass multi-checkpoint export & branched KV tails, `vllm#75697` reasoning-aware eviction, `MTP2` + Ranked N-Gram, and `DFlash2` roofline analysis.
-- **[Repetition Loop Root Causes, Sampling & Weight Repair](docs/qwen4-loop-mitigation-report.md)** — GDN/`</think>` state attractors, uncalibrated `IQ4_NL` PLE + 2-bit SwiGLU analysis, DRY/window penalties, `<think>` circuit-breaker, `--ple` override, and `RCO8` `Q4_K` weight repair.
-- **[Benchmarks & Tuning Reference](docs/benchmarks.md)** — Full post-load prefill, decode, TTFT, and per-subsystem `QWEN4_PROFILE=1` tables plus environment variables.
-- **[Local Pi Provider Setup](docs/pi-provider.md)** — `~/.pi/agent/models.json` configuration, tool-call token-ID replay, and multi-turn coding-agent usage.
+- **[Architecture & Math Spec](docs/architecture.md)** — Module map, 3-shard GGUF layout, `output_q2h` coarse/exact head, and `qwen4exp` equations.
+- **[Prefix Caching, CoW Slabs & Speculation](docs/prefix-caching-and-speculation.md)** — 2 MiB CoW GDN slabs, `vllm#75424` in-pass multi-checkpoint export & branched KV tails, `vllm#75697` reasoning-aware eviction, and `MTP2` + Ranked N-Gram.
+- **[Repetition Loop Root Causes, Sampling & Weight Repair](docs/qwen4-loop-mitigation-report.md)** — Uncalibrated `IQ4_NL` PLE + 2-bit SwiGLU analysis, DRY/window penalties, `<think>` circuit-breaker, `--ple` override, and `RCO8` `Q4_K` weight repair.
+- **[ARM / CIX P1 Backport & Zhouyi NPU Notes](docs/arm-backports.md)** — Portable fixes and CIX P1 / [Zhouyi X2 VLIW kernel](docs/npu-kernels.md) reference.
+- **[Local Pi Provider Setup](docs/pi-provider.md)** — `models.json` configuration, tool-call token-ID replay, and multi-turn coding-agent usage.
 - **[Implementation Tracker](plan.md)** — Verification gates, checklist history, and SHA-256 provenance.
 
 ---
