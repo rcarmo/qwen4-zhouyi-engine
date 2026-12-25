@@ -3330,7 +3330,7 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
     snprintf(etag, sizeof(etag), "W/\"%lx-%lx%s%s\"",
              (unsigned long) st_raw.st_mtime, (unsigned long) st_raw.st_size,
              use_gz ? "-gz" : "",
-             is_dynamic_asset ? "-q4logo1" : "");
+             is_dynamic_asset ? "-q4logo2" : "");
 
     const char *inm = find_header_ci(hdr_buf, hdr_len, "If-None-Match");
     const int immutable = (strncmp(rel, "_app/immutable/", 15) == 0);
@@ -3413,18 +3413,27 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                 jbuf dyn;
                 jbuf_init(&dyn);
                 if (inject_speed_html) {
-                    static const char k_speed_and_logo_boot[] =
+                    static const char k_early_head_boot[] =
                         "<style>"
+                        "html{background-color:oklch(98.8% 0 0)}"
+                        "@media(prefers-color-scheme:dark){html:not([data-q4-light]){background-color:oklch(16% 0 0);color-scheme:dark}}"
+                        "html.dark,html.dark body{background-color:oklch(16% 0 0);color-scheme:dark}"
                         ":root{--q4-crown:#4F46E5;--q4-pillar:#141417;--q4-wing:#3F3F46;--q4-ray:#0284C7}"
-                        "@media(prefers-color-scheme:dark){:root:not(.light){--q4-crown:#818CF8;--q4-pillar:#F4F4F5;--q4-wing:#A1A1AA;--q4-ray:#38BDF8}}"
+                        "@media(prefers-color-scheme:dark){:root:not([data-q4-light]){--q4-crown:#818CF8;--q4-pillar:#F4F4F5;--q4-wing:#A1A1AA;--q4-ray:#38BDF8}}"
                         ":root.dark,html.dark,.dark{--q4-crown:#818CF8;--q4-pillar:#F4F4F5;--q4-wing:#A1A1AA;--q4-ray:#38BDF8}"
                         "div.svelte-1jwuteh>svg[viewBox=\"0 0 600 600\"]{visibility:hidden}"
                         "</style>"
                         "<script>try{"
+                        "const de=document.documentElement;"
+                        "const cfg=JSON.parse(localStorage.getItem('LlamaUi.config')||'{}');"
+                        "const mw=localStorage.getItem('mode-watcher-mode')||cfg.theme||'system';"
+                        "const dark=mw==='dark'||(mw!=='light'&&matchMedia('(prefers-color-scheme:dark)').matches);"
+                        "de.classList.toggle('dark',dark);"
+                        "if(dark)de.removeAttribute('data-q4-light');else de.setAttribute('data-q4-light','1');"
+                        "de.style.colorScheme=dark?'dark':'light';"
                         "const V='sigma-speed-v1';"
                         "if(localStorage.getItem('LlamaUi.speedProfile')!==V){"
                         "const ov=new Set(JSON.parse(localStorage.getItem('LlamaUi.userOverrides')||'[]'));"
-                        "const cfg=JSON.parse(localStorage.getItem('LlamaUi.config')||'{}');"
                         "const sp={preEncodeConversation:true,excludeReasoningFromContext:true,"
                         "backend_sampling:true,titleGenerationUseFirstLine:true,titleGenerationUseLLM:false,"
                         "maxImageMPixels:1,liveMarkdownPreview:false,showMessageStats:true,"
@@ -3434,6 +3443,8 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                         "if(!localStorage.getItem('LlamaUi.reasoningEffortDefault'))"
                         "localStorage.setItem('LlamaUi.reasoningEffortDefault','low');"
                         "localStorage.setItem('LlamaUi.speedProfile',V);}"
+                        "new MutationObserver(()=>{if(de.classList.contains('dark'))de.removeAttribute('data-q4-light');})"
+                        ".observe(de,{attributes:true,attributeFilter:['class']});"
                         "const QPATHS='<path fill=\"var(--q4-crown)\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M32 5.6L55.2 19L32 32.4L8.8 19ZM32 14L42.4 20L32 26L21.6 20Z\"/>'"
                         "+'<path fill=\"var(--q4-pillar)\" d=\"M7.2 22.8L29.8 35.8V58.6L7.2 45.6Z\"/>'"
                         "+'<path fill=\"var(--q4-wing)\" d=\"M34.2 35.8L56.8 22.8V34.8L34.2 47.8Z\"/>'"
@@ -3445,25 +3456,31 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                         "svg.setAttribute('data-q4-logo','1');"
                         "svg.innerHTML=QPATHS;"
                         "});};"
-                        "new MutationObserver(swapLogos).observe(document.documentElement,{childList:true,subtree:true});"
-                        "addEventListener('DOMContentLoaded',swapLogos);"
+                        "new MutationObserver(swapLogos).observe(de,{childList:true,subtree:true});"
+                        "addEventListener('DOMContentLoaded',()=>{swapLogos();"
+                        "if(dark){const f=document.querySelector('link[rel=\"icon\"][type=\"image/svg+xml\"]');"
+                        "if(f)f.setAttribute('href','favicon-dark.svg');}});"
                         "if('serviceWorker'in navigator)navigator.serviceWorker.getRegistrations()"
                         ".then(rs=>rs.forEach(r=>r.update())).catch(()=>{});"
                         "}catch{}</script>";
-                    /* Strip legacy raster 48x48 `.ico` link so browsers always use vector `favicon.svg`! */
-                    const char *ico_tag = "<link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\" />";
-                    const char *ico_pos = strstr(raw, ico_tag);
-                    const char *hclose  = strstr(raw, "</head>");
-                    if (hclose) {
-                        if (ico_pos && ico_pos < hclose) {
-                            jbuf_append_mem(&dyn, raw, (size_t)(ico_pos - raw));
+                    /* Inject right after `<meta charset="utf-8" />` (BEFORE stylesheets!) so Frame 0
+                     * paints in `oklch(16% 0 0)` (`--neutral-925`) with zero dark-mode white flash,
+                     * and strip the legacy raster 48x48 `.ico` link! */
+                    const char *meta_tag = "<meta charset=\"utf-8\" />";
+                    const char *ico_tag  = "<link rel=\"icon\" href=\"favicon.ico\" sizes=\"48x48\" />";
+                    const char *meta_pos = strstr(raw, meta_tag);
+                    const char *ico_pos  = strstr(raw, ico_tag);
+                    if (meta_pos) {
+                        const char *after_meta = meta_pos + strlen(meta_tag);
+                        jbuf_append_mem(&dyn, raw, (size_t)(after_meta - raw));
+                        jbuf_append_str(&dyn, k_early_head_boot);
+                        if (ico_pos && ico_pos >= after_meta) {
+                            jbuf_append_mem(&dyn, after_meta, (size_t)(ico_pos - after_meta));
                             const char *after_ico = ico_pos + strlen(ico_tag);
-                            jbuf_append_mem(&dyn, after_ico, (size_t)(hclose - after_ico));
+                            jbuf_append_mem(&dyn, after_ico, fsz - (size_t)(after_ico - raw));
                         } else {
-                            jbuf_append_mem(&dyn, raw, (size_t)(hclose - raw));
+                            jbuf_append_mem(&dyn, after_meta, fsz - (size_t)(after_meta - raw));
                         }
-                        jbuf_append_str(&dyn, k_speed_and_logo_boot);
-                        jbuf_append_mem(&dyn, hclose, fsz - (size_t)(hclose - raw));
                     } else {
                         jbuf_append_mem(&dyn, raw, fsz);
                     }
@@ -3471,7 +3488,7 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                     const char *ver = strstr(raw, "version:`1797870910493`");
                     if (ver) {
                         jbuf_append_mem(&dyn, raw, (size_t)(ver - raw));
-                        jbuf_append_str(&dyn, "version:`1797870910496`");
+                        jbuf_append_str(&dyn, "version:`1797870910498`");
                         size_t rest_off = (size_t)(ver - raw) + strlen("version:`1797870910493`");
                         jbuf_append_mem(&dyn, raw + rest_off, fsz - rest_off);
                     } else {
