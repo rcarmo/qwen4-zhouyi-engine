@@ -502,6 +502,27 @@ static int test_b2_numerics(void) {
             ASSERT_TRUE(c8_m3f[i] == c8_m3e[i], "q8_pack4x8 bit-exact M=3");
         }
         ASSERT_TRUE(b_f1 == b_e1 && fabsf(p_f1 - p_e1) < 1e-5f, "q2h_oct matches q2h_quad top-1");
+
+        /* Verify fused dual gate+up Q2_K / Q4_K single-pack paths (M=1, M=3, M=11) */
+        uint8_t tx_q8k[11 * 2 * 292];
+        for (size_t m = 0; m < tm; m++) q8k_quant_row(tx + m * tk, tx_q8k + m * 2u * 292u, tk);
+        float d2_g[11 * 8], d2_u[11 * 8], d4_g[11 * 8], d4_u[11 * 8];
+        setenv("QWEN4_COMPACT_HC", "1", 1);
+        ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w + 4u * 2u * 84u, d2_g, d2_u, tm, 8u, tk) == 0, "dual q2k M=11");
+        ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k, tq4_w, tq4_w + 4u * 2u * 144u, d4_g, d4_u, tm, 8u, tk) == 0, "dual q4k M=11");
+        for (size_t i = 0; i < tm * 8u; i++) {
+            ASSERT_TRUE(fabsf(d2_g[i] - c2_e8[i]) < 1e-4f, "dual q2k gate matches exact");
+            ASSERT_TRUE(fabsf(d4_g[i] - c4_e8[i]) < 1e-4f, "dual q4k gate matches exact");
+        }
+        float d2_m3g[24], d2_m3u[24], d4_m3g[24], d4_m3u[24];
+        ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w, d2_m3g, d2_m3u, 3u, 8u, tk) == 0, "dual q2k M=3");
+        ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k, tq4_w, tq4_w, d4_m3g, d4_m3u, 3u, 8u, tk) == 0, "dual q4k M=3");
+        for (size_t i = 0; i < 24u; i++) {
+            ASSERT_TRUE(fabsf(d2_m3g[i] - c2_m3e[i]) < 1e-4f && d2_m3g[i] == d2_m3u[i], "dual q2k M=3 matches");
+            ASSERT_TRUE(fabsf(d4_m3g[i] - c4_m3e[i]) < 1e-4f && d4_m3g[i] == d4_m3u[i], "dual q4k M=3 matches");
+        }
+        if (saved_chc[0]) setenv("QWEN4_COMPACT_HC", saved_chc, 1);
+        else unsetenv("QWEN4_COMPACT_HC");
     }
     return 0;
 }

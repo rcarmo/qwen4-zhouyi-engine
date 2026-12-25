@@ -700,8 +700,16 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
     float *act      = cnt <= 32 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
     int rc = -1;
     if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
-    if (matmul_q8k_any_prequant(x_q8k, gw, gw_type, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
-        matmul_q8k_any_prequant(x_q8k, uw, uw_type, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) goto out;
+    if (gw_type == uw_type && gw_type == GGML_T_Q2_K) {
+        if (matmul_dual_q2k_q8k_prequant(x_q8k, gw, uw, gate_out, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
+            goto out;
+    } else if (gw_type == uw_type && gw_type == GGML_T_Q4_K) {
+        if (matmul_dual_q4k_q8k_prequant(x_q8k, gw, uw, gate_out, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
+            goto out;
+    } else if (matmul_q8k_any_prequant(x_q8k, gw, gw_type, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
+               matmul_q8k_any_prequant(x_q8k, uw, uw_type, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) {
+        goto out;
+    }
 #if defined(__x86_64__)
     if (qwen4_x86_get_kernels()->silu_vec) {
         qwen4_x86_get_kernels()->silu_vec(act, gate_out, cnt * QWEN4_FFN_EXP);
@@ -801,7 +809,7 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         long v = strtol(emxr, NULL, 10);
         if (v >= 16 && (size_t) v <= QWEN4_XE_MOE_MAX_ROWS) max_r = (size_t) v;
     }
-    size_t gpu_pct = 42u;
+    size_t gpu_pct = 46u;
     const char *egp = getenv("QWEN4_XE_MOE_GPU_PCT");
     if (egp && *egp) {
         long v = strtol(egp, NULL, 10);
@@ -811,11 +819,16 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
     const size_t n_chunks = (n_rows + max_r - 1u) / max_r;
     const size_t q8k_in_row = (QWEN4_N_EMBD / 256u) * 292u;
     const uint8_t *weights[3] = { blk->gate_exps, blk->up_exps, blk->down_exps };
-    qwen4_xe_route *route = malloc(max_r * QWEN4_TOP_K * sizeof(*route));
-    size_t         *slots = malloc(max_r * QWEN4_TOP_K * sizeof(*slots));
-    size_t         *slot_to_p = malloc(max_r * QWEN4_TOP_K * sizeof(*slot_to_p));
+    qwen4_xe_route route_stk[1024u * QWEN4_TOP_K];
+    size_t         slots_stk[1024u * QWEN4_TOP_K];
+    size_t         slot_to_p_stk[1024u * QWEN4_TOP_K];
+    qwen4_xe_route *route     = max_r <= 1024u ? route_stk     : malloc(max_r * QWEN4_TOP_K * sizeof(*route));
+    size_t         *slots     = max_r <= 1024u ? slots_stk     : malloc(max_r * QWEN4_TOP_K * sizeof(*slots));
+    size_t         *slot_to_p = max_r <= 1024u ? slot_to_p_stk : malloc(max_r * QWEN4_TOP_K * sizeof(*slot_to_p));
     if (!route || !slots || !slot_to_p) {
-        free(route); free(slots); free(slot_to_p);
+        if (route     != route_stk)     free(route);
+        if (slots     != slots_stk)     free(slots);
+        if (slot_to_p != slot_to_p_stk) free(slot_to_p);
         return 1;
     }
     int rc = 0;
@@ -926,40 +939,25 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
             slot_to_p[i] = p;
         }
 
-        float *parts_buf = ctx->moe_all_exp_out + r0 * QWEN4_TOP_K * QWEN4_N_EMBD;
+        float *cpu_parts_buf = ctx->moe_all_exp_out;
         xe_shared_job job = {
             .blk = blk, .in = c_in, .rows = chunk, .out = c_out,
             .c_q8k = c_q8k,
             .cpu_route = route + gpu_count,
             .cpu_count = tot - gpu_count,
-            .cpu_parts = parts_buf + gpu_count * QWEN4_N_EMBD,
+            .cpu_parts = cpu_parts_buf,
         };
-        if (qwen4_xe_moe_group_coop_ex(c_q8k, chunk, weights, max_gpu_e + 1u,
-                                       route, gpu_count, q4k_gu, parts_buf,
-                                       NULL, xe_shared_cb, &job) != 0) {
+        if (qwen4_xe_moe_coop_reduce_ex(c_q8k, chunk, weights, max_gpu_e + 1u,
+                                        route, gpu_count, q4k_gu, cpu_parts_buf,
+                                        slot_to_p, c_w, c_out, xe_shared_cb, &job) != 0) {
             rc = 1;
             break;
         }
-
-        /* Exact left-to-right `k = 0..7` top-k accumulation into `c_out` (already holding `shared_expert`) */
-        int bad = 0;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && chunk >= 16u)
-#endif
-        for (size_t t = 0; t < chunk; t++) {
-            float *dst = c_out + t * QWEN4_N_EMBD;
-            const size_t j = t * QWEN4_TOP_K;
-            for (size_t k = 0; k < QWEN4_TOP_K; k++) {
-                const float *eo = parts_buf + slot_to_p[j + k] * QWEN4_N_EMBD;
-                if (moe_madd_check_2048(dst, eo, c_w[j + k]) != 0) bad = 1;
-            }
-        }
-        if (bad) { rc = -1; break; }
         r0 += chunk;
     }
-    free(route);
-    free(slots);
-    free(slot_to_p);
+    if (route     != route_stk)     free(route);
+    if (slots     != slots_stk)     free(slots);
+    if (slot_to_p != slot_to_p_stk) free(slot_to_p);
     return rc;
 }
 #endif
@@ -1944,8 +1942,8 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     }
 
     /* Kick off asynchronous NVMe `MADV_WILLNEED` DMA for Block 1's 41 GB PLE rows
-     * BEFORE Block 0 starts, hiding NVMe latency behind Block 0's ~2.2 ms compute! */
-    if (T <= 16u && QWEN4_N_BLOCKS > 1 && ctx->blocks[1].ple.enabled && ctx->ssm_state[1]) {
+     * BEFORE Block 0 starts, hiding NVMe latency behind Block 0's compute (2.2 ms decode / 210 ms prefill)! */
+    if (T <= 4096u && QWEN4_N_BLOCKS > 1 && ctx->blocks[1].ple.enabled && ctx->ssm_state[1]) {
         ple_prefetch_async(&ctx->blocks[1].ple, input_tokens, T, ctx->ssm_state[1], tree_fork);
     }
 

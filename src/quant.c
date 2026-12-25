@@ -698,6 +698,44 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
     return matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
 }
 
+static int      g_q8_aq_busy = 0;
+static size_t   g_q8_aq_cap  = 0;
+static uint8_t *g_q8_aq_buf  = NULL;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+static void q8_aq_shared_dtor(void) {
+    free(g_q8_aq_buf);
+    g_q8_aq_buf = NULL;
+    g_q8_aq_cap = 0;
+}
+#endif
+
+static uint8_t *q8_acquire_aq_ws(size_t bytes, int *out_claimed) {
+    *out_claimed = 0;
+    if (__atomic_exchange_n(&g_q8_aq_busy, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (bytes > g_q8_aq_cap) {
+            size_t ncap = bytes < (6u << 20) ? (6u << 20) : bytes;
+            uint8_t *nb = realloc(g_q8_aq_buf, ncap);
+            if (nb) {
+                g_q8_aq_buf = nb;
+                g_q8_aq_cap = ncap;
+            }
+        }
+        if (g_q8_aq_cap >= bytes && g_q8_aq_buf) {
+            *out_claimed = 1;
+            return g_q8_aq_buf;
+        }
+        __atomic_store_n(&g_q8_aq_busy, 0, __ATOMIC_RELEASE);
+    }
+    return malloc(bytes);
+}
+
+static void q8_release_aq_ws(uint8_t *p, int claimed) {
+    if (claimed) __atomic_store_n(&g_q8_aq_busy, 0, __ATOMIC_RELEASE);
+    else free(p);
+}
+
 #if defined(__x86_64__)
 static int                 g_q8_pack_busy = 0;
 static size_t              g_q8_pack_cap  = 0;
@@ -1318,7 +1356,8 @@ int matmul_q8_0_f32_cols_cpu(const float *A, const uint8_t *B_q8, float *C,
     const size_t row_bytes = (K / 32u) * 34u;
     const size_t total_bytes = M * row_bytes;
     uint8_t stack_buf[16384];
-    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
+    int claimed_aq = 0;
+    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : q8_acquire_aq_ws(total_bytes, &claimed_aq);
     if (!aq) return -1;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (!omp_in_parallel() && M >= 16u)
@@ -1326,7 +1365,7 @@ int matmul_q8_0_f32_cols_cpu(const float *A, const uint8_t *B_q8, float *C,
     for (size_t m = 0; m < M; m++) q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
     int rc = matmul_q8_0_prequant_cols_cpu(aq, B_q8 + col_beg * row_bytes,
                                            C + col_beg, M, col_end - col_beg, N, K);
-    if (aq != stack_buf) free(aq);
+    if (aq != stack_buf) q8_release_aq_ws(aq, claimed_aq);
     return rc;
 }
 
@@ -1338,7 +1377,8 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
     size_t row_bytes = (K / 32) * 34;
     size_t total_bytes = M * row_bytes;
     uint8_t stack_buf[16384];
-    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : malloc(total_bytes);
+    int claimed_aq = 0;
+    uint8_t *aq = total_bytes <= sizeof(stack_buf) ? stack_buf : q8_acquire_aq_ws(total_bytes, &claimed_aq);
     if (!aq) return -1;
 
 #ifdef _OPENMP
@@ -1348,7 +1388,7 @@ int matmul_q8_0_f32(const float *A, const uint8_t *B_q8, float *C,
         q8_0_quant_row(A + m * K, aq + m * row_bytes, K);
     }
     int rc = matmul_q8_0_prequant(aq, B_q8, C, M, N, K);
-    if (aq != stack_buf) free(aq);
+    if (aq != stack_buf) q8_release_aq_ws(aq, claimed_aq);
     return rc;
 }
 
@@ -1919,6 +1959,93 @@ static float q4k_q8k_dot(const uint8_t *q4, const uint8_t *q8, size_t blocks) {
     return (float) sub;
 }
 
+int matmul_dual_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                                 float *C0, float *C1, size_t M, size_t N, size_t K) {
+    if (!A_q8k || !B0 || !B1 || !C0 || !C1 || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+#if defined(__x86_64__)
+    const size_t nb = K / 256u;
+    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if ((M >= 4u || (M >= 2u && N >= 512u)) && (N & 3u) == 0u && nb <= 8u && xk->q2k_dual_fast) {
+        return xk->q2k_dual_fast(A_q8k, B0, B1, C0, C1, M, N, nb);
+    }
+    if ((M == 1u || (M >= 3u && M <= 4u)) && (N & 3u) == 0u && xk->q2k_mx4) {
+        const size_t nq  = N / 4u;
+        const size_t tot = nq * 2u;
+        const size_t rb  = nb * 84u;
+        const size_t rba = nb * 292u;
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(N * 2u, K))
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t g_beg = 0, g_end = tot;
+            qwen4_omp_range(tot, tid, nth, &g_beg, &g_end);
+            for (size_t gq = g_beg; gq < g_end; gq++) {
+                const uint8_t *Bm = (gq < nq) ? B0 : B1;
+                float *Cm = (gq < nq) ? C0 : C1;
+                const size_t q = (gq < nq) ? gq : (gq - nq);
+                const size_t n = 4u * q;
+                xk->q2k_mx4(A_q8k, rba, M,
+                            Bm + (n + 0u) * rb, Bm + (n + 1u) * rb,
+                            Bm + (n + 2u) * rb, Bm + (n + 3u) * rb,
+                            nb, &Cm[n], N);
+            }
+        }
+        return 0;
+    }
+#endif
+    if (matmul_q2k_q8k_prequant(A_q8k, B0, C0, M, N, K) != 0) return -1;
+    return matmul_q2k_q8k_prequant(A_q8k, B1, C1, M, N, K);
+}
+
+int matmul_dual_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                                 float *C0, float *C1, size_t M, size_t N, size_t K) {
+    if (!A_q8k || !B0 || !B1 || !C0 || !C1 || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
+#if defined(__x86_64__)
+    const size_t nb = K / 256u;
+    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
+    if ((M >= 4u || (M >= 2u && N >= (K == 2048u ? 512u : 2048u))) &&
+        (N % 4u) == 0u && nb <= 8u && xk->q4k_dual_fast) {
+        return xk->q4k_dual_fast(A_q8k, B0, B1, C0, C1, M, N, nb);
+    }
+    if ((M == 1u || (M >= 3u && M <= 4u)) && (N % 4u) == 0u && xk->q4k_mx4) {
+        const size_t nq  = N / 4u;
+        const size_t tot = nq * 2u;
+        const size_t rb  = nb * 144u;
+        const size_t rba = nb * 292u;
+#ifdef _OPENMP
+#pragma omp parallel if (QUANT_CAN_OMP(N * 2u, K))
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t g_beg = 0, g_end = tot;
+            qwen4_omp_range(tot, tid, nth, &g_beg, &g_end);
+            for (size_t gq = g_beg; gq < g_end; gq++) {
+                const uint8_t *Bm = (gq < nq) ? B0 : B1;
+                float *Cm = (gq < nq) ? C0 : C1;
+                const size_t q = (gq < nq) ? gq : (gq - nq);
+                const size_t n = 4u * q;
+                xk->q4k_mx4(A_q8k, rba, M,
+                            Bm + (n + 0u) * rb, Bm + (n + 1u) * rb,
+                            Bm + (n + 2u) * rb, Bm + (n + 3u) * rb,
+                            nb, &Cm[n], N);
+            }
+        }
+        return 0;
+    }
+#endif
+    if (matmul_q4k_q8k_prequant(A_q8k, B0, C0, M, N, K) != 0) return -1;
+    return matmul_q4k_q8k_prequant(A_q8k, B1, C1, M, N, K);
+}
+
 int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
                             float *C, size_t M, size_t N, size_t K) {
     if (!A_q8k || !B_q2k || !C || M == 0 || N == 0 || K == 0 || (K % 256) != 0) return -1;
@@ -1928,7 +2055,7 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
     if ((M >= 4u || (M >= 2u && N >= 512u)) && (N & 3u) == 0u && nb <= 8u && xk->q2k_mm_fast) {
         return xk->q2k_mm_fast(A_q8k, B_q2k, C, M, N, nb);
     }
-    if (M >= 3u && M <= 4u && (N & 3u) == 0u && xk->q2k_mx4) {
+    if ((M == 1u || (M >= 3u && M <= 4u)) && (N & 3u) == 0u && xk->q2k_mx4) {
         const size_t nq  = N / 4u;
         const size_t rb  = nb * 84u;
         const size_t rba = nb * 292u;
@@ -2147,7 +2274,7 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
         (N % 4u) == 0u && nb <= 8u && xk->q4k_mm_fast) {
         return xk->q4k_mm_fast(A_q8k, B_q4k, C, M, N, nb);
     }
-    if (M >= 3u && M <= 4u && (N % 4u) == 0u && xk->q4k_mx4) {
+    if ((M == 1u || (M >= 3u && M <= 4u)) && (N % 4u) == 0u && xk->q4k_mx4) {
         const size_t nq  = N / 4u;
         const size_t rb  = nb * 144u;
         const size_t rba = nb * 292u;

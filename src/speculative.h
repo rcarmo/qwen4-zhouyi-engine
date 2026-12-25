@@ -58,6 +58,8 @@ typedef struct {
     const float      *hnorm;             /* blk.40.nextn.hnorm.weight   [8192] F32 */
     const void       *eh_proj;           /* blk.40.nextn.eh_proj.weight [4096, 2048] Q8_0/BF16/F32 */
     uint32_t          eh_proj_type;
+    uint8_t          *owned_eh_e;        /* split W_eh[:, 0:2048]    [2048, 2048] Q8_0 (4.46 MiB) */
+    uint8_t          *owned_eh_h;        /* split W_eh[:, 2048:4096] [2048, 2048] Q8_0 (4.46 MiB) */
 
     hc_ctx            hc_attn;
     attention_ctx     qsa;

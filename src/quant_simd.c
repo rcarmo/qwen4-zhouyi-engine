@@ -1704,14 +1704,16 @@ static AVX2_ATTR inline void store_transpose8x8_ps(float *C, size_t ldc,
     _mm256_storeu_ps(C + 7u * ldc, _mm256_permute2f128_ps(s3, s7, 0x31));
 }
 
-static VNNI_ATTR int q4k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q4k, float *C,
-                                      size_t M, size_t N, size_t nb) {
+static VNNI_ATTR int q4k_mm_dual_vnni_fast(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                                           float *C0, float *C1, size_t M, size_t N, size_t nb) {
     if (M < 2u || (N & 3u) != 0 || nb == 0 || nb > 8u) return -1;
     const size_t rb_a = nb * 292u;
     const size_t rb_b = nb * 144u;
     const size_t m_strip = 64u;
     const int use_8col = ((N & 7u) == 0u);
     const size_t ng = use_8col ? (N / 8u) : (N / 4u);
+    const size_t n_mat = (B1 && C1) ? 2u : 1u;
+    const size_t tot_g = ng * n_mat;
 
     for (size_t ms0 = 0; ms0 < M; ms0 += m_strip) {
         const size_t cnt  = (ms0 + m_strip <= M) ? m_strip : (M - ms0);
@@ -1720,7 +1722,7 @@ static VNNI_ATTR int q4k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q4k
         q8k_pack8_strip(A_q8k + ms0 * rb_a, cnt, nb, sp_buf);
 
 #ifdef _OPENMP
-#pragma omp parallel if (!omp_in_parallel() && (N * nb >= 256u))
+#pragma omp parallel if (!omp_in_parallel() && (N * n_mat * nb >= 256u))
 #endif
         {
 #ifdef _OPENMP
@@ -1728,14 +1730,17 @@ static VNNI_ATTR int q4k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q4k
 #else
             int tid = 0, nth = 1;
 #endif
-            size_t g_beg = 0, g_end = ng;
-            qwen4_omp_range(ng, tid, nth, &g_beg, &g_end);
+            size_t g_beg = 0, g_end = tot_g;
+            qwen4_omp_range(tot_g, tid, nth, &g_beg, &g_end);
             uint8_t wq[8][8 * 256] __attribute__((aligned(32)));
             float   wd[8][8 * 8]   __attribute__((aligned(32)));
             float   wm[8][8 * 8]   __attribute__((aligned(32)));
 
             if (use_8col) {
-                for (size_t q = g_beg; q < g_end; q++) {
+                for (size_t gq = g_beg; gq < g_end; gq++) {
+                    const uint8_t *B_q4k = (gq < ng) ? B0 : B1;
+                    float *C = (gq < ng) ? C0 : C1;
+                    const size_t q = (gq < ng) ? gq : (gq - ng);
                     const size_t n0 = q * 8u;
                     for (size_t c = 0; c < 8u; c++)
                         q4k_unpack_l1_row(B_q4k + (n0 + c) * rb_b, nb, wq[c], wd[c], wm[c]);
@@ -1806,7 +1811,10 @@ static VNNI_ATTR int q4k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q4k
                     }
                 }
             } else {
-                for (size_t q = g_beg; q < g_end; q++) {
+                for (size_t gq = g_beg; gq < g_end; gq++) {
+                    const uint8_t *B_q4k = (gq < ng) ? B0 : B1;
+                    float *C = (gq < ng) ? C0 : C1;
+                    const size_t q = (gq < ng) ? gq : (gq - ng);
                     const size_t n0 = q * 4u;
                     for (size_t c = 0; c < 4u; c++)
                         q4k_unpack_l1_row(B_q4k + (n0 + c) * rb_b, nb, wq[c], wd[c], wm[c]);
@@ -1861,6 +1869,11 @@ static VNNI_ATTR int q4k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q4k
     return 0;
 }
 
+static VNNI_ATTR int q4k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q4k, float *C,
+                                      size_t M, size_t N, size_t nb) {
+    return q4k_mm_dual_vnni_fast(A_q8k, B_q4k, NULL, C, NULL, M, N, nb);
+}
+
 static AVX2_ATTR inline void q2k_unpack_l1_row(const uint8_t *w_q2k, size_t nb,
                                                uint8_t *wu_out, uint8_t *wm_out,
                                                float *wd_out, float *wdm_out) {
@@ -1888,14 +1901,16 @@ static AVX2_ATTR inline void q2k_unpack_l1_row(const uint8_t *w_q2k, size_t nb,
     }
 }
 
-static VNNI_ATTR int q2k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q2k, float *C,
-                                      size_t M, size_t N, size_t nb) {
+static VNNI_ATTR int q2k_mm_dual_vnni_fast(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                                           float *C0, float *C1, size_t M, size_t N, size_t nb) {
     if (M < 2u || (N & 3u) != 0 || nb == 0 || nb > 8u) return -1;
     const size_t rb_a = nb * 292u;
     const size_t rb_b = nb * 84u;
     const size_t m_strip = 64u;
     const int use_8col = ((N & 7u) == 0u);
     const size_t ng = use_8col ? (N / 8u) : (N / 4u);
+    const size_t n_mat = (B1 && C1) ? 2u : 1u;
+    const size_t tot_g = ng * n_mat;
 
     for (size_t ms0 = 0; ms0 < M; ms0 += m_strip) {
         const size_t cnt  = (ms0 + m_strip <= M) ? m_strip : (M - ms0);
@@ -1904,7 +1919,7 @@ static VNNI_ATTR int q2k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q2k
         q8k_pack8_strip(A_q8k + ms0 * rb_a, cnt, nb, sp_buf);
 
 #ifdef _OPENMP
-#pragma omp parallel if (!omp_in_parallel() && (N * nb >= 256u))
+#pragma omp parallel if (!omp_in_parallel() && (N * n_mat * nb >= 256u))
 #endif
         {
 #ifdef _OPENMP
@@ -1912,14 +1927,17 @@ static VNNI_ATTR int q2k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q2k
 #else
             int tid = 0, nth = 1;
 #endif
-            size_t g_beg = 0, g_end = ng;
-            qwen4_omp_range(ng, tid, nth, &g_beg, &g_end);
+            size_t g_beg = 0, g_end = tot_g;
+            qwen4_omp_range(tot_g, tid, nth, &g_beg, &g_end);
             uint8_t wu[8][8 * 256] __attribute__((aligned(32)));
             uint8_t wm[8][8 * 16]  __attribute__((aligned(32)));
             float   wd[8][8], wdm[8][8];
 
             if (use_8col) {
-                for (size_t q = g_beg; q < g_end; q++) {
+                for (size_t gq = g_beg; gq < g_end; gq++) {
+                    const uint8_t *B_q2k = (gq < ng) ? B0 : B1;
+                    float *C = (gq < ng) ? C0 : C1;
+                    const size_t q = (gq < ng) ? gq : (gq - ng);
                     const size_t n0 = q * 8u;
                     for (size_t c = 0; c < 8u; c++)
                         q2k_unpack_l1_row(B_q2k + (n0 + c) * rb_b, nb, wu[c], wm[c], wd[c], wdm[c]);
@@ -2004,7 +2022,10 @@ static VNNI_ATTR int q2k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q2k
                     }
                 }
             } else {
-                for (size_t q = g_beg; q < g_end; q++) {
+                for (size_t gq = g_beg; gq < g_end; gq++) {
+                    const uint8_t *B_q2k = (gq < ng) ? B0 : B1;
+                    float *C = (gq < ng) ? C0 : C1;
+                    const size_t q = (gq < ng) ? gq : (gq - ng);
                     const size_t n0 = q * 4u;
                     for (size_t c = 0; c < 4u; c++)
                         q2k_unpack_l1_row(B_q2k + (n0 + c) * rb_b, nb, wu[c], wm[c], wd[c], wdm[c]);
@@ -2067,6 +2088,11 @@ static VNNI_ATTR int q2k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q2k
         }
     }
     return 0;
+}
+
+static VNNI_ATTR int q2k_mm_vnni_fast(const uint8_t *A_q8k, const uint8_t *B_q2k, float *C,
+                                      size_t M, size_t N, size_t nb) {
+    return q2k_mm_dual_vnni_fast(A_q8k, B_q2k, NULL, C, NULL, M, N, nb);
 }
 
 /* ============================================================================
@@ -2446,7 +2472,7 @@ static const qwen4_x86_kernels avx2_kernels = {
     q2k_pair_avx2, q4k_pair_avx2, q2k_quad_avx2, q4k_quad_avx2,
     q2k_mx1_avx2, q4k_mx1_avx2, NULL, NULL,
     q8_prep_avx2, q8_mx2_avx2, q8_mx4_avx2, q8_mx8_avx2, NULL, NULL, NULL, NULL, NULL,
-    q2h_pair_avx2, q2h_quad_avx2, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_avx2, q2h_quad_avx2, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
     NULL, NULL
 };
 static const qwen4_x86_kernels vnni_kernels = {
@@ -2455,7 +2481,7 @@ static const qwen4_x86_kernels vnni_kernels = {
     q2k_pair_vnni, q4k_pair_vnni, q2k_quad_vnni, q4k_quad_vnni,
     q2k_mx1_vnni, q4k_mx1_vnni, NULL, NULL,
     q8_prep_avx2, q8_mx2_vnni, q8_mx4_vnni, q8_mx8_vnni, q8_pack8_avx2, q8_pack8x8_vnni, q8_pack8x4_vnni, q8_pack4_avx2, q8_pack4x8_vnni,
-    q2h_pair_vnni, q2h_quad_vnni, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_vnni, q2h_quad_vnni, NULL, bf16_mm_avx2, f16_mm_avx2, NULL, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
     NULL, NULL
 };
 static const qwen4_x86_kernels avx2_fast_kernels = {
@@ -2464,7 +2490,7 @@ static const qwen4_x86_kernels avx2_fast_kernels = {
     q2k_pair_avx2, q4k_pair_avx2, q2k_quad_avx2, q4k_quad_avx2,
     q2k_mx1_avx2, q4k_mx1_avx2, NULL, NULL,
     q8_prep_avx2, q8_mx2_avx2, q8_mx4_avx2, q8_mx8_avx2, NULL, NULL, NULL, NULL, NULL,
-    q2h_pair_avx2, q2h_quad_avx2, NULL, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_avx2, q2h_quad_avx2, NULL, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, NULL, NULL, NULL, NULL, q8_quant_avx2, q8k_quant_avx2,
     silu_vec_avx2, sigmoid_vec_avx2
 };
 static const qwen4_x86_kernels vnni_fast_kernels = {
@@ -2473,7 +2499,7 @@ static const qwen4_x86_kernels vnni_fast_kernels = {
     q2k_pair_vnni, q4k_pair_vnni, q2k_quad_vnni, q4k_quad_vnni,
     q2k_mx1_vnni, q4k_mx1_vnni, q2k_mx4_vnni_fast, q4k_mx4_vnni_fast,
     q8_prep_avx2, q8_mx2_vnni, q8_mx4_vnni, q8_mx8_vnni, q8_pack8_avx2, q8_pack8x8_vnni, q8_pack8x4_vnni, q8_pack4_avx2, q8_pack4x8_vnni,
-    q2h_pair_vnni, q2h_quad_vnni, q2h_oct_vnni, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, q2k_mm_vnni_fast, q4k_mm_vnni_fast, q8_quant_avx2, q8k_quant_avx2,
+    q2h_pair_vnni, q2h_quad_vnni, q2h_oct_vnni, bf16_mm_avx2, f16_mm_avx2, f32_mm_avx2, q2k_mm_vnni_fast, q4k_mm_vnni_fast, q2k_mm_dual_vnni_fast, q4k_mm_dual_vnni_fast, q8_quant_avx2, q8k_quant_avx2,
     silu_vec_avx2, sigmoid_vec_avx2
 };
 static const qwen4_x86_kernels scalar_kernels = { .name = "scalar" };

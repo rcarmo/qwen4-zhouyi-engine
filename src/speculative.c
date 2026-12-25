@@ -499,6 +499,28 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
         }
     }
 
+    /* Split `eh_proj [2048, 4096]` Q8_0 into `owned_eh_e [2048, 2048]` + `owned_eh_h [2048, 2048]`
+     * so `e_norm(t) @ W_e^T` is computed ONCE per token instead of 4x across streams (-37.5% FLOPs)! */
+    if (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->eh_proj) {
+        const size_t half_rb = (QWEN4_N_EMBD / 32u) * 34u;
+        const size_t full_rb = 2u * half_rb;
+        const size_t half_sz = (size_t) QWEN4_N_EMBD * half_rb;
+        uint8_t *we = qwen4_alloc_huge(half_sz);
+        uint8_t *wh = qwen4_alloc_huge(half_sz);
+        if (we && wh) {
+            const uint8_t *src = (const uint8_t *) mtp->eh_proj;
+            for (size_t r = 0; r < QWEN4_N_EMBD; r++) {
+                memcpy(we + r * half_rb, src + r * full_rb,           half_rb);
+                memcpy(wh + r * half_rb, src + r * full_rb + half_rb, half_rb);
+            }
+            mtp->owned_eh_e = we;
+            mtp->owned_eh_h = wh;
+        } else {
+            free(we);
+            free(wh);
+        }
+    }
+
     size_t mtp_ctx_cap = (trunk && trunk->context_len > 0) ? trunk->context_len : QWEN4_DEFAULT_CONTEXT;
     mtp->kv_cache = qwen4_attention_state_create(mtp_ctx_cap);
     if (!mtp->kv_cache) goto fail;
@@ -553,6 +575,8 @@ void qwen4_mtp_cleanup(qwen4_mtp_ctx *mtp) {
     expert_router_cleanup(&mtp->router);
     shared_expert_cleanup(&mtp->shared_expert);
     qwen4_attention_state_free(mtp->kv_cache);
+    free(mtp->owned_eh_e);
+    free(mtp->owned_eh_h);
     free(mtp->owned_gate_exps);
     free(mtp->owned_up_exps);
     free(mtp->owned_down_exps);
@@ -891,11 +915,14 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
     const int use_npu_eh = (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->qsa.npu && mtp->qsa.npu->ready &&
                             (n_tokens * QWEN4_HC_STREAMS) >= NPU_DENSE_MIN_ROWS);
     const int fuse_eh_q8 = (mtp->eh_proj_type == GGML_T_Q8_0 && !use_npu_eh);
+    const int use_split_eh = (fuse_eh_q8 && mtp->owned_eh_e && mtp->owned_eh_h && n_tokens >= 2u);
     const size_t q8_half_rb = (QWEN4_N_EMBD / 32u) * 34u;
     const size_t q8_full_rb = 2u * q8_half_rb;
 
     float   concat_stack[5u * QWEN4_HC_STREAMS * 2u * QWEN4_N_EMBD];
     uint8_t eh_q8_stack[5u * QWEN4_HC_STREAMS * 2u * (QWEN4_N_EMBD / 32u) * 34u];
+    uint8_t eq8_stack[5u * (QWEN4_N_EMBD / 32u) * 34u];
+    float   eproj_stack[5u * QWEN4_N_EMBD];
     float   res_stack[5u * QWEN4_HC_DIM];
     float   mixed_stack[5u * QWEN4_N_EMBD];
     float   inject_stack[5u * QWEN4_HC_STREAMS];
@@ -904,14 +931,19 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
     float   *concat_eh = fuse_eh_q8 ? concat_stack
                        : (n_tokens <= 5 ? concat_stack : malloc(n_tokens * QWEN4_HC_STREAMS * concat_width * sizeof(float)));
     uint8_t *eh_q8     = !fuse_eh_q8 ? eh_q8_stack
-                       : (n_tokens <= 5 ? eh_q8_stack : malloc(n_tokens * QWEN4_HC_STREAMS * q8_full_rb));
+                       : (n_tokens <= 5 ? eh_q8_stack
+                          : malloc(n_tokens * QWEN4_HC_STREAMS * (use_split_eh ? q8_half_rb : q8_full_rb)));
+    uint8_t *e_q8      = !use_split_eh ? eq8_stack
+                       : (n_tokens <= 5 ? eq8_stack : malloc(n_tokens * q8_half_rb));
+    float   *e_proj    = !use_split_eh ? eproj_stack
+                       : (n_tokens <= 5 ? eproj_stack : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float)));
     float   *res_hc    = n_tokens <= 5 ? res_stack    : malloc(n_tokens * QWEN4_HC_DIM * sizeof(float));
     float   *mixed     = n_tokens <= 5 ? mixed_stack  : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
     float   *inject    = n_tokens <= 5 ? inject_stack : malloc(n_tokens * QWEN4_HC_STREAMS * sizeof(float));
     float   *blk_out   = n_tokens <= 5 ? blk_stack    : malloc(n_tokens * QWEN4_N_EMBD * sizeof(float));
     int rc = -1;
 
-    if (!concat_eh || !eh_q8 || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
+    if (!concat_eh || !eh_q8 || !e_q8 || !e_proj || !res_hc || !mixed || !inject || !blk_out) goto cleanup;
 
     for (size_t t = 0; t < n_tokens; t++) {
         if (tokens[t] < 0 || tokens[t] >= QWEN4_VOCAB_SIZE) goto cleanup;
@@ -942,7 +974,16 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
         spec_rms_norm_copy(src_emb, mtp->enorm, QWEN4_N_EMBD, mtp->rms_eps, e_norm);
 
         const float *h_tok = h_in_rows + t * QWEN4_HC_DIM;
-        if (fuse_eh_q8) {
+        if (use_split_eh) {
+            q8_0_quant_row(e_norm, e_q8 + t * q8_half_rb, QWEN4_N_EMBD);
+            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                float h_ns[QWEN4_N_EMBD];
+                spec_rms_norm_copy(h_tok + (size_t) s * QWEN4_N_EMBD,
+                                   mtp->hnorm + (size_t) s * QWEN4_N_EMBD,
+                                   QWEN4_N_EMBD, mtp->rms_eps, h_ns);
+                q8_0_quant_row(h_ns, eh_q8 + (t * QWEN4_HC_STREAMS + (size_t) s) * q8_half_rb, QWEN4_N_EMBD);
+            }
+        } else if (fuse_eh_q8) {
             /* Quantise `e_norm` ONCE per token and fuse `h_norm` -> Q8_0 directly in L1 cache! */
             uint8_t eq_loc[(QWEN4_N_EMBD / 32u) * 34u];
             q8_0_quant_row(e_norm, eq_loc, QWEN4_N_EMBD);
@@ -967,7 +1008,25 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
         }
     }
 
-    if (fuse_eh_q8) {
+    if (use_split_eh) {
+        if (matmul_q8_0_prequant_cols_cpu(e_q8, mtp->owned_eh_e, e_proj,
+                                          n_tokens, QWEN4_N_EMBD,
+                                          QWEN4_N_EMBD, QWEN4_N_EMBD) != 0 ||
+            matmul_q8_0_prequant_cols_cpu(eh_q8, mtp->owned_eh_h, res_hc,
+                                          n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD,
+                                          QWEN4_N_EMBD, QWEN4_N_EMBD) != 0)
+            goto cleanup;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_tokens >= 8)
+#endif
+        for (size_t t = 0; t < n_tokens; t++) {
+            const float *ep = e_proj + t * QWEN4_N_EMBD;
+            for (int s = 0; s < QWEN4_HC_STREAMS; s++) {
+                float *rh = res_hc + (t * QWEN4_HC_STREAMS + (size_t) s) * QWEN4_N_EMBD;
+                for (int d = 0; d < QWEN4_N_EMBD; d++) rh[d] += ep[d];
+            }
+        }
+    } else if (fuse_eh_q8) {
         if (matmul_q8_0_prequant_cols_cpu(eh_q8, (const uint8_t *) mtp->eh_proj, res_hc,
                                           n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD,
                                           QWEN4_N_EMBD, concat_width) != 0)
@@ -1096,6 +1155,8 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
 cleanup:
     if (concat_eh != concat_stack) free(concat_eh);
     if (eh_q8     != eh_q8_stack)  free(eh_q8);
+    if (e_q8      != eq8_stack)    free(e_q8);
+    if (e_proj    != eproj_stack)  free(e_proj);
     if (res_hc    != res_stack)    free(res_hc);
     if (mixed     != mixed_stack)  free(mixed);
     if (inject    != inject_stack) free(inject);
@@ -1188,27 +1249,29 @@ int qwen4_mtp_catchup(qwen4_mtp_ctx *mtp, const int *tokens,
         return 0;
     }
 
-    /* Strip-mine catchup in 128-token L3-resident slices (`4 MiB` max, zero 128 MiB mmap/munmap!) */
-    const size_t mtp_strip = 128u;
-    float *h_in = malloc((n_tokens < mtp_strip ? n_tokens : mtp_strip) * QWEN4_HC_DIM * sizeof(float));
+    /* Strip-mine catchup in 512-token slices; only token 0 needs `pending_h`, while all
+     * subsequent strips pass `h_after_rows + (off - 1) * 8192` ZERO-COPY (saving 64+ MiB memcpy!) */
+    const size_t mtp_strip = 512u;
+    const size_t first_sl = (n_tokens < mtp_strip) ? n_tokens : mtp_strip;
+    float *h_in = malloc(first_sl * QWEN4_HC_DIM * sizeof(float));
     if (!h_in) return -1;
 
-    int rc = 0;
-    for (size_t off = 0; off < n_tokens; off += mtp_strip) {
+    memcpy(h_in, mtp->pending_h, QWEN4_HC_DIM * sizeof(float));
+    if (first_sl > 1u) {
+        memcpy(h_in + QWEN4_HC_DIM, h_after_rows, (first_sl - 1u) * QWEN4_HC_DIM * sizeof(float));
+    }
+    int rc = qwen4_mtp_forward(mtp, tokens, h_in, first_sl, 0, NULL, NULL, NULL, NULL);
+    free(h_in);
+    for (size_t off = first_sl; rc == 0 && off < n_tokens; off += mtp_strip) {
         const size_t sl = (off + mtp_strip <= n_tokens) ? mtp_strip : (n_tokens - off);
-        for (size_t i = 0; i < sl; i++) {
-            const size_t g = off + i;
-            const float *src = (g == 0) ? mtp->pending_h : (h_after_rows + (g - 1u) * QWEN4_HC_DIM);
-            memcpy(h_in + i * QWEN4_HC_DIM, src, QWEN4_HC_DIM * sizeof(float));
-        }
-        rc = qwen4_mtp_forward(mtp, tokens + off, h_in, sl, 0, NULL, NULL, NULL, NULL);
-        if (rc != 0) break;
+        rc = qwen4_mtp_forward(mtp, tokens + off,
+                               h_after_rows + (off - 1u) * QWEN4_HC_DIM,
+                               sl, 0, NULL, NULL, NULL, NULL);
     }
     if (rc == 0) {
         memcpy(mtp->pending_h, h_after_rows + (n_tokens - 1u) * QWEN4_HC_DIM,
                QWEN4_HC_DIM * sizeof(float));
     }
-    free(h_in);
     return rc;
 }
 
@@ -2836,6 +2899,14 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             if (vc >= 64 && vc <= 4096) max_chunk = (size_t) vc;
         }
         size_t chunk = rem > max_chunk ? max_chunk : rem;
+        /* Avoid leaving a tiny `< 512`-row tail chunk with low GEMM/MoE arithmetic intensity:
+         * split into two balanced 256-token-aligned chunks so prefix checkpoints stay intact! */
+        if (rem > max_chunk && rem < max_chunk + 512u && max_chunk >= 1024u) {
+            size_t half_aligned = ((rem / 2u) + 255u) & ~255ULL;
+            if (half_aligned >= 512u && half_aligned <= max_chunk && (rem - half_aligned) >= 512u) {
+                chunk = half_aligned;
+            }
+        }
         const int is_last_chunk = (cursor + chunk == n_prompt);
         float *chunk_h = use_mtp ? session_ensure_h(sess, chunk) : NULL;
         if (use_mtp && !chunk_h) goto cleanup;
