@@ -169,27 +169,41 @@ static LAYERS_AVX2 inline void gdn_stream128_x86(float *dst, const float *src) {
     }
 }
 
+/* Spill-free 2-pass (2x4 + 2x4) WY GEMM: uses <=14 of 16 YMM registers (eliminates 8-YMM stack spill!)
+ * while preserving `hsum256_ps` reduction order for exact `vllm#75424` WY-vs-sequential parity! */
 static LAYERS_AVX2 inline void wy_gemm_4x4_x86(const float *s0, const float *s1, const float *s2, const float *s3,
                                                const float *k0, const float *k1, const float *k2, const float *k3,
                                                float out[4][4]) {
-    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
-    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
-    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps(), c23 = _mm256_setzero_ps();
-    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps(), c33 = _mm256_setzero_ps();
-    for (int i = 0; i < 128; i += 8) {
-        __m256 sv0 = _mm256_loadu_ps(s0 + i), sv1 = _mm256_loadu_ps(s1 + i);
-        __m256 sv2 = _mm256_loadu_ps(s2 + i), sv3 = _mm256_loadu_ps(s3 + i);
-        __m256 kv0 = _mm256_loadu_ps(k0 + i), kv1 = _mm256_loadu_ps(k1 + i);
-        __m256 kv2 = _mm256_loadu_ps(k2 + i), kv3 = _mm256_loadu_ps(k3 + i);
-        c00 = _mm256_fmadd_ps(sv0, kv0, c00); c01 = _mm256_fmadd_ps(sv1, kv0, c01); c02 = _mm256_fmadd_ps(sv2, kv0, c02); c03 = _mm256_fmadd_ps(sv3, kv0, c03);
-        c10 = _mm256_fmadd_ps(sv0, kv1, c10); c11 = _mm256_fmadd_ps(sv1, kv1, c11); c12 = _mm256_fmadd_ps(sv2, kv1, c12); c13 = _mm256_fmadd_ps(sv3, kv1, c13);
-        c20 = _mm256_fmadd_ps(sv0, kv2, c20); c21 = _mm256_fmadd_ps(sv1, kv2, c21); c22 = _mm256_fmadd_ps(sv2, kv2, c22); c23 = _mm256_fmadd_ps(sv3, kv2, c23);
-        c30 = _mm256_fmadd_ps(sv0, kv3, c30); c31 = _mm256_fmadd_ps(sv1, kv3, c31); c32 = _mm256_fmadd_ps(sv2, kv3, c32); c33 = _mm256_fmadd_ps(sv3, kv3, c33);
+    {
+        __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+        __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+        for (int i = 0; i < 128; i += 8) {
+            __m256 sv0 = _mm256_loadu_ps(s0 + i), sv1 = _mm256_loadu_ps(s1 + i);
+            __m256 sv2 = _mm256_loadu_ps(s2 + i), sv3 = _mm256_loadu_ps(s3 + i);
+            __m256 kv0 = _mm256_loadu_ps(k0 + i), kv1 = _mm256_loadu_ps(k1 + i);
+            c00 = _mm256_fmadd_ps(sv0, kv0, c00); c01 = _mm256_fmadd_ps(sv1, kv0, c01);
+            c02 = _mm256_fmadd_ps(sv2, kv0, c02); c03 = _mm256_fmadd_ps(sv3, kv0, c03);
+            c10 = _mm256_fmadd_ps(sv0, kv1, c10); c11 = _mm256_fmadd_ps(sv1, kv1, c11);
+            c12 = _mm256_fmadd_ps(sv2, kv1, c12); c13 = _mm256_fmadd_ps(sv3, kv1, c13);
+        }
+        out[0][0] = hsum256_ps(c00); out[0][1] = hsum256_ps(c01); out[0][2] = hsum256_ps(c02); out[0][3] = hsum256_ps(c03);
+        out[1][0] = hsum256_ps(c10); out[1][1] = hsum256_ps(c11); out[1][2] = hsum256_ps(c12); out[1][3] = hsum256_ps(c13);
     }
-    out[0][0] = hsum256_ps(c00); out[0][1] = hsum256_ps(c01); out[0][2] = hsum256_ps(c02); out[0][3] = hsum256_ps(c03);
-    out[1][0] = hsum256_ps(c10); out[1][1] = hsum256_ps(c11); out[1][2] = hsum256_ps(c12); out[1][3] = hsum256_ps(c13);
-    out[2][0] = hsum256_ps(c20); out[2][1] = hsum256_ps(c21); out[2][2] = hsum256_ps(c22); out[2][3] = hsum256_ps(c23);
-    out[3][0] = hsum256_ps(c30); out[3][1] = hsum256_ps(c31); out[3][2] = hsum256_ps(c32); out[3][3] = hsum256_ps(c33);
+    {
+        __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps(), c23 = _mm256_setzero_ps();
+        __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps(), c33 = _mm256_setzero_ps();
+        for (int i = 0; i < 128; i += 8) {
+            __m256 sv0 = _mm256_loadu_ps(s0 + i), sv1 = _mm256_loadu_ps(s1 + i);
+            __m256 sv2 = _mm256_loadu_ps(s2 + i), sv3 = _mm256_loadu_ps(s3 + i);
+            __m256 kv2 = _mm256_loadu_ps(k2 + i), kv3 = _mm256_loadu_ps(k3 + i);
+            c20 = _mm256_fmadd_ps(sv0, kv2, c20); c21 = _mm256_fmadd_ps(sv1, kv2, c21);
+            c22 = _mm256_fmadd_ps(sv2, kv2, c22); c23 = _mm256_fmadd_ps(sv3, kv2, c23);
+            c30 = _mm256_fmadd_ps(sv0, kv3, c30); c31 = _mm256_fmadd_ps(sv1, kv3, c31);
+            c32 = _mm256_fmadd_ps(sv2, kv3, c32); c33 = _mm256_fmadd_ps(sv3, kv3, c33);
+        }
+        out[2][0] = hsum256_ps(c20); out[2][1] = hsum256_ps(c21); out[2][2] = hsum256_ps(c22); out[2][3] = hsum256_ps(c23);
+        out[3][0] = hsum256_ps(c30); out[3][1] = hsum256_ps(c31); out[3][2] = hsum256_ps(c32); out[3][3] = hsum256_ps(c33);
+    }
 }
 
 static LAYERS_AVX2 inline void wy_rank_b_update_x86(float *h_work, const float *s_prev,
@@ -2606,13 +2620,15 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         }
     }
 
-    /* Phase 1: single-barrier capacity-weighted causal conv1d + SiLU + Q/K L2 norm + gate/beta.
-     * 8192 channels = 64 groups of 128 channels (groups 0..15 = Q heads, 16..31 = K heads, 32..63 = V heads),
-     * so each thread L2-normalizes its own Q/K head in L1 immediately with zero extra barriers! */
     float prev_hist[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
     memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
 
-    {
+    const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
+    const int need_verify_conv = (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 &&
+                                  seq_len > 2 && seq_len <= 128);
+    const int fuse_conv_wy = (use_wy_gdn && !need_verify_conv);
+
+    if (!fuse_conv_wy) {
         const size_t n_groups = (size_t) seq_len * 64u; /* 64 * 128 = 8192 */
 #ifdef _OPENMP
 #pragma omp parallel if (!omp_in_parallel() && seq_len >= 1)
@@ -2757,7 +2773,6 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
     const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
-    const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
     int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
 #if defined(QWEN4_HAVE_XE)
     if (fuse_core_q8 && qwen4_xe_is_enabled() && (size_t) seq_len >= xe_dense_min_rows())
@@ -2765,7 +2780,390 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #endif
     uint8_t core_q8[16u * (4096u / 32u) * 34u];
 
-    if (use_wy_gdn) {
+    if (fuse_conv_wy) {
+        /* Fused `(kh, kh + 16)` K-head-paired causal conv1d + WY Chunked GDN:
+         *   - Zero `32 MiB` `conv` DRAM writes/reads (conv1d runs directly into L1/L2 `Q_blk/K_blk/V_blk`).
+         *   - Computes `Q_blk`, `K_blk`, `KK_mat`, and `KQ_mat` ONCE per `kh` and shares them across
+         *     both V-heads `h = kh` and `h = kh + 16` (-50% Q/K conv1d & dot products!). */
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+            int nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            for (int t = tid; t < seq_len; t += nth) {
+                const float *ba_t = ba + (size_t) t * 64u;
+                float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
+                float *betas_t = betas + (size_t) t * QWEN4_SSM_V_HEADS;
+                for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+                    betas_t[h] = sigmoid_f32(ba_t[h]);
+                    float x = ba_t[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
+                    float softplus = x > 20.0f ? x : log1pf(expf(x));
+                    gates_t[h] = expf(ctx->ssm_a[h] * softplus);
+                }
+            }
+#ifdef _OPENMP
+#pragma omp barrier
+#endif
+            size_t kh_beg = 0, kh_end = (size_t) QWEN4_SSM_K_HEADS;
+            qwen4_omp_range((size_t) QWEN4_SSM_K_HEADS, tid, nth, &kh_beg, &kh_end);
+
+            for (size_t kh_u = kh_beg; kh_u < kh_end; kh_u++) {
+                const int kh = (int) kh_u;
+                float Q_blk[64][128], K_blk[64][128], V_blk[64][128];
+                float KK_mat[64][64], KQ_mat[64][64];
+                float Delta[64][128], P_mat[64][128], L_mat[64][64], D_mat[64][64];
+                double gamma[64];
+                float egamma[64], inv_egamma[64], beta_c[64];
+
+                for (int c0 = 0; c0 < seq_len; c0 += 64) {
+                    const int B = (c0 + 64 <= seq_len) ? 64 : (seq_len - c0);
+                    const int c_end = c0 + B;
+
+                    int has_interior_snap = 0;
+                    for (int s = 0; s < n_snaps; s++) {
+                        int sidx = snap_indices[s];
+                        if (snap_bases[s] && sidx >= c0 && sidx < c_end - 1) {
+                            has_interior_snap = 1;
+                            break;
+                        }
+                    }
+
+                    /* 1. Compute shared `Q_blk` (`group = kh`) & `K_blk` (`group = 16 + kh`) ONCE in L1/L2! */
+                    for (int b = 0; b < B; b++) {
+                        const int t = c0 + b;
+                        const float *s0 = (t - 3 < 0) ? (prev_hist + (size_t)(t + 0) * QWEN4_SSM_CONV_CHANNELS)
+                                                      : (qkvz + (size_t)(t - 3) * 12288u);
+                        const float *s1 = (t - 2 < 0) ? (prev_hist + (size_t)(t + 1) * QWEN4_SSM_CONV_CHANNELS)
+                                                      : (qkvz + (size_t)(t - 2) * 12288u);
+                        const float *s2 = (t - 1 < 0) ? (prev_hist + (size_t)(t + 2) * QWEN4_SSM_CONV_CHANNELS)
+                                                      : (qkvz + (size_t)(t - 1) * 12288u);
+                        const float *s3 = qkvz + (size_t) t * 12288u;
+
+                        for (int qk = 0; qk < 2; qk++) {
+                            const int ch0 = (qk == 0 ? kh : (QWEN4_SSM_K_HEADS + kh)) * QWEN4_SSM_STATE_DIM;
+                            float *dst = qk == 0 ? Q_blk[b] : K_blk[b];
+#if defined(__x86_64__)
+                            if (ctx->owned_conv_t && qwen4_x86_get_kernels()->has_avx2) {
+                                const float *ct = ctx->owned_conv_t;
+                                ssm_conv1d_128_x86(dst, s0 + ch0, s1 + ch0, s2 + ch0, s3 + ch0,
+                                                   ct + 0u * QWEN4_SSM_CONV_CHANNELS + ch0,
+                                                   ct + 1u * QWEN4_SSM_CONV_CHANNELS + ch0,
+                                                   ct + 2u * QWEN4_SSM_CONV_CHANNELS + ch0,
+                                                   ct + 3u * QWEN4_SSM_CONV_CHANNELS + ch0);
+                            } else
+#endif
+                            {
+                                for (int d = 0; d < 128; d++) {
+                                    int c = ch0 + d;
+                                    const float *w = ctx->conv1d_weight + (size_t) c * 4u;
+                                    dst[d] = w[0]*s0[c] + w[1]*s1[c] + w[2]*s2[c] + w[3]*s3[c];
+                                }
+                            }
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->silu_vec) {
+                                qwen4_x86_get_kernels()->silu_vec(dst, dst, 128);
+                                ssm_l2norm_128_x86(dst, ctx->rms_eps);
+                            } else
+#endif
+                            {
+                                float ss = 0.0f;
+                                for (int d = 0; d < 128; d++) { dst[d] = silu_f32(dst[d]); ss += dst[d] * dst[d]; }
+                                float inv = 1.0f / sqrtf(ss + ctx->rms_eps);
+                                for (int d = 0; d < 128; d++) dst[d] *= inv;
+                            }
+                        }
+                    }
+
+                    /* 2. Precompute `KK_mat` & `KQ_mat` ONCE for both V-heads `kh` and `kh + 16`! */
+                    if (B >= 16 && !has_interior_snap) {
+                        for (int b = 0; b < B; b++) {
+                            for (int r = 0; r < b; r++) {
+#if defined(__aarch64__)
+                                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                                for (int i = 0; i < 128; i += 8) {
+                                    a0 = vfmaq_f32(a0, vld1q_f32(K_blk[r] + i),     vld1q_f32(K_blk[b] + i));
+                                    a1 = vfmaq_f32(a1, vld1q_f32(K_blk[r] + i + 4), vld1q_f32(K_blk[b] + i + 4));
+                                }
+                                KK_mat[b][r] = vaddvq_f32(vaddq_f32(a0, a1));
+#elif defined(__x86_64__)
+                                if (qwen4_x86_get_kernels()->has_avx2) KK_mat[b][r] = dot128_f32_x86(K_blk[r], K_blk[b]);
+                                else { float s = 0.0f; for (int i = 0; i < 128; i++) s += K_blk[r][i] * K_blk[b][i]; KK_mat[b][r] = s; }
+#else
+                                float s = 0.0f; for (int i = 0; i < 128; i++) s += K_blk[r][i] * K_blk[b][i]; KK_mat[b][r] = s;
+#endif
+                            }
+                            for (int r = 0; r <= b; r++) {
+#if defined(__aarch64__)
+                                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                                for (int i = 0; i < 128; i += 8) {
+                                    a0 = vfmaq_f32(a0, vld1q_f32(K_blk[r] + i),     vld1q_f32(Q_blk[b] + i));
+                                    a1 = vfmaq_f32(a1, vld1q_f32(K_blk[r] + i + 4), vld1q_f32(Q_blk[b] + i + 4));
+                                }
+                                KQ_mat[b][r] = vaddvq_f32(vaddq_f32(a0, a1));
+#elif defined(__x86_64__)
+                                if (qwen4_x86_get_kernels()->has_avx2) KQ_mat[b][r] = dot128_f32_x86(K_blk[r], Q_blk[b]);
+                                else { float s = 0.0f; for (int i = 0; i < 128; i++) s += K_blk[r][i] * Q_blk[b][i]; KQ_mat[b][r] = s; }
+#else
+                                float s = 0.0f; for (int i = 0; i < 128; i++) s += K_blk[r][i] * Q_blk[b][i]; KQ_mat[b][r] = s;
+#endif
+                            }
+                        }
+                    }
+
+                    /* 3. Update both paired V-heads `h = kh` and `h = kh + 16`! */
+                    for (int vp = 0; vp < 2; vp++) {
+                        const int h = kh + vp * QWEN4_SSM_K_HEADS;
+                        const int v_ch0 = (2 * QWEN4_SSM_K_HEADS + h) * QWEN4_SSM_STATE_DIM;
+                        const float *h_init = init_base + (size_t) h * head_elems;
+                        float *h_work       = work_base + (size_t) h * head_elems;
+                        const float *s_prev = (c0 == 0) ? h_init : h_work;
+
+                        for (int b = 0; b < B; b++) {
+                            const int t = c0 + b;
+                            const float *s0 = (t - 3 < 0) ? (prev_hist + (size_t)(t + 0) * QWEN4_SSM_CONV_CHANNELS)
+                                                          : (qkvz + (size_t)(t - 3) * 12288u);
+                            const float *s1 = (t - 2 < 0) ? (prev_hist + (size_t)(t + 1) * QWEN4_SSM_CONV_CHANNELS)
+                                                          : (qkvz + (size_t)(t - 2) * 12288u);
+                            const float *s2 = (t - 1 < 0) ? (prev_hist + (size_t)(t + 2) * QWEN4_SSM_CONV_CHANNELS)
+                                                          : (qkvz + (size_t)(t - 1) * 12288u);
+                            const float *s3 = qkvz + (size_t) t * 12288u;
+                            float *dst = V_blk[b];
+#if defined(__x86_64__)
+                            if (ctx->owned_conv_t && qwen4_x86_get_kernels()->has_avx2) {
+                                const float *ct = ctx->owned_conv_t;
+                                ssm_conv1d_128_x86(dst, s0 + v_ch0, s1 + v_ch0, s2 + v_ch0, s3 + v_ch0,
+                                                   ct + 0u * QWEN4_SSM_CONV_CHANNELS + v_ch0,
+                                                   ct + 1u * QWEN4_SSM_CONV_CHANNELS + v_ch0,
+                                                   ct + 2u * QWEN4_SSM_CONV_CHANNELS + v_ch0,
+                                                   ct + 3u * QWEN4_SSM_CONV_CHANNELS + v_ch0);
+                            } else
+#endif
+                            {
+                                for (int d = 0; d < 128; d++) {
+                                    int c = v_ch0 + d;
+                                    const float *w = ctx->conv1d_weight + (size_t) c * 4u;
+                                    dst[d] = w[0]*s0[c] + w[1]*s1[c] + w[2]*s2[c] + w[3]*s3[c];
+                                }
+                            }
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->silu_vec) {
+                                qwen4_x86_get_kernels()->silu_vec(dst, dst, 128);
+                            } else
+#endif
+                            {
+                                for (int d = 0; d < 128; d++) dst[d] = silu_f32(dst[d]);
+                            }
+                        }
+
+                        if (B < 16 || has_interior_snap) {
+                            for (int j = 0; j < 128; j++) {
+                                const size_t r_off = (size_t) j * 128u;
+                                float *dst_row = h_work + r_off;
+                                for (int b = 0; b < B; b++) {
+                                    const int t = c0 + b;
+                                    const float *src_row = (t == 0) ? (h_init + r_off) : dst_row;
+                                    const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                                    const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                                    const float *q = Q_blk[b];
+                                    const float *k = K_blk[b];
+                                    const float vj = V_blk[b][j];
+                                    float dot = 0.0f, delta, attn = 0.0f;
+#if defined(__x86_64__)
+                                    if (qwen4_x86_get_kernels()->has_avx2) {
+                                        dot = gdn_scale_dot_cow_x86(dst_row, src_row, k, gate_ht);
+                                        delta = (vj - dot) * beta_ht;
+                                        attn = gdn_mad_dot_x86(dst_row, k, delta, q);
+                                    } else
+#endif
+                                    {
+                                        for (int i = 0; i < 128; i++) { float v = src_row[i] * gate_ht; dst_row[i] = v; dot += v * k[i]; }
+                                        delta = (vj - dot) * beta_ht;
+                                        for (int i = 0; i < 128; i++) dst_row[i] += delta * k[i];
+                                        for (int i = 0; i < 128; i++) attn += dst_row[i] * q[i];
+                                    }
+                                    core[(size_t) t * 4096u + h * 128 + j] = attn * inv_sqrt_dim;
+                                    for (int s = 0; s < n_snaps; s++) {
+                                        if (snap_bases[s] && snap_indices[s] == t) {
+                                            memcpy(snap_bases[s] + (size_t) h * head_elems + r_off, dst_row, 128u * sizeof(float));
+                                        }
+                                    }
+                                }
+                            }
+                            for (int t = c0; t < c_end; t++) {
+                                const float *z = qkvz + (size_t) t * 12288u + 8192u;
+                                float *core_ht = core + (size_t) t * 4096u + h * 128;
+                                rms_norm_inplace(core_ht, ctx->norm_weight, 128, ctx->rms_eps);
+#if defined(__x86_64__)
+                                if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                                    float sig_z[128];
+                                    qwen4_x86_get_kernels()->sigmoid_vec(sig_z, z + h * 128, 128);
+                                    for (int d = 0; d < 128; d++) core_ht[d] *= sig_z[d];
+                                } else
+#endif
+                                {
+                                    for (int d = 0; d < 128; d++) core_ht[d] *= sigmoid_f32(z[h * 128 + d]);
+                                }
+                            }
+                            continue;
+                        }
+
+                        double g_acc = 0.0;
+                        for (int b = 0; b < B; b++) {
+                            const int t = c0 + b;
+                            float g_t = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                            beta_c[b] = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
+                            g_acc += (g_t > 0.0f) ? (double) logf(g_t) : -1000.0;
+                            gamma[b]  = g_acc;
+                            egamma[b] = (g_acc < -88.0) ? 0.0f : expf((float) g_acc);
+                            inv_egamma[b] = (g_acc > -80.0) ? (1.0f / egamma[b]) : 0.0f;
+                        }
+
+                        for (int j = 0; j < 128; j += 4) {
+                            const float *s0 = s_prev + (size_t)(j + 0) * 128u;
+                            const float *s1 = s_prev + (size_t)(j + 1) * 128u;
+                            const float *s2 = s_prev + (size_t)(j + 2) * 128u;
+                            const float *s3 = s_prev + (size_t)(j + 3) * 128u;
+                            int b = 0;
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->has_avx2) {
+                                for (; b + 3 < B; b += 4) {
+                                    float t4[4][4];
+                                    wy_gemm_4x4_x86(s0, s1, s2, s3, K_blk[b+0], K_blk[b+1], K_blk[b+2], K_blk[b+3], t4);
+                                    for (int db = 0; db < 4; db++)
+                                        for (int dj = 0; dj < 4; dj++) P_mat[b + db][j + dj] = t4[db][dj];
+                                }
+                            }
+#endif
+                            for (; b < B; b++) {
+                                for (int dj = 0; dj < 4; dj++) {
+                                    const float *sr = s_prev + (size_t)(j + dj) * 128u;
+                                    float sum = 0.0f;
+                                    for (int i = 0; i < 128; i++) sum += sr[i] * K_blk[b][i];
+                                    P_mat[b][j + dj] = sum;
+                                }
+                            }
+                        }
+
+                        for (int b = 0; b < B; b++) {
+                            const float bt = beta_c[b];
+                            const float eg = egamma[b];
+                            D_mat[b][b] = 1.0f;
+                            for (int r = 0; r < b; r++) {
+                                float decay = (inv_egamma[r] != 0.0f && gamma[b] > -80.0)
+                                            ? (eg * inv_egamma[r])
+                                            : ((gamma[b] - gamma[r] < -88.0) ? 0.0f : expf((float)(gamma[b] - gamma[r])));
+                                D_mat[b][r] = decay;
+                                L_mat[b][r] = bt * decay * KK_mat[b][r];
+                            }
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->has_avx2) {
+                                wy_delta_row_x86(Delta, V_blk[b], P_mat[b], L_mat[b], b, bt, eg);
+                            } else
+#endif
+                            {
+                                for (int j = 0; j < 128; j++) {
+                                    float dj = bt * (V_blk[b][j] - eg * P_mat[b][j]);
+                                    for (int r = 0; r < b; r++) dj -= L_mat[b][r] * Delta[r][j];
+                                    Delta[b][j] = dj;
+                                }
+                            }
+                        }
+
+                        for (int j = 0; j < 128; j += 4) {
+                            const float *s0 = s_prev + (size_t)(j + 0) * 128u;
+                            const float *s1 = s_prev + (size_t)(j + 1) * 128u;
+                            const float *s2 = s_prev + (size_t)(j + 2) * 128u;
+                            const float *s3 = s_prev + (size_t)(j + 3) * 128u;
+                            int b = 0;
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->has_avx2) {
+                                for (; b + 3 < B; b += 4) {
+                                    float t4[4][4];
+                                    wy_gemm_4x4_x86(s0, s1, s2, s3, Q_blk[b+0], Q_blk[b+1], Q_blk[b+2], Q_blk[b+3], t4);
+                                    for (int db = 0; db < 4; db++)
+                                        for (int dj = 0; dj < 4; dj++) P_mat[b + db][j + dj] = t4[db][dj];
+                                }
+                            }
+#endif
+                            for (; b < B; b++) {
+                                for (int dj = 0; dj < 4; dj++) {
+                                    const float *sr = s_prev + (size_t)(j + dj) * 128u;
+                                    float sum = 0.0f;
+                                    for (int i = 0; i < 128; i++) sum += sr[i] * Q_blk[b][i];
+                                    P_mat[b][j + dj] = sum;
+                                }
+                            }
+                        }
+
+                        for (int b = 0; b < B; b++) {
+                            float *core_ht = core + (size_t)(c0 + b) * 4096u + h * 128;
+                            const float eg = egamma[b];
+                            for (int r = 0; r <= b; r++) L_mat[b][r] = D_mat[b][r] * KQ_mat[b][r];
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->has_avx2) {
+                                wy_core_row_x86(core_ht, P_mat[b], Delta, L_mat[b], b, eg, inv_sqrt_dim);
+                            } else
+#endif
+                            {
+                                for (int j = 0; j < 128; j++) {
+                                    float oj = eg * P_mat[b][j];
+                                    for (int r = 0; r <= b; r++) oj += L_mat[b][r] * Delta[r][j];
+                                    core_ht[j] = oj * inv_sqrt_dim;
+                                }
+                            }
+                            const float *z = qkvz + (size_t)(c0 + b) * 12288u + 8192u;
+                            rms_norm_inplace(core_ht, ctx->norm_weight, 128, ctx->rms_eps);
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->sigmoid_vec) {
+                                float sig_z[128];
+                                qwen4_x86_get_kernels()->sigmoid_vec(sig_z, z + h * 128, 128);
+                                for (int d = 0; d < 128; d++) core_ht[d] *= sig_z[d];
+                            } else
+#endif
+                            {
+                                for (int d = 0; d < 128; d++) core_ht[d] *= sigmoid_f32(z[h * 128 + d]);
+                            }
+                        }
+
+                        for (int r = 0; r < B - 1; r++) {
+                            float ds = D_mat[B - 1][r];
+                            for (int j = 0; j < 128; j++) Delta[r][j] *= ds;
+                        }
+                        const float eg_end = egamma[B - 1];
+                        for (int j = 0; j < 128; j += 4) {
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->has_avx2) {
+                                wy_rank_b_update_x86(h_work, s_prev, K_blk, Delta, B, j, eg_end);
+                            } else
+#endif
+                            {
+                                for (int dj = 0; dj < 4; dj++) {
+                                    float *dr = h_work + (size_t)(j + dj) * 128u;
+                                    const float *sr = s_prev + (size_t)(j + dj) * 128u;
+                                    for (int i = 0; i < 128; i++) dr[i] = eg_end * sr[i];
+                                    for (int r = 0; r < B; r++) {
+                                        float d_rj = Delta[r][j + dj];
+                                        for (int i = 0; i < 128; i++) dr[i] += d_rj * K_blk[r][i];
+                                    }
+                                }
+                            }
+                        }
+
+                        for (int s = 0; s < n_snaps; s++) {
+                            if (snap_bases[s] && snap_indices[s] == c_end - 1) {
+                                memcpy(snap_bases[s] + (size_t) h * head_elems, h_work, head_elems * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (use_wy_gdn) {
 #ifdef _OPENMP
 #pragma omp parallel
 #endif

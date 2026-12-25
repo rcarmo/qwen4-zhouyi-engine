@@ -45,6 +45,8 @@ typedef int   (*qwen4_f16_mm_fn)(const float *A, const uint16_t *B_f16, float *C
                                  size_t M, size_t N, size_t K);
 typedef int   (*qwen4_f32_mm_fn)(const float *A, const float *B, float *C,
                                  size_t M, size_t N, size_t K);
+typedef int   (*qwen4_kq_mm_fn)(const uint8_t *A_q8k, const uint8_t *B_kq, float *C,
+                                size_t M, size_t N, size_t nb);
 typedef void  (*qwen4_q8_quant_fn)(const float *x, uint8_t *qrow, size_t K);
 typedef void  (*qwen4_vec_act_fn)(float *dst, const float *src, size_t n);
 
@@ -68,7 +70,9 @@ typedef struct {
     qwen4_q2h_quad_fn  q2h_quad;
     qwen4_bf16_mm_fn   bf16_mm;
     qwen4_f16_mm_fn    f16_mm;
-    qwen4_f32_mm_fn    f32_mm;
+    qwen4_f32_mm_fn      f32_mm;
+    qwen4_kq_mm_fn       q2k_mm_fast;
+    qwen4_kq_mm_fn       q4k_mm_fast;
     qwen4_q8_quant_fn  q8_quant;
     qwen4_q8_quant_fn  q8k_quant;
     qwen4_vec_act_fn   silu_vec;
