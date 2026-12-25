@@ -1,12 +1,31 @@
-<img src="docs/icon-256.png" alt="qwen4-zhouyi-engine icon" width="96" height="96" align="right" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/xe-icon-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/xe-icon-light.svg" />
+  <img src="docs/xe-icon.svg" alt="Qwen4 Xe Engine icon" width="96" height="96" align="right" />
+</picture>
 
-# Qwen4-35B-A3B Zhouyi Engine
+# Qwen4-35B-A3B Engine (`xe` & Zhouyi)
 
-A standalone, zero-dependency pure-C inference engine and OpenAI-compatible HTTP/SSE server for **Qwen4-35B-A3B (`qwen4exp`)** on the **CIX P1 / Sky1** SoC (Minisforum MS-R1), combining **Armv9.2 SVE2** performance cores with the **Arm China Zhouyi v3 NPU (`/dev/aipu`)**.
+A standalone, zero-dependency pure-C inference engine, multimodal vision encoder, and OpenAI-compatible HTTP/SSE server for **Qwen4-35B-A3B (`qwen4exp`)** across two unified-memory hardware targets:
 
-No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, pure-C Zhouyi X2 VLIW machine-code generation, and direct `/dev/aipu` `ioctl`s.
+- **Intel Core i5-1340P (`4P + 8E` AVX-VNNI/AVX2/F16C) + Iris Xe (`ENABLE_XE=1`, `--xe --compact-hc`):** persistent unified-RAM `HOST_CACHED` Vulkan compute arenas (`subgroupAdd` `Q2_K`/`Q4_K` MoE & `Q8_0` shaders), `1.02 TFLOP/s` `8×8` VNNI `Q8_0`, `8`-token L1d Flash-GQA, zero-copy shared `151.5 MiB` `q2h_mx4_vnni` head, lossless `40.96 GB` `BF16` `--ple` with async `MADV_WILLNEED` NVMe overlap, `--mmproj` ViT, and Landlock-sandboxed `--agent` tools.
+- **CIX P1 / Sky1 (`8× Armv9.2 SVE2` + Arm China Zhouyi v3 NPU `/dev/aipu`, `--npu`):** pure-C Zhouyi X2 VLIW machine-code generation (`q2k`, `q8f`, `f16`) and zero-copy ASID0 arenas.
+
+No `llama.cpp`, `ggml`, Python, or vendor compiler libraries are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, and optional `libvulkan.so.1` (`ENABLE_XE=1`) or `/dev/aipu` `ioctl`s.
 
 <br clear="right" />
+
+---
+
+## Headline Performance — Intel Core i5-1340P + Iris Xe (`xe` Fork, Sigma)
+
+| Workload (`--xe --compact-hc`, `RCO8` + `40.96 GB` `BF16` `--ple` + `MTP2`) | Initial Port (`C07a`) | Current `xe` Engine | Gain |
+|---|---:|---:|---:|
+| **Target-only decode (`T = 1`, no speculation)** | `5.04 tok/s` (`198.4 ms`) | **`16.84 tok/s`** (`59.37 ms/tok`) | **`3.34×` faster** |
+| **Speculative C-code decode (`MTP2` + `N-Gram 6/127`)** | `3.86–4.27 tok/s` | **`22.31 tok/s`** (`44.83 ms/tok`) | **`5.2×` faster** |
+| **Web UI stochastic code / pure prose / `--agent` decode** | `3.86–4.27 tok/s` | **`21.16 / 18.33 / 21.31–24.12 tok/s`** | **`4.3–5.6×` faster** |
+| **Uncached live HTTP prefill (`958`–`1,824` tok)** | `~18–25 tok/s` | **`119.62–122.28 tok/s`** (`124.4–125.3 tok/s` trunk) | **`4.9–6.8×` faster** |
+| **Background `preEncode` Turn-2 TTFT (`229` tok, `202` cached)** | `~2.5 s` | **`0.49 s`** (`0.71 ms` on exact hit; `18.6 GiB` cgroup RAM) | **`5.1×` faster** |
 
 ---
 
@@ -79,6 +98,7 @@ Open `http://<host-ip>:9932/` for the bundled Chat UI (with `Off` / `Low` / `Hig
 
 ## Documentation
 
+- **[Sigma Iris Xe Runbook & Options](docs/sigma-xe.md)** — Vulkan `ENABLE_XE=1` build, unified-RAM `HOST_CACHED` arenas, `qwen4-cix-sigma-lan.service` setup, Web UI speed settings, and `QWEN4_XE_*` tuning variables.
 - **[Architecture & Math Spec](docs/architecture.md)** — Module map, 3-shard GGUF layout, why `Q8_0` weights exist & how `output_q2h` eliminates `Q8_0` draft bottlenecks, and exact `qwen4exp` equations.
 - **[Zhouyi v3 NPU Kernels & VLIW Codegen](docs/npu-kernels.md)** — Pure-C X2 VLIW TEC assembler (`q2k`, `q8f`, `f16`), zero-copy ASID0 expert/dense arenas, cooperative NPU/CPU overlap, and driver safety rules.
 - **[Prefix Caching, CoW Slabs & Speculation](docs/prefix-caching-and-speculation.md)** — 2 MiB CoW GDN slabs, `vllm#75424` in-pass multi-checkpoint export & branched KV tails, `vllm#75697` reasoning-aware eviction, `MTP2` + Ranked N-Gram, and `DFlash2` roofline analysis.
