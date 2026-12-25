@@ -201,7 +201,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_MTP_KEEP_Q8_EXPS` | unset | Set `1` to retain raw `855 MiB` `Q8_0` `blk.40` draft experts without load-time requantisation |
 | `QWEN4_MTP_FULL_Q8_HEAD` | unset | Set `1` to disable the `151.5 MiB` `q2h` 2-bit coarse draft head and scan full `540 MiB` `Q8_0` on drafts |
 | `QWEN4_XE_MOE_MIN_ROWS` | `128` | Minimum token rows before routing MoE blocks to Iris Xe (`<= 0` disables Xe MoE) |
-| `QWEN4_XE_MOE_GPU_PCT` | `68` | Routed token-expert share (`10`–`100%`) executed on Iris Xe when `M >= 96` (sorted by descending expert token count so Iris Xe runs dense multi-token experts while 12 CPU cores run `shared_expert` + sparse tail concurrently) |
+| `QWEN4_XE_MOE_GPU_PCT` | `48` | Routed token-expert share (`10`–`100%`) executed on Iris Xe when `M >= 96` (sorted by descending expert token count so Iris Xe runs dense multi-token experts while 12 CPU cores run `shared_expert` + `q2k_mm_vnni_fast`/`q4k_mm_vnni_fast` concurrently) |
 | `QWEN4_XE_MOE_MAX_CHUNK` | `1024` | Maximum rows per cooperative Iris Xe MoE chunk (`16`–`1024`) |
 | `QWEN4_XE_DENSE_MIN_ROWS` | `128` | Minimum token rows before cooperative Iris Xe + CPU dense `Q8_0` dispatch (`<= 0` disables) |
 | `QWEN4_XE_HEAD_MIN_ROWS` | `32` | Minimum logit rows before cooperative Iris Xe + CPU `output.weight` dispatch (`<= 0` disables) |
