@@ -290,22 +290,31 @@ static LAYERS_AVX2 inline void gdn_mad_only_x86(float *row, const float *other, 
 static LAYERS_AVX2 inline void wy_delta_row_x86(float Delta[64][128], const float *v_row, const float *p_row,
                                                 const float *l_row, int b, float bt, float eg) {
     __m256 vbt = _mm256_set1_ps(bt), veg = _mm256_set1_ps(eg);
-    for (int j = 0; j < 128; j += 32) {
+    for (int j = 0; j < 128; j += 64) {
         __m256 d0 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j +  0), _mm256_loadu_ps(v_row + j +  0)));
         __m256 d1 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j +  8), _mm256_loadu_ps(v_row + j +  8)));
         __m256 d2 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j + 16), _mm256_loadu_ps(v_row + j + 16)));
         __m256 d3 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j + 24), _mm256_loadu_ps(v_row + j + 24)));
+        __m256 d4 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j + 32), _mm256_loadu_ps(v_row + j + 32)));
+        __m256 d5 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j + 40), _mm256_loadu_ps(v_row + j + 40)));
+        __m256 d6 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j + 48), _mm256_loadu_ps(v_row + j + 48)));
+        __m256 d7 = _mm256_mul_ps(vbt, _mm256_fnmadd_ps(veg, _mm256_loadu_ps(p_row + j + 56), _mm256_loadu_ps(v_row + j + 56)));
         for (int r = 0; r < b; r++) {
             __m256 vlr = _mm256_set1_ps(l_row[r]);
-            d0 = _mm256_fnmadd_ps(_mm256_loadu_ps(Delta[r] + j +  0), vlr, d0);
-            d1 = _mm256_fnmadd_ps(_mm256_loadu_ps(Delta[r] + j +  8), vlr, d1);
-            d2 = _mm256_fnmadd_ps(_mm256_loadu_ps(Delta[r] + j + 16), vlr, d2);
-            d3 = _mm256_fnmadd_ps(_mm256_loadu_ps(Delta[r] + j + 24), vlr, d3);
+            const float *dr = Delta[r] + j;
+            d0 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr +  0), vlr, d0);
+            d1 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr +  8), vlr, d1);
+            d2 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr + 16), vlr, d2);
+            d3 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr + 24), vlr, d3);
+            d4 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr + 32), vlr, d4);
+            d5 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr + 40), vlr, d5);
+            d6 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr + 48), vlr, d6);
+            d7 = _mm256_fnmadd_ps(_mm256_loadu_ps(dr + 56), vlr, d7);
         }
-        _mm256_storeu_ps(Delta[b] + j +  0, d0);
-        _mm256_storeu_ps(Delta[b] + j +  8, d1);
-        _mm256_storeu_ps(Delta[b] + j + 16, d2);
-        _mm256_storeu_ps(Delta[b] + j + 24, d3);
+        _mm256_storeu_ps(Delta[b] + j +  0, d0); _mm256_storeu_ps(Delta[b] + j +  8, d1);
+        _mm256_storeu_ps(Delta[b] + j + 16, d2); _mm256_storeu_ps(Delta[b] + j + 24, d3);
+        _mm256_storeu_ps(Delta[b] + j + 32, d4); _mm256_storeu_ps(Delta[b] + j + 40, d5);
+        _mm256_storeu_ps(Delta[b] + j + 48, d6); _mm256_storeu_ps(Delta[b] + j + 56, d7);
     }
 }
 
@@ -313,22 +322,45 @@ static LAYERS_AVX2 inline void wy_core_row_x86(float *core_ht, const float *p_ro
                                                const float Delta[64][128], const float *m_row,
                                                int b, float eg, float inv_sqrt_dim) {
     __m256 veg = _mm256_set1_ps(eg), vis = _mm256_set1_ps(inv_sqrt_dim);
-    for (int j = 0; j < 128; j += 32) {
+    for (int j = 0; j < 128; j += 64) {
         __m256 o0 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j +  0));
         __m256 o1 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j +  8));
         __m256 o2 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j + 16));
         __m256 o3 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j + 24));
+        __m256 o4 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j + 32));
+        __m256 o5 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j + 40));
+        __m256 o6 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j + 48));
+        __m256 o7 = _mm256_mul_ps(veg, _mm256_loadu_ps(p_row + j + 56));
         for (int r = 0; r <= b; r++) {
             __m256 vmr = _mm256_set1_ps(m_row[r]);
-            o0 = _mm256_fmadd_ps(_mm256_loadu_ps(Delta[r] + j +  0), vmr, o0);
-            o1 = _mm256_fmadd_ps(_mm256_loadu_ps(Delta[r] + j +  8), vmr, o1);
-            o2 = _mm256_fmadd_ps(_mm256_loadu_ps(Delta[r] + j + 16), vmr, o2);
-            o3 = _mm256_fmadd_ps(_mm256_loadu_ps(Delta[r] + j + 24), vmr, o3);
+            const float *dr = Delta[r] + j;
+            o0 = _mm256_fmadd_ps(_mm256_loadu_ps(dr +  0), vmr, o0);
+            o1 = _mm256_fmadd_ps(_mm256_loadu_ps(dr +  8), vmr, o1);
+            o2 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + 16), vmr, o2);
+            o3 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + 24), vmr, o3);
+            o4 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + 32), vmr, o4);
+            o5 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + 40), vmr, o5);
+            o6 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + 48), vmr, o6);
+            o7 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + 56), vmr, o7);
         }
         _mm256_storeu_ps(core_ht + j +  0, _mm256_mul_ps(o0, vis));
         _mm256_storeu_ps(core_ht + j +  8, _mm256_mul_ps(o1, vis));
         _mm256_storeu_ps(core_ht + j + 16, _mm256_mul_ps(o2, vis));
         _mm256_storeu_ps(core_ht + j + 24, _mm256_mul_ps(o3, vis));
+        _mm256_storeu_ps(core_ht + j + 32, _mm256_mul_ps(o4, vis));
+        _mm256_storeu_ps(core_ht + j + 40, _mm256_mul_ps(o5, vis));
+        _mm256_storeu_ps(core_ht + j + 48, _mm256_mul_ps(o6, vis));
+        _mm256_storeu_ps(core_ht + j + 56, _mm256_mul_ps(o7, vis));
+    }
+}
+
+static LAYERS_AVX2 inline void wy_scale_delta_128_x86(float *row, float ds) {
+    __m256 vds = _mm256_set1_ps(ds);
+    for (int j = 0; j < 128; j += 32) {
+        _mm256_storeu_ps(row + j +  0, _mm256_mul_ps(_mm256_loadu_ps(row + j +  0), vds));
+        _mm256_storeu_ps(row + j +  8, _mm256_mul_ps(_mm256_loadu_ps(row + j +  8), vds));
+        _mm256_storeu_ps(row + j + 16, _mm256_mul_ps(_mm256_loadu_ps(row + j + 16), vds));
+        _mm256_storeu_ps(row + j + 24, _mm256_mul_ps(_mm256_loadu_ps(row + j + 24), vds));
     }
 }
 
@@ -2628,7 +2660,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                                   seq_len > 2 && seq_len <= 128);
     const int fuse_conv_wy = (use_wy_gdn && !need_verify_conv);
 
-    if (!fuse_conv_wy) {
+    if (!fuse_conv_wy && use_wy_gdn) {
         const size_t n_groups = (size_t) seq_len * 64u; /* 64 * 128 = 8192 */
 #ifdef _OPENMP
 #pragma omp parallel if (!omp_in_parallel() && seq_len >= 1)
@@ -3114,7 +3146,14 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 
                         for (int r = 0; r < B - 1; r++) {
                             float ds = D_mat[B - 1][r];
-                            for (int j = 0; j < 128; j++) Delta[r][j] *= ds;
+#if defined(__x86_64__)
+                            if (qwen4_x86_get_kernels()->has_avx2) {
+                                wy_scale_delta_128_x86(Delta[r], ds);
+                            } else
+#endif
+                            {
+                                for (int j = 0; j < 128; j++) Delta[r][j] *= ds;
+                            }
                         }
                         const float eg_end = egamma[B - 1];
                         for (int j = 0; j < 128; j += 4) {
@@ -3608,8 +3647,12 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         }
     } else {
         /* Short-batch decode & speculative verify (`T = 1..31`):
-         * 128 fine-grained 32-row tiles via capacity-weighted qwen4_omp_range (zero E-core tail stalls!)
-         * + L1d-resident `row_l1[128]` multi-step recurrence (writes cold 60 MiB DRAM state ONCE!). */
+         * Single OpenMP team fuses Phase 1 (`ba -> gates/betas + conv1d + L2norm`),
+         * Phase 2 (`128` 32-row L1d-pinned recurrence tiles + non-temporal CoW slab stores),
+         * and Phase 3 (`RMSNorm * sigmoid(z) + core_q8`), eliminating 30 fork-joins/pass
+         * and 60 MiB of cold CoW-slab RFO DRAM reads! */
+        const size_t n_groups = (size_t) seq_len * 64u;
+        const int stream_work = (work_base != init_base);
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -3619,6 +3662,74 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
             int nth = omp_get_num_threads();
 #else
             int tid = 0, nth = 1;
+#endif
+            for (int t = tid; t < seq_len; t += nth) {
+                const float *ba_t = ba + (size_t) t * 64u;
+                float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
+                float *betas_t = betas + (size_t) t * QWEN4_SSM_V_HEADS;
+                for (int h = 0; h < QWEN4_SSM_V_HEADS; h++) {
+                    betas_t[h] = sigmoid_f32(ba_t[h]);
+                    float x = ba_t[QWEN4_SSM_V_HEADS + h] + ctx->dt_bias[h];
+                    float softplus = x > 20.0f ? x : log1pf(expf(x));
+                    gates_t[h] = expf(ctx->ssm_a[h] * softplus);
+                }
+            }
+            size_t g_beg = 0, g_end = n_groups;
+            qwen4_omp_range(n_groups, tid, nth, &g_beg, &g_end);
+            for (size_t tg = g_beg; tg < g_end; tg++) {
+                int t = (int)(tg / 64u);
+                int g = (int)(tg % 64u);
+                int c0 = g * QWEN4_SSM_STATE_DIM;
+                int hist_t = (tree_fork && t == 2) ? 1 : t;
+                const float *s0 = (hist_t - 3 < 0) ? (prev_hist + (size_t)(hist_t + 0) * QWEN4_SSM_CONV_CHANNELS)
+                                                   : (qkvz + (size_t)(hist_t - 3) * 12288u);
+                const float *s1 = (hist_t - 2 < 0) ? (prev_hist + (size_t)(hist_t + 1) * QWEN4_SSM_CONV_CHANNELS)
+                                                   : (qkvz + (size_t)(hist_t - 2) * 12288u);
+                const float *s2 = (hist_t - 1 < 0) ? (prev_hist + (size_t)(hist_t + 2) * QWEN4_SSM_CONV_CHANNELS)
+                                                   : (qkvz + (size_t)(hist_t - 1) * 12288u);
+                const float *s3 = qkvz + (size_t) t * 12288u;
+                float *dst = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS + c0;
+#if defined(__x86_64__)
+                if (ctx->owned_conv_t && qwen4_x86_get_kernels()->has_avx2) {
+                    const float *ct = ctx->owned_conv_t;
+                    ssm_conv1d_128_x86(dst, s0 + c0, s1 + c0, s2 + c0, s3 + c0,
+                                       ct + 0u * QWEN4_SSM_CONV_CHANNELS + c0,
+                                       ct + 1u * QWEN4_SSM_CONV_CHANNELS + c0,
+                                       ct + 2u * QWEN4_SSM_CONV_CHANNELS + c0,
+                                       ct + 3u * QWEN4_SSM_CONV_CHANNELS + c0);
+                } else
+#endif
+                {
+                    for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) {
+                        int c = c0 + d;
+                        const float *w = ctx->conv1d_weight + (size_t) c * 4u;
+                        dst[d] = w[0] * s0[c] + w[1] * s1[c] + w[2] * s2[c] + w[3] * s3[c];
+                    }
+                }
+#if defined(__x86_64__)
+                if (qwen4_x86_get_kernels()->silu_vec) {
+                    qwen4_x86_get_kernels()->silu_vec(dst, dst, QWEN4_SSM_STATE_DIM);
+                } else
+#endif
+                {
+                    for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) dst[d] = silu_f32(dst[d]);
+                }
+                if (g < 2 * QWEN4_SSM_K_HEADS) {
+#if defined(__x86_64__)
+                    if (qwen4_x86_get_kernels()->silu_vec) {
+                        ssm_l2norm_128_x86(dst, ctx->rms_eps);
+                    } else
+#endif
+                    {
+                        float ss = 0.0f;
+                        for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) ss += dst[d] * dst[d];
+                        float inv = 1.0f / sqrtf(ss + ctx->rms_eps);
+                        for (int d = 0; d < QWEN4_SSM_STATE_DIM; d++) dst[d] *= inv;
+                    }
+                }
+            }
+#ifdef _OPENMP
+#pragma omp barrier
 #endif
             size_t tile_beg = 0, tile_end = (size_t) QWEN4_SSM_V_HEADS * 4u;
             qwen4_omp_range((size_t) QWEN4_SSM_V_HEADS * 4u, tid, nth, &tile_beg, &tile_end);
@@ -3639,13 +3750,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                     while (next_s < n_snaps && snap_indices[next_s] < 0) next_s++;
 
                     for (int t = 0; t < seq_len; t++) {
-                        const int is_final_live = (!tree_fork && t == seq_len - 1);
                         const float *src_row = (t == 0) ? (h_init + r_off)
                                              : ((tree_fork && t == 2)
                                                 ? (snap_bases[0] + (size_t) h * head_elems + r_off)
                                                 : row_l1);
-                        float *cur_dst = (tree_fork && t == 2) ? branch2_row
-                                       : (is_final_live ? dst_row : row_l1);
+                        float *cur_dst = (tree_fork && t == 2) ? branch2_row : row_l1;
                         const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
                         const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
                         const float beta_ht = betas[(size_t) t * QWEN4_SSM_V_HEADS + h];
@@ -3693,13 +3802,18 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             next_s++;
                         }
                     }
-                    if (tree_fork) {
+#if defined(__x86_64__)
+                    if (stream_work && qwen4_x86_get_kernels()->has_avx2 && (((uintptr_t) dst_row & 31u) == 0)) {
+                        gdn_stream128_x86(dst_row, row_l1);
+                    } else
+#endif
+                    {
                         memcpy(dst_row, row_l1, QWEN4_SSM_STATE_DIM * sizeof(float));
                     }
                 }
             }
 #if defined(__x86_64__)
-            if (n_snaps > 0 && qwen4_x86_get_kernels()->has_avx2) _mm_sfence();
+            if ((n_snaps > 0 || stream_work) && qwen4_x86_get_kernels()->has_avx2) _mm_sfence();
 #endif
 #ifdef _OPENMP
 #pragma omp barrier

@@ -1810,7 +1810,7 @@ int matmul_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q2k,
     size_t nb = K / 256;
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
-    if (M >= 4u && (N & 3u) == 0u && nb <= 8u && xk->q2k_mm_fast) {
+    if ((M >= 4u || (M >= 2u && N >= 512u)) && (N & 3u) == 0u && nb <= 8u && xk->q2k_mm_fast) {
         return xk->q2k_mm_fast(A_q8k, B_q2k, C, M, N, nb);
     }
     if (M == 1u && (N & 3u) == 0u && xk->q2k_quad) {
@@ -2002,7 +2002,8 @@ int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
     size_t nb = K / 256;
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
-    if (M >= 4u && (N % 4u) == 0u && nb <= 8u && xk->q4k_mm_fast) {
+    if ((M >= 4u || (M >= 2u && N >= (K == 2048u ? 512u : 2048u))) &&
+        (N % 4u) == 0u && nb <= 8u && xk->q4k_mm_fast) {
         return xk->q4k_mm_fast(A_q8k, B_q4k, C, M, N, nb);
     }
     if (M == 1u && (N % 4u) == 0u && xk->q4k_quad) {

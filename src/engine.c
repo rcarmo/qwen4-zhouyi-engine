@@ -52,6 +52,22 @@ static ENGINE_AVX2 inline int check_finite_f32_x86(const float *buf, size_t n) {
     for (; i < n; i++) if (!isfinite(buf[i])) return -1;
     return 0;
 }
+
+static __attribute__((target("avx2,fma"))) inline float engine_dot2048_x86(const float *a, const float *b) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    for (int i = 0; i < 2048; i += 32) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i +  0), _mm256_loadu_ps(b + i +  0), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i +  8), _mm256_loadu_ps(b + i +  8), s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s3);
+    }
+    __m256 st = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    __m128 l = _mm_add_ps(_mm256_castps256_ps128(st), _mm256_extractf128_ps(st, 1));
+    l = _mm_hadd_ps(l, l);
+    l = _mm_hadd_ps(l, l);
+    return _mm_cvtss_f32(l);
+}
 #endif
 static inline int check_finite_f32_buf(const float *buf, size_t n) {
 #if defined(__x86_64__)
@@ -676,12 +692,12 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
                                   const uint8_t *gw, uint32_t gw_type,
                                   const uint8_t *uw, uint32_t uw_type,
                                   const uint8_t *dw, uint32_t dw_type, float *out_rows) {
-    float gate_stack[16 * QWEN4_FFN_EXP];
-    float up_stack[16 * QWEN4_FFN_EXP];
-    float act_stack[16 * QWEN4_FFN_EXP];
-    float *gate_out = cnt <= 16 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
-    float *up_out   = cnt <= 16 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
-    float *act      = cnt <= 16 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float gate_stack[32 * QWEN4_FFN_EXP];
+    float up_stack[32 * QWEN4_FFN_EXP];
+    float act_stack[32 * QWEN4_FFN_EXP];
+    float *gate_out = cnt <= 32 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float *up_out   = cnt <= 32 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float *act      = cnt <= 32 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
     int rc = -1;
     if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
     if (matmul_q8k_any_prequant(x_q8k, gw, gw_type, gate_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0 ||
@@ -755,8 +771,8 @@ static int xe_shared_cb(void *opaque) {
         const size_t b0  = span_off[sp];
         const size_t cnt = span_off[sp + 1] - b0;
         const unsigned eid = s->cpu_route[b0].expert;
-        uint8_t q8k_stk[8u * (QWEN4_N_EMBD / 256u) * 292u];
-        uint8_t *gq = cnt <= 8u ? q8k_stk : malloc(cnt * q8k_in_row);
+        uint8_t q8k_stk[32u * (QWEN4_N_EMBD / 256u) * 292u];
+        uint8_t *gq = cnt <= 32u ? q8k_stk : malloc(cnt * q8k_in_row);
         if (!gq) { fail = 1; continue; }
         for (size_t r = 0; r < cnt; r++) {
             memcpy(gq + r * q8k_in_row,
@@ -785,7 +801,7 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         long v = strtol(emxr, NULL, 10);
         if (v >= 16 && (size_t) v <= QWEN4_XE_MOE_MAX_ROWS) max_r = (size_t) v;
     }
-    size_t gpu_pct = 48u;
+    size_t gpu_pct = 42u;
     const char *egp = getenv("QWEN4_XE_MOE_GPU_PCT");
     if (egp && *egp) {
         long v = strtol(egp, NULL, 10);
@@ -969,12 +985,10 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (expert_router_select_rows(&blk->router, ffn_in, n_rows, scores, sel_ids, sel_w) != 0)
         return -1;
 
-    /* Single-token decode fast path: 8-thread SVE2 per-expert loop with stack buffers */
+    /* Single-token decode fast path: single OpenMP team fuses shared_expert + 8 routed experts */
     if (n_rows == 1) {
-        if (shared_expert_run_rows(&blk->shared_expert, ffn_in, 1, sh_out) != 0) return -1;
         float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
         const uint8_t *gw[QWEN4_TOP_K] = {0}, *uw[QWEN4_TOP_K] = {0}, *dw[QWEN4_TOP_K] = {0};
-        memcpy(ffn_out, sh_out, QWEN4_N_EMBD * sizeof(float));
 
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[k];
@@ -1002,22 +1016,71 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 #else
         const int nth_moe = 1;
 #endif
-        if (nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type)) {
-            /* Hybrid >8-thread team (4P + 8E): 64-way capacity-weighted qwen4_omp_range (zero E-core tail stalls!) */
+        int fused_sh = 0;
+#if defined(__x86_64__)
+        const qwen4_x86_kernels *xk_m = qwen4_x86_get_kernels();
+        if (nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type) &&
+            xk_m->has_avx2 && xk_m->q8_mx4 && xk_m->q8_prep && xk_m->silu_vec) {
+            fused_sh = 1;
+        }
+#endif
+        if (!fused_sh) {
+            if (shared_expert_run_rows(&blk->shared_expert, ffn_in, 1, sh_out) != 0) any_exp_fail = 1;
+            else memcpy(ffn_out, sh_out, QWEN4_N_EMBD * sizeof(float));
+        }
+
+        if (!any_exp_fail && nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type)) {
             float act_all[QWEN4_TOP_K][QWEN4_FFN_EXP];
             uint8_t act_q8k[QWEN4_TOP_K][(QWEN4_FFN_EXP / 256) * 292];
             const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
             const size_t u_rb = ggml_weight_row_bytes(blk->up_exp_type,   QWEN4_N_EMBD);
             const size_t d_rb = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP);
+#if defined(__x86_64__)
+            uint8_t sh_xq8[64u * 34u], sh_aq8[16u * 34u];
+            float   sh_xad[64u], sh_act[QWEN4_FFN_EXP], sh_aad[16u], sh_sg = 0.0f;
+            int32_t sh_xas[64u], sh_aas[16u];
+            if (fused_sh) {
+                q8_0_quant_row(ffn_in, sh_xq8, QWEN4_N_EMBD);
+                xk_m->q8_prep(sh_xq8, 64u * 34u, 1u, 64u, sh_xad, sh_xas);
+            }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel reduction(|:any_exp_fail)
 #endif
             {
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+                int tid = omp_get_thread_num();
+                int nth = omp_get_num_threads();
+#else
+                int tid = 0, nth = 1;
 #endif
-                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
-                    int k = kt / 4, s = kt % 4;
+#if defined(__x86_64__)
+                if (fused_sh) {
+                    const uint8_t *wg = (const uint8_t *) blk->shared_expert.gate_weight;
+                    const uint8_t *wu = (const uint8_t *) blk->shared_expert.up_weight;
+                    size_t qb = 0, qe = 128u;
+                    qwen4_omp_range(128u, tid, nth, &qb, &qe);
+                    for (size_t q = qb; q < qe; q++) {
+                        size_t r0 = 4u * q;
+                        float g4[4], u4[4], sg4[4];
+                        xk_m->q8_mx4(sh_xq8, 64u * 34u, sh_xad, sh_xas,
+                                     wg + (r0 + 0u) * (64u * 34u), wg + (r0 + 1u) * (64u * 34u),
+                                     wg + (r0 + 2u) * (64u * 34u), wg + (r0 + 3u) * (64u * 34u),
+                                     64u, 1u, g4, NULL, NULL, NULL);
+                        xk_m->q8_mx4(sh_xq8, 64u * 34u, sh_xad, sh_xas,
+                                     wu + (r0 + 0u) * (64u * 34u), wu + (r0 + 1u) * (64u * 34u),
+                                     wu + (r0 + 2u) * (64u * 34u), wu + (r0 + 3u) * (64u * 34u),
+                                     64u, 1u, u4, NULL, NULL, NULL);
+                        xk_m->silu_vec(sg4, g4, 4u);
+                        for (size_t c = 0; c < 4u; c++) sh_act[r0 + c] = sg4[c] * u4[c];
+                    }
+                }
+#endif
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1) nowait
+#endif
+                for (size_t ktu = 0; ktu < (size_t) QWEN4_TOP_K * 4u; ktu++) {
+                    int k = (int)(ktu / 4u), s = (int)(ktu % 4u);
                     size_t r0 = (size_t) s * 128u;
                     float gs[128], us[128];
                     if (matmul_q8k_any_prequant(x_q8k, gw[k] + r0 * g_rb, blk->gate_exp_type, gs, 1, 128u, QWEN4_N_EMBD) != 0 ||
@@ -1028,17 +1091,49 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                     }
                 }
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp barrier
 #endif
-                for (int k = 0; k < QWEN4_TOP_K; k++) {
+#if defined(__x86_64__)
+                if (fused_sh && tid == 0) {
+                    q8_0_quant_row(sh_act, sh_aq8, QWEN4_FFN_EXP);
+                    float dot = engine_dot2048_x86(ffn_in, blk->shared_expert.gate_inp_weight);
+                    sh_sg = 1.0f / (1.0f + expf(-dot));
+                    if (!isfinite(sh_sg)) any_exp_fail = 1;
+                    xk_m->q8_prep(sh_aq8, 16u * 34u, 1u, 16u, sh_aad, sh_aas);
+                }
+#endif
+                for (int k = tid; k < QWEN4_TOP_K; k += nth) {
                     if (!any_exp_fail) q8k_quant_row(act_all[k], act_q8k[k], QWEN4_FFN_EXP);
                 }
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp barrier
 #endif
-                for (int kt = 0; kt < QWEN4_TOP_K * 4; kt++) {
+#if defined(__x86_64__)
+                if (fused_sh && !any_exp_fail) {
+                    const uint8_t *wd = (const uint8_t *) blk->shared_expert.down_weight;
+                    size_t db = 0, de = 512u;
+                    qwen4_omp_range(512u, tid, nth, &db, &de);
+                    for (size_t q = db; q < de; q++) {
+                        size_t d0 = 4u * q;
+                        float d4[4];
+                        xk_m->q8_mx4(sh_aq8, 16u * 34u, sh_aad, sh_aas,
+                                     wd + (d0 + 0u) * (16u * 34u), wd + (d0 + 1u) * (16u * 34u),
+                                     wd + (d0 + 2u) * (16u * 34u), wd + (d0 + 3u) * (16u * 34u),
+                                     16u, 1u, d4, NULL, NULL, NULL);
+                        for (size_t c = 0; c < 4u; c++) {
+                            float v = d4[c] * sh_sg;
+                            ffn_out[d0 + c] = v;
+                            if (!isfinite(v)) any_exp_fail = 1;
+                        }
+                    }
+                }
+#endif
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1) nowait
+#endif
+                for (size_t ktu = 0; ktu < (size_t) QWEN4_TOP_K * 4u; ktu++) {
                     if (any_exp_fail) continue;
-                    int k = kt / 4, s = kt % 4;
+                    int k = (int)(ktu / 4u), s = (int)(ktu % 4u);
                     size_t r0 = (size_t) s * 512u;
                     if (matmul_q8k_any_prequant(act_q8k[k], dw[k] + r0 * d_rb, blk->down_exp_type,
                                                 exp_out[k] + r0, 1, 512u, QWEN4_FFN_EXP) != 0) {
@@ -1046,7 +1141,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                     }
                 }
             }
-        } else {
+        } else if (!any_exp_fail) {
             int expert_fail[QWEN4_TOP_K] = {0};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1094,8 +1189,6 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     if (n_rows >= 2u && n_rows <= 15u &&
         n_rows * QWEN4_TOP_K * 3u <= ctx->expert_cache.max_entries &&
         n_rows * QWEN4_TOP_K <= ctx->expert_cache.max_bytes / small_exp_bytes) {
-        if (shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out) != 0) return -1;
-
         size_t counts_s[QWEN4_N_EXPERTS];
         memset(counts_s, 0, sizeof(counts_s));
         const size_t tot_s = n_rows * QWEN4_TOP_K;
@@ -1155,14 +1248,26 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
 
         int fail_s = !acq_ok;
+        int fused_sh_s = 0;
         if (acq_ok) {
 #ifdef _OPENMP
             const int nth_s = omp_in_parallel() ? 1 : omp_get_max_threads();
 #else
             const int nth_s = 1;
 #endif
-            if (nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u) {
-                /* Hybrid >8-thread team (4P + 8E): 8-way sub-tiled qwen4_omp_range + AVX2 silu_vec! */
+#if defined(__x86_64__)
+            const qwen4_x86_kernels *xk_s = qwen4_x86_get_kernels();
+            if (n_rows <= 4u && nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u &&
+                xk_s->has_avx2 && xk_s->q8_mx4 && xk_s->q8_prep && xk_s->silu_vec) {
+                fused_sh_s = 1;
+            }
+#endif
+            if (!fused_sh_s) {
+                if (shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out) != 0) fail_s = 1;
+                else memcpy(ffn_out, sh_out, n_rows * QWEN4_N_EMBD * sizeof(float));
+            }
+            if (!fail_s && nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u) {
+                /* Single OpenMP team fuses shared_expert + sub-tiled routed experts via static qwen4_omp_range! */
                 float act_s_stk[32 * QWEN4_FFN_EXP];
                 uint8_t act_qs_stk[32 * (QWEN4_FFN_EXP / 256u) * 292u];
                 float   *act_s  = tot_s <= 32u ? act_s_stk  : ctx->moe_act_all;
@@ -1171,12 +1276,59 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
                 const size_t u_rb = ggml_weight_row_bytes(blk->up_exp_type,   QWEN4_N_EMBD);
                 const size_t d_rb = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP);
+#if defined(__x86_64__)
+                uint8_t sh_xq8[4u * 64u * 34u], sh_aq8[4u * 16u * 34u];
+                float   sh_xad[4u * 64u], sh_act[4u * QWEN4_FFN_EXP], sh_aad[4u * 16u], sh_sg[4];
+                int32_t sh_xas[4u * 64u], sh_aas[4u * 16u];
+                if (fused_sh_s) {
+                    for (size_t t = 0; t < n_rows; t++) {
+                        q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, sh_xq8 + t * (64u * 34u), QWEN4_N_EMBD);
+                    }
+                    xk_s->q8_prep(sh_xq8, 64u * 34u, n_rows, 64u, sh_xad, sh_xas);
+                }
+#endif
 #ifdef _OPENMP
 #pragma omp parallel reduction(|:fail_s)
 #endif
                 {
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+                    int tid = omp_get_thread_num();
+                    int nth = omp_get_num_threads();
+#else
+                    int tid = 0, nth = 1;
+#endif
+#if defined(__x86_64__)
+                    if (fused_sh_s) {
+                        const uint8_t *wg = (const uint8_t *) blk->shared_expert.gate_weight;
+                        const uint8_t *wu = (const uint8_t *) blk->shared_expert.up_weight;
+                        size_t qb = 0, qe = 128u;
+                        qwen4_omp_range(128u, tid, nth, &qb, &qe);
+                        for (size_t q = qb; q < qe; q++) {
+                            size_t r0 = 4u * q;
+                            float g4[4][4], u4[4][4], sg4[16];
+                            xk_s->q8_mx4(sh_xq8, 64u * 34u, sh_xad, sh_xas,
+                                         wg + (r0 + 0u) * (64u * 34u), wg + (r0 + 1u) * (64u * 34u),
+                                         wg + (r0 + 2u) * (64u * 34u), wg + (r0 + 3u) * (64u * 34u),
+                                         64u, n_rows,
+                                         g4[0], n_rows > 1u ? g4[1] : NULL,
+                                         n_rows > 2u ? g4[2] : NULL, n_rows > 3u ? g4[3] : NULL);
+                            xk_s->q8_mx4(sh_xq8, 64u * 34u, sh_xad, sh_xas,
+                                         wu + (r0 + 0u) * (64u * 34u), wu + (r0 + 1u) * (64u * 34u),
+                                         wu + (r0 + 2u) * (64u * 34u), wu + (r0 + 3u) * (64u * 34u),
+                                         64u, n_rows,
+                                         u4[0], n_rows > 1u ? u4[1] : NULL,
+                                         n_rows > 2u ? u4[2] : NULL, n_rows > 3u ? u4[3] : NULL);
+                            xk_s->silu_vec(sg4, &g4[0][0], n_rows * 4u);
+                            for (size_t t = 0; t < n_rows; t++) {
+                                float *da = sh_act + t * QWEN4_FFN_EXP + r0;
+                                const float *gs4 = sg4 + t * 4u;
+                                for (size_t c = 0; c < 4u; c++) da[c] = gs4[c] * u4[t][c];
+                            }
+                        }
+                    }
+#endif
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1) nowait
 #endif
                     for (size_t ut = 0; ut < n_act * 4u; ut++) {
                         size_t u = ut / 4u, s = ut % 4u;
@@ -1196,15 +1348,55 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         }
                     }
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp barrier
 #endif
-                    for (size_t p = 0; p < tot_s; p++) {
+#if defined(__x86_64__)
+                    if (fused_sh_s && tid == 0) {
+                        for (size_t t = 0; t < n_rows; t++) {
+                            q8_0_quant_row(sh_act + t * QWEN4_FFN_EXP, sh_aq8 + t * (16u * 34u), QWEN4_FFN_EXP);
+                            float dot = engine_dot2048_x86(ffn_in + t * QWEN4_N_EMBD, blk->shared_expert.gate_inp_weight);
+                            sh_sg[t] = 1.0f / (1.0f + expf(-dot));
+                            if (!isfinite(sh_sg[t])) fail_s = 1;
+                        }
+                        xk_s->q8_prep(sh_aq8, 16u * 34u, n_rows, 16u, sh_aad, sh_aas);
+                    }
+#endif
+                    for (size_t p = (size_t) tid; p < tot_s; p += (size_t) nth) {
                         if (!fail_s) {
                             q8k_quant_row(act_s + p * QWEN4_FFN_EXP, act_qs + p * q8k_act_rb, QWEN4_FFN_EXP);
                         }
                     }
 #ifdef _OPENMP
-#pragma omp for schedule(dynamic, 1)
+#pragma omp barrier
+#endif
+#if defined(__x86_64__)
+                    if (fused_sh_s && !fail_s) {
+                        const uint8_t *wd = (const uint8_t *) blk->shared_expert.down_weight;
+                        size_t db = 0, de = 512u;
+                        qwen4_omp_range(512u, tid, nth, &db, &de);
+                        for (size_t q = db; q < de; q++) {
+                            size_t d0 = 4u * q;
+                            float d4[4][4];
+                            xk_s->q8_mx4(sh_aq8, 16u * 34u, sh_aad, sh_aas,
+                                         wd + (d0 + 0u) * (16u * 34u), wd + (d0 + 1u) * (16u * 34u),
+                                         wd + (d0 + 2u) * (16u * 34u), wd + (d0 + 3u) * (16u * 34u),
+                                         16u, n_rows,
+                                         d4[0], n_rows > 1u ? d4[1] : NULL,
+                                         n_rows > 2u ? d4[2] : NULL, n_rows > 3u ? d4[3] : NULL);
+                            for (size_t t = 0; t < n_rows; t++) {
+                                float *yo = ffn_out + t * QWEN4_N_EMBD + d0;
+                                float sg = sh_sg[t];
+                                for (size_t c = 0; c < 4u; c++) {
+                                    float v = d4[t][c] * sg;
+                                    yo[c] = v;
+                                    if (!isfinite(v)) fail_s = 1;
+                                }
+                            }
+                        }
+                    }
+#endif
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1) nowait
 #endif
                     for (size_t ut = 0; ut < n_act * 4u; ut++) {
                         if (fail_s) continue;
@@ -1222,7 +1414,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         }
                     }
                 }
-            } else {
+            } else if (!fail_s) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) reduction(|:fail_s)
 #endif
@@ -1245,7 +1437,6 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         if (fail_s) return -1;
 
-        memcpy(ffn_out, sh_out, n_rows * QWEN4_N_EMBD * sizeof(float));
         for (size_t t = 0; t < n_rows; t++) {
             float *dst = ffn_out + t * QWEN4_N_EMBD;
             for (int k = 0; k < QWEN4_TOP_K; k++) {

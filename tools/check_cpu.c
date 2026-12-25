@@ -420,15 +420,15 @@ static int test_b2_numerics(void) {
     ASSERT_TRUE(fabsf(rq_c2[0] - rq_ref[0]) < 0.75f && fabsf(rq_c2[1] - rq_ref[1]) < 0.75f,
                 "Q8_0 -> Q2_K requant dot accuracy");
 
-    /* Verify multi-row (M=11 = 8+3) fast-path Q2_K, Q4_K, Q8_0, and F32 kernels match exact reference */
+    /* Verify multi-row (M=11 = 8+3) fast-path Q2_K, Q4_K (both 8-col N=8 and 4-col N=12), Q8_0, and F32 */
     {
-        const size_t tm = 11u, tn = 8u, tk = 512u;
-        float tx[11 * 512], tw[8 * 512];
-        uint8_t tq8_w[8 * 16 * 34], tq2_w[8 * 2 * 84], tq4_w[8 * 2 * 144];
-        float c2_exact[11 * 8], c2_fast[11 * 8];
-        float c4_exact[11 * 8], c4_fast[11 * 8];
-        float c8_exact[11 * 8], c8_fast[11 * 8];
-        float cf_exact[11 * 8], cf_fast[11 * 8];
+        const size_t tm = 11u, tn = 12u, tk = 512u;
+        float tx[11 * 512], tw[12 * 512];
+        uint8_t tq8_w[12 * 16 * 34], tq2_w[12 * 2 * 84], tq4_w[12 * 2 * 144];
+        float c2_exact[11 * 12], c2_fast[11 * 12], c2_e8[11 * 8], c2_f8[11 * 8];
+        float c4_exact[11 * 12], c4_fast[11 * 12], c4_e8[11 * 8], c4_f8[11 * 8];
+        float c8_exact[11 * 12], c8_fast[11 * 12];
+        float cf_exact[11 * 12], cf_fast[11 * 12];
         for (size_t i = 0; i < tm * tk; i++) tx[i] = 0.7f * sinf((float)(i + 3u) * 0.213f) - 0.19f;
         for (size_t r = 0; r < tn; r++) {
             for (size_t k = 0; k < tk; k++) tw[r * tk + k] = 0.9f * cosf((float)(r * 37u + k + 1u) * 0.119f) + 0.13f;
@@ -442,14 +442,18 @@ static int test_b2_numerics(void) {
         if (old_chc) snprintf(saved_chc, sizeof(saved_chc), "%s", old_chc);
 
         unsetenv("QWEN4_COMPACT_HC");
-        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_exact, tm, tn, tk) == 0, "exact q2k M=11");
-        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_exact, tm, tn, tk) == 0, "exact q4k M=11");
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_exact, tm, tn, tk) == 0, "exact q2k M=11 N=12");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_exact, tm, tn, tk) == 0, "exact q4k M=11 N=12");
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_e8, tm, 8u, tk) == 0, "exact q2k M=11 N=8");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_e8, tm, 8u, tk) == 0, "exact q4k M=11 N=8");
         ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_exact, tm, tn, tk) == 0, "exact q8_0 M=11");
         ASSERT_TRUE(matmul_f32(tx, tw, cf_exact, tm, tn, tk) == 0, "exact f32 M=11");
 
         setenv("QWEN4_COMPACT_HC", "1", 1);
-        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_fast, tm, tn, tk) == 0, "fast q2k M=11");
-        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_fast, tm, tn, tk) == 0, "fast q4k M=11");
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_fast, tm, tn, tk) == 0, "fast q2k M=11 N=12");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_fast, tm, tn, tk) == 0, "fast q4k M=11 N=12");
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_f8, tm, 8u, tk) == 0, "fast q2k M=11 N=8");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_f8, tm, 8u, tk) == 0, "fast q4k M=11 N=8");
         ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_fast, tm, tn, tk) == 0, "fast q8_0 M=11");
         ASSERT_TRUE(matmul_f32(tx, tw, cf_fast, tm, tn, tk) == 0, "fast f32 M=11");
 
@@ -457,10 +461,14 @@ static int test_b2_numerics(void) {
         else unsetenv("QWEN4_COMPACT_HC");
 
         for (size_t i = 0; i < tm * tn; i++) {
-            ASSERT_TRUE(fabsf(c2_fast[i] - c2_exact[i]) < 1e-4f, "fast q2k_pack8x4 matches exact double");
-            ASSERT_TRUE(fabsf(c4_fast[i] - c4_exact[i]) < 1e-4f, "fast q4k_pack8x4 matches exact double");
-            ASSERT_TRUE(c8_fast[i] == c8_exact[i], "q8_pack8x8 bit-exact M=11");
+            ASSERT_TRUE(fabsf(c2_fast[i] - c2_exact[i]) < 1e-4f, "fast q2k 4-col matches exact");
+            ASSERT_TRUE(fabsf(c4_fast[i] - c4_exact[i]) < 1e-4f, "fast q4k 4-col matches exact");
+            ASSERT_TRUE(c8_fast[i] == c8_exact[i], "q8_pack8x8/4 bit-exact M=11");
             ASSERT_TRUE(fabsf(cf_fast[i] - cf_exact[i]) < 1e-4f, "fast f32_mm_avx2 matches exact M=11");
+        }
+        for (size_t i = 0; i < tm * 8u; i++) {
+            ASSERT_TRUE(fabsf(c2_f8[i] - c2_e8[i]) < 1e-4f, "fast q2k 8-col matches exact");
+            ASSERT_TRUE(fabsf(c4_f8[i] - c4_e8[i]) < 1e-4f, "fast q4k 8-col matches exact");
         }
     }
     return 0;
