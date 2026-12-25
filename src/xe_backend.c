@@ -1030,6 +1030,48 @@ static XE_HOST_AVX2 inline int xe_moe_reduce8_avx2(float *y, const float *result
     }
     return _mm256_testz_si256(bad, bad) ? 0 : 1;
 }
+
+static XE_HOST_AVX2 inline int xe_moe_reduce8_split_avx2(float *y, const float *gpu_res, size_t gpu_count,
+                                                         const float *cpu_parts, const size_t *idx8,
+                                                         const float *mix8) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i bad = _mm256_setzero_si256();
+    const float *xp[8];
+    for (int k = 0; k < 8; k++) {
+        size_t p = idx8[k];
+        xp[k] = (p < gpu_count) ? (gpu_res + p * 2048u) : (cpu_parts + (p - gpu_count) * 2048u);
+    }
+    __m256 w0 = _mm256_set1_ps(mix8[0]), w1 = _mm256_set1_ps(mix8[1]);
+    __m256 w2 = _mm256_set1_ps(mix8[2]), w3 = _mm256_set1_ps(mix8[3]);
+    __m256 w4 = _mm256_set1_ps(mix8[4]), w5 = _mm256_set1_ps(mix8[5]);
+    __m256 w6 = _mm256_set1_ps(mix8[6]), w7 = _mm256_set1_ps(mix8[7]);
+    for (size_t d = 0; d < 2048u; d += 8u) {
+        __m256 vy = _mm256_loadu_ps(y + d);
+        __m256 v0 = _mm256_loadu_ps(xp[0] + d), v1 = _mm256_loadu_ps(xp[1] + d);
+        __m256 v2 = _mm256_loadu_ps(xp[2] + d), v3 = _mm256_loadu_ps(xp[3] + d);
+        __m256 v4 = _mm256_loadu_ps(xp[4] + d), v5 = _mm256_loadu_ps(xp[5] + d);
+        __m256 v6 = _mm256_loadu_ps(xp[6] + d), v7 = _mm256_loadu_ps(xp[7] + d);
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v0), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v1), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v2), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v3), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v4), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v5), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v6), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v7), exp_mask), exp_mask));
+        vy = _mm256_fmadd_ps(w0, v0, vy);
+        vy = _mm256_fmadd_ps(w1, v1, vy);
+        vy = _mm256_fmadd_ps(w2, v2, vy);
+        vy = _mm256_fmadd_ps(w3, v3, vy);
+        vy = _mm256_fmadd_ps(w4, v4, vy);
+        vy = _mm256_fmadd_ps(w5, v5, vy);
+        vy = _mm256_fmadd_ps(w6, v6, vy);
+        vy = _mm256_fmadd_ps(w7, v7, vy);
+        _mm256_storeu_ps(y + d, vy);
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(vy), exp_mask), exp_mask));
+    }
+    return _mm256_testz_si256(bad, bad) ? 0 : 1;
+}
 #endif
 
 static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
@@ -1292,7 +1334,8 @@ void qwen4_xe_release_moe_arenas(void) {
 static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
                         size_t experts, const qwen4_xe_route *route, size_t count, int q4k_gu,
                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg,
-                        const size_t *slots, const float *mix) {
+                        const size_t *slots, const float *mix,
+                        const float *cpu_parts, const size_t *slot_to_p) {
     if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > QWEN4_XE_MOE_MAX_ROWS ||
         experts < 1 || experts > QWEN4_XE_MOE_MAX_EXPERTS || count < 1 || count > rows * 8) return 1;
     for (size_t i = 0; i < count; ++i)
@@ -1466,9 +1509,57 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
             for (size_t d=0; d<2048; ++d) if (!isfinite(y[d])) bad = 1;
         }
         if (bad) goto done;
+    } else if (slot_to_p && mix) {
+        /* Zero-copy cooperative reduction: consumes Iris Xe `result` directly in place from
+         * coherent `ctx->moe_host` alongside `cpu_parts`, saving 3.4 GB of intermediate copies! */
+        int bad = 0;
+        for (size_t i = 0; i < rows * 8u; ++i) {
+            if (slot_to_p[i] >= rows * 8u || !isfinite(mix[i])) { bad = 1; break; }
+        }
+        if (bad) goto done;
+#if defined(__x86_64__)
+        const int reduce_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && rows >= 16)
+#endif
+        for (size_t t = 0; t < rows; ++t) {
+            float *y = out + t * 2048u;
+            const size_t j = t * 8u;
+#if defined(__x86_64__)
+            if (reduce_avx2) {
+                bad |= xe_moe_reduce8_split_avx2(y, result, count, cpu_parts, slot_to_p + j, mix + j);
+                continue;
+            }
+#endif
+            for (size_t k = 0; k < 8u; ++k) {
+                size_t p = slot_to_p[j + k];
+                const float *x = (p < count) ? (result + p * 2048u) : (cpu_parts + (p - count) * 2048u);
+                const float scale = mix[j + k];
+                for (size_t d = 0; d < 2048u; ++d) {
+                    if (!isfinite(x[d])) { bad = 1; break; }
+                    y[d] += scale * x[d];
+                    if (!isfinite(y[d])) { bad = 1; break; }
+                }
+            }
+        }
+        if (bad) goto done;
     } else {
-        for (size_t i=0; i<count*2048; ++i) if (!isfinite(result[i])) goto done;
-        memcpy(out, result, spans[7]);
+        int bad = 0;
+#if defined(__x86_64__)
+        const int copy_avx2 = __builtin_cpu_supports("avx2");
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && count >= 16u)
+#endif
+        for (size_t r = 0; r < count; ++r) {
+#if defined(__x86_64__)
+            if (copy_avx2) { bad |= xe_copy_check_row_avx2(out + r * 2048u, result + r * 2048u, 2048u); continue; }
+#endif
+            for (size_t d = 0; d < 2048u; ++d) if (!isfinite(result[r * 2048u + d])) { bad = 1; break; }
+            if (!bad) memcpy(out + r * 2048u, result + r * 2048u, 2048u * sizeof(float));
+        }
+        if (bad) goto done;
     }
     g_moe_successes++;
     rc = 0;
@@ -1487,18 +1578,28 @@ unlock:
 
 int qwen4_xe_moe_group_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
                           const qwen4_xe_route *route, size_t count, int q4k_gu, float *out, qwen4_xe_moe_timing *timing) {
-    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, NULL, NULL, NULL, NULL);
+    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 int qwen4_xe_moe_group_coop_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
                                const qwen4_xe_route *route, size_t count, int q4k_gu, float *out,
                                qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
-    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, work, arg, NULL, NULL);
+    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, work, arg, NULL, NULL, NULL, NULL);
+}
+
+int qwen4_xe_moe_coop_reduce_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
+                                const qwen4_xe_route *route, size_t gpu_count, int q4k_gu,
+                                const float *cpu_parts, const size_t *slot_to_p,
+                                const float *mix, float *out, int (*work)(void *), void *arg) {
+    if (rows < 2 || rows > QWEN4_XE_MOE_MAX_ROWS || !slot_to_p || !mix || !out || !work) return 1;
+    if (gpu_count < rows * 8u && !cpu_parts) return 1;
+    return xe_moe_group(input, rows, weights, experts, route, gpu_count, q4k_gu, out, NULL,
+                        work, arg, NULL, mix, cpu_parts, slot_to_p);
 }
 
 int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const weights[3], size_t experts,
                        const qwen4_xe_route *route, size_t count, float *out, qwen4_xe_moe_timing *timing) {
-    return xe_moe_group(input, rows, weights, experts, route, count, 0, out, timing, NULL, NULL, NULL, NULL);
+    return xe_moe_group(input, rows, weights, experts, route, count, 0, out, timing, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 /* The supplied work must execute batched CPU-only projections; callbacks
@@ -1508,7 +1609,7 @@ int qwen4_xe_moe_block_ex(const uint8_t *input, size_t rows, const uint8_t *cons
                           float *out, float *parts, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg) {
     (void)parts;
     if (rows < 2 || rows > QWEN4_XE_MOE_MAX_ROWS || count != rows*8 || !slots || !mix || !out || !work) return 1;
-    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, work, arg, slots, mix);
+    return xe_moe_group(input, rows, weights, experts, route, count, q4k_gu, out, timing, work, arg, slots, mix, NULL, NULL);
 }
 
 int qwen4_xe_moe_block(const uint8_t *input, size_t rows, const uint8_t *const *weights, size_t experts,

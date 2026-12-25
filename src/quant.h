@@ -103,6 +103,10 @@ int matmul_q2k_q8k_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
                            const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t K);
 int matmul_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B_q4k,
                             float *C, size_t M, size_t N, size_t K);
+int matmul_dual_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                                 float *C0, float *C1, size_t M, size_t N, size_t K);
+int matmul_dual_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                                 float *C0, float *C1, size_t M, size_t N, size_t K);
 
 /* Compact 2-bit coarse + exact-Q8_0/Q6_K top-K rescored speculative draft head (`10 B` per 32 weights) */
 size_t q2h_row_bytes(size_t K);
