@@ -526,15 +526,22 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
     if (!mtp->kv_cache) goto fail;
 
     /* Pre-pack compact 2-bit coarse head (`151.5 MiB`, 3.57x smaller than 540 MiB Q8_0)
-     * for 3.6x faster MTP draft argmax with exact Q8_0 top-256 rescoring! */
+     * or reuse trunk's `output_q2h` zero-copy when `shares_output == 1` (`0 B` extra RAM)! */
     if (!getenv("QWEN4_MTP_FULL_Q8_HEAD")) {
-        size_t q2h_bytes = (size_t) QWEN4_VOCAB_SIZE * q2h_row_bytes(QWEN4_N_EMBD);
-        mtp->output_q2h = qwen4_alloc_huge(q2h_bytes);
-        if (mtp->output_q2h) {
-            if (q2h_pack_from_q8_0(mtp->output_weight, mtp->output_q2h,
-                                   QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0) {
-                free(mtp->output_q2h);
-                mtp->output_q2h = NULL;
+        if (mtp->shares_output && trunk && trunk->output_q2h) {
+            mtp->output_q2h = (uint8_t *) trunk->output_q2h;
+            mtp->owns_output_q2h = 0;
+        } else {
+            size_t q2h_bytes = (size_t) QWEN4_VOCAB_SIZE * q2h_row_bytes(QWEN4_N_EMBD);
+            mtp->output_q2h = qwen4_alloc_huge(q2h_bytes);
+            if (mtp->output_q2h) {
+                if (q2h_pack_from_q8_0(mtp->output_weight, mtp->output_q2h,
+                                       QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) == 0) {
+                    mtp->owns_output_q2h = 1;
+                } else {
+                    free(mtp->output_q2h);
+                    mtp->output_q2h = NULL;
+                }
             }
         }
     }
@@ -580,7 +587,7 @@ void qwen4_mtp_cleanup(qwen4_mtp_ctx *mtp) {
     free(mtp->owned_gate_exps);
     free(mtp->owned_up_exps);
     free(mtp->owned_down_exps);
-    free(mtp->output_q2h);
+    if (mtp->owns_output_q2h) free(mtp->output_q2h);
     free(mtp->logits_scratch);
     if (mtp->owns_set) gguf_set_close(&mtp->own_set);
     memset(mtp, 0, sizeof(*mtp));
@@ -3275,6 +3282,14 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                           h_buf, snap) != 0) {
                 goto cleanup;
             }
+            if (sess->engine->output_q2h && sess->engine->output_type == GGML_T_Q8_0 &&
+                sess->engine->ws_last_norm) {
+                int t2_ids[2] = { draft[0], alt_tok0 };
+                (void) matmul_q8_0_rescore_row_ids(sess->engine->ws_last_norm,
+                                                   sess->engine->output_weight,
+                                                   QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
+                                                   t2_ids, 2, logits_buf);
+            }
         } else if (fast_greedy) {
             if (forward_pass_run_greedy_ex(sess->engine, verify_batch, batch_len,
                                            1, verify_argmax, h_buf,
@@ -3288,6 +3303,15 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                     1, logits_buf, h_buf,
                                     n_draft > 0 ? 0 : -1, snap) != 0) {
                 goto cleanup;
+            }
+            if (n_draft > 0 && sess->engine->output_q2h &&
+                sess->engine->output_type == GGML_T_Q8_0 && sess->engine->ws_last_norm) {
+                for (int r = 0; r < n_draft; r++) {
+                    (void) matmul_q8_0_rescore_row_ids(
+                        sess->engine->ws_last_norm + (size_t) r * QWEN4_N_EMBD,
+                        sess->engine->output_weight, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
+                        &draft[r], 1, logits_buf + (size_t) r * QWEN4_VOCAB_SIZE);
+                }
             }
         }
         res.target_passes++;

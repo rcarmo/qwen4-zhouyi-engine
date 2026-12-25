@@ -67,6 +67,8 @@ typedef struct {
 
     const uint8_t *token_embd_weight; /* [2048, 248320], quantized polymorphically */
     const uint8_t *output_weight;     /* [2048, 248320], quantized polymorphically */
+    const uint8_t *output_q2h;        /* [2048, 248320] 2-bit coarse head (151.5 MiB, shared with MTP) */
+    uint8_t       *owned_output_q2h;
     uint32_t       token_embd_type;
     uint32_t       output_type;
     hc_ctx         output_hc;

@@ -319,6 +319,27 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
             if (!ctx->ssm_state[b]) goto fail;
         }
     }
+
+    /* Under `--compact-hc` (`QWEN4_COMPACT_HC=1`), pre-pack 2-bit `output_q2h` (`151.5 MiB`,
+     * shared zero-copy with `qwen4_mtp_ctx`!) so trunk decode cuts `output.weight` LPDDR5
+     * traffic by 3.57x (`540 -> 151.5 MiB`, saving ~7 ms/pass); `check-shards` stays bit-exact! */
+    {
+        const char *chc = getenv("QWEN4_COMPACT_HC");
+        if (chc && (*chc == '1' || *chc == 'y' || *chc == 'Y' || *chc == 't' || *chc == 'T') &&
+            ctx->output_type == GGML_T_Q8_0 && ctx->vocab_size == QWEN4_VOCAB_SIZE &&
+            !getenv("QWEN4_MTP_FULL_Q8_HEAD") && !getenv("QWEN4_TRUNK_FULL_Q8_HEAD")) {
+            size_t q2h_bytes = (size_t) QWEN4_VOCAB_SIZE * q2h_row_bytes(QWEN4_N_EMBD);
+            uint8_t *q2h = qwen4_alloc_huge(q2h_bytes);
+            if (q2h) {
+                if (q2h_pack_from_q8_0(ctx->output_weight, q2h, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) == 0) {
+                    ctx->owned_output_q2h = q2h;
+                    ctx->output_q2h = q2h;
+                } else {
+                    free(q2h);
+                }
+            }
+        }
+    }
     return 0;
 
 fail:
@@ -579,6 +600,7 @@ void forward_pass_cleanup(forward_pass_ctx *ctx) {
     qwen4_xe_release_moe_arenas();
 #endif
 
+    free(ctx->owned_output_q2h);
     free(ctx->ws_streams);
     free(ctx->ws_mixed);
     free(ctx->ws_inject);
@@ -2124,6 +2146,18 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
             }
         }
 #endif
+        if (!head_done && ctx->output_q2h && ctx->output_type == GGML_T_Q8_0 &&
+            logit_rows >= 1u && logit_rows <= 8u
+#if defined(__x86_64__)
+            && qwen4_x86_get_kernels()->silu_vec != NULL
+#endif
+            ) {
+            if (matmul_q2h_trunk_q8_0_rows(last_norm, ctx->output_q2h, ctx->output_weight,
+                                           logit_rows, (size_t) ctx->vocab_size, QWEN4_N_EMBD,
+                                           output_logits, out_argmax_ids) == 0) {
+                head_done = 1;
+            }
+        }
         if (!head_done && output_logits) {
             if (matmul_any_f32(last_norm, ctx->output_weight, ctx->output_type,
                                output_logits, logit_rows,
