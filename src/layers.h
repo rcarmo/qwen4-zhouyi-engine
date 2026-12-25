@@ -182,6 +182,7 @@ typedef struct {
     float       *verify_conv;       /* [verify_cap * 8192] */
     float       *verify_gates;      /* [verify_cap * 32] */
     float       *verify_betas;      /* [verify_cap * 32] */
+    float       *owned_conv_t;      /* [4, 8192] pre-transposed ssm_conv1d weights for SIMD */
     uint8_t     *owned_ba_q8;       /* optional --compact-hc Q8_0 [64, 2048] */
     struct prefill_ctx *npu;
 } ssm_ctx;

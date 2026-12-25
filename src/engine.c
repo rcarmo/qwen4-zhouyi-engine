@@ -785,7 +785,7 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         long v = strtol(emxr, NULL, 10);
         if (v >= 16 && (size_t) v <= QWEN4_XE_MOE_MAX_ROWS) max_r = (size_t) v;
     }
-    size_t gpu_pct = 60u;
+    size_t gpu_pct = 68u;
     const char *egp = getenv("QWEN4_XE_MOE_GPU_PCT");
     if (egp && *egp) {
         long v = strtol(egp, NULL, 10);
