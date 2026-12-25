@@ -1196,11 +1196,56 @@ char *qwen4_agent_exec_edit(const qwen4_agent_sandbox *sb, const char *cwd_opt,
         size_t first_pos = 0;
         size_t hits = find_exact_matches(orig, orig_len, edits[i].old_text, olen, &first_pos);
         if (hits == 0) {
+            /* Provide a compact line-numbered excerpt around the closest matching line (or tail)
+             * of `orig` so the model can immediately quote exact text instead of blind-retrying! */
+            sbuf hint;
+            sb_init(&hint);
+            sb_printf(&hint,
+                      "edit: could not find exact match for edits[%zu].oldText in %s. "
+                      "Do not retry the same oldText; use exact text from the current file excerpt below (or call read/write):\n",
+                      i, display);
+            line_table lt = {0};
+            if (orig_len > 0 && split_lines(orig, orig_len, &lt) == 0 && lt.count > 0) {
+                /* Pick anchor line: probe first non-whitespace 16-char substring of `oldText`, else file tail */
+                const char *probe = edits[i].old_text;
+                while (*probe == ' ' || *probe == '\t' || *probe == '\r' || *probe == '\n') probe++;
+                size_t plen = 0;
+                while (probe[plen] && probe[plen] != '\r' && probe[plen] != '\n' && plen < 24u) plen++;
+                while (plen > 0 && (probe[plen - 1u] == ' ' || probe[plen - 1u] == '\t')) plen--;
+                size_t center = lt.count - 1u;
+                if (plen >= 4u) {
+                    for (size_t l = 0; l < lt.count; l++) {
+                        if (lt.lens[l] >= plen) {
+                            for (size_t c = 0; c + plen <= lt.lens[l]; c++) {
+                                if (memcmp(lt.starts[l] + c, probe, plen) == 0) {
+                                    center = l;
+                                    l = lt.count;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                size_t l0 = (lt.count <= 32u) ? 0u : (center > 16u ? center - 16u : 0u);
+                size_t l1 = l0 + 32u;
+                if (l1 > lt.count) l1 = lt.count;
+                size_t emitted_bytes = 0;
+                for (size_t l = l0; l < l1 && emitted_bytes < 1600u; l++) {
+                    size_t slen = lt.lens[l] > 160u ? 160u : lt.lens[l];
+                    sb_printf(&hint, "%4zu | ", l + 1u);
+                    sb_append_n(&hint, lt.starts[l], slen);
+                    if (lt.lens[l] > slen) sb_append(&hint, "...");
+                    sb_append_n(&hint, "\n", 1);
+                    emitted_bytes += slen + 8u;
+                }
+            }
+            free_line_table(&lt);
             free(medits);
             free(orig);
             close(dirfd);
-            return json_error_fmt("edit: could not find exact match for edits[%zu].oldText in %s",
-                                  i, display);
+            char *res_json = json_error_fmt("%s", hint.data ? hint.data : "edit: oldText not found");
+            sb_free(&hint);
+            return res_json;
         }
         if (hits > 1) {
             free(medits);

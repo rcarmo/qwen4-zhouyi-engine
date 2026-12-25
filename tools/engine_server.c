@@ -1169,7 +1169,8 @@ static int is_explicit_zero_predict(const jval *req) {
 static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const qwen4_special_ids *sp,
                               const assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS],
                               const jval *req, const char *default_effort,
-                              tok_vec *tv, int *out_starts_in_think,
+                              tok_vec *tv, tok_vec *out_prior_asst,
+                              int *out_starts_in_think,
                               qwen4_reasoning_reuse *out_inferred_reuse,
                               qwen4_vis_span_t vis_spans[MAX_REQ_IMAGES], int *out_n_vis,
                               uint64_t *out_vis_hash, const char **out_err_msg) {
@@ -1179,16 +1180,16 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
     const jval *messages = jobj_get(req, "messages");
     if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
 
-    /* Resolve reasoning_effort / enable_thinking / preserve_thinking per Qwen4 template */
+    /* Resolve reasoning_effort / enable_thinking / preserve_thinking per Qwen4 template:
+     * default `preserve_thinking = 0` keeps `<think>` inside the active tool loop (`i > last_user_idx`)
+     * while dropping stale reasoning from completed prior user turns (`vllm#75697`)! */
     const char *effort = jobj_str(req, "reasoning_effort");
     const jval *ethink = jobj_get(req, "enable_thinking");
     const jval *kwargs = jobj_get(req, "chat_template_kwargs");
-    int preserve_thinking = 1;
-    int explicit_preserve = 0;
+    int preserve_thinking = 0;
     const jval *pt_top = jobj_get(req, "preserve_thinking");
     if (pt_top && pt_top->type == J_BOOL) {
         preserve_thinking = pt_top->bval;
-        explicit_preserve = 1;
     }
     if (kwargs && kwargs->type == J_OBJ) {
         if (!ethink) ethink = jobj_get(kwargs, "enable_thinking");
@@ -1196,11 +1197,10 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
         const jval *pt_kw = jobj_get(kwargs, "preserve_thinking");
         if (pt_kw && pt_kw->type == J_BOOL) {
             preserve_thinking = pt_kw->bval;
-            explicit_preserve = 1;
         }
     }
     if (out_inferred_reuse) {
-        *out_inferred_reuse = (!preserve_thinking && explicit_preserve)
+        *out_inferred_reuse = (!preserve_thinking)
                             ? QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP
                             : QWEN4_REASONING_REUSE_ALWAYS;
     }
@@ -1389,6 +1389,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
             tv_push_id(tv, sp->id_im_start);
             tv_push_text(tv, tok, "assistant\n");
             tv_push_id(tv, sp->id_think_start);
+            const size_t asst_tok_start = tv->len;
             if (cached_rep) {
                 /* Replay the exact native generated token IDs so multi-turn KV/GDN/MTP
                  * prefix caching hits 100% of the assistant reply without BPE drift! */
@@ -1436,6 +1437,21 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                         jval_free(aobj);
                     }
                     free_parsed_tool_calls(hist_calls, hist_n);
+                }
+            }
+            if (out_prior_asst && !tv->err && tv->len > asst_tok_start) {
+                size_t body0 = asst_tok_start;
+                for (size_t k = asst_tok_start; k < tv->len; k++) {
+                    if (tv->ids[k] == sp->id_think_end) { body0 = k + 1u; break; }
+                }
+                for (size_t k = body0; k < tv->len; k++) {
+                    tv_push_id(out_prior_asst, tv->ids[k]);
+                }
+                if (out_prior_asst->len > 2048u) {
+                    size_t drop = out_prior_asst->len - 2048u;
+                    memmove(out_prior_asst->ids, out_prior_asst->ids + drop,
+                            2048u * sizeof(int));
+                    out_prior_asst->len = 2048u;
                 }
             }
             tv_push_id(tv, sp->id_im_end);
@@ -2493,7 +2509,8 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     const float mode_pres  = explicit_zero_temp ? 0.0f
                            : ((srv->default_presence_pen >= 0.0f)
                               ? srv->default_presence_pen
-                              : (starts_in_think ? 0.4f : 1.5f));
+                              : (starts_in_think ? 0.6f : 1.5f));
+    const float mode_rep   = explicit_zero_temp ? 1.0f : 1.05f;
     const float mode_dry   = explicit_zero_temp ? 0.0f : srv->default_dry_mult;
 
     gp->max_tokens         = max_toks;
@@ -2502,17 +2519,29 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->top_p              = (float) jobj_num(req, "top_p", (double) mode_top_p);
     gp->min_p              = (float) jobj_num(req, "min_p", 0.0);
     gp->repeat_penalty     = (float) jobj_num(req, "repeat_penalty",
-                                              jobj_num(req, "repetition_penalty", 1.0));
+                                              jobj_num(req, "repetition_penalty", (double) mode_rep));
     gp->frequency_penalty  = (float) jobj_num(req, "frequency_penalty", 0.0);
     gp->presence_penalty   = (float) jobj_num(req, "presence_penalty", (double) mode_pres);
     gp->penalty_last_n     = (int) jobj_num(req, "repeat_last_n",
-                                            jobj_num(req, "penalty_last_n", 64.0));
+                                            jobj_num(req, "penalty_last_n", 256.0));
     gp->dry_multiplier     = (float) jobj_num(req, "dry_multiplier", (double) mode_dry);
     gp->dry_base           = (float) jobj_num(req, "dry_base", 1.75);
     gp->dry_allowed_length = (int) jobj_num(req, "dry_allowed_length", 2.0);
-    gp->dry_penalty_last_n = (int) jobj_num(req, "dry_penalty_last_n", 256.0);
+    gp->dry_penalty_last_n = (int) jobj_num(req, "dry_penalty_last_n", 2048.0);
     gp->penalize_prompt    = jobj_bool(req, "penalize_prompt", is_chat ? 0 : 1);
     gp->think_loop_break   = jobj_bool(req, "think_loop_break", is_chat ? srv->think_loop_break : 0);
+    gp->output_loop_break  = jobj_bool(req, "output_loop_break",
+                                       (is_chat && !explicit_zero_temp) ? srv->think_loop_break : 0);
+
+    /* Guard already-open Web UI tabs (`backend_sampling: true`) that still hold legacy
+     * `dry_multiplier: 0` or `dry_penalty_last_n: 256` / `repeat_last_n: 64` in localStorage. */
+    if (is_chat && !explicit_zero_temp && jobj_bool(req, "backend_sampling", 0)) {
+        if (gp->dry_multiplier < mode_dry) gp->dry_multiplier = mode_dry;
+        if (gp->dry_penalty_last_n > 0 && gp->dry_penalty_last_n < 2048) gp->dry_penalty_last_n = 2048;
+        if (gp->penalty_last_n > 0 && gp->penalty_last_n < 256) gp->penalty_last_n = 256;
+        if (gp->repeat_penalty < 1.05f) gp->repeat_penalty = 1.05f;
+        if (gp->presence_penalty < 0.5f) gp->presence_penalty = 0.6f;
+    }
     gp->think_start_id     = srv->sp.id_think_start;
     gp->think_end_id       = srv->sp.id_think_end;
     gp->starts_in_think    = is_chat ? starts_in_think : 0;
@@ -2581,6 +2610,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     const char *model_name = (req_model && req_model[0]) ? req_model : srv->model_id;
 
     tok_vec prompt_tv = {0};
+    tok_vec prior_asst_tv = {0};
     int starts_in_think = 0;
     qwen4_reasoning_reuse inferred_reuse = QWEN4_REASONING_REUSE_AUTO;
     qwen4_vis_span_t req_vis_spans[MAX_REQ_IMAGES];
@@ -2593,11 +2623,13 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         const char *vis_err = NULL;
         int enc_rc = encode_chat_prompt(srv, &srv->tokenizer, &srv->sp, srv->reply_cache,
                                         req, srv->default_effort,
-                                        &prompt_tv, &starts_in_think, &inferred_reuse,
+                                        &prompt_tv, &prior_asst_tv,
+                                        &starts_in_think, &inferred_reuse,
                                         req_vis_spans, &req_n_vis, &req_vis_hash, &vis_err);
         if (enc_rc != 0 || prompt_tv.len == 0) {
             pthread_mutex_unlock(&srv->infer_lock);
             free(prompt_tv.ids);
+            free(prior_asst_tv.ids);
             jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
                               vis_err ? vis_err : "Invalid or empty 'messages' array");
@@ -2610,6 +2642,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             prompt_tv.len == 0) {
             pthread_mutex_unlock(&srv->infer_lock);
             free(prompt_tv.ids);
+            free(prior_asst_tv.ids);
             jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
                               "Invalid or empty 'prompt' string");
@@ -2621,6 +2654,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
      * (`n_predict: 0` / `max_tokens: 0`): evaluates uncached history tokens at 120+ tok/s while
      * the user reads the reply, skipping `output.weight` and aborting within 150 ms on client cancel! */
     if (is_explicit_zero_predict(req)) {
+        free(prior_asst_tv.ids);
+        prior_asst_tv.ids = NULL;
         if (prompt_tv.len >= srv->session.capacity) {
             char err_msg[128];
             snprintf(err_msg, sizeof(err_msg),
@@ -2721,6 +2756,10 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     qwen4_generate_params gp;
     srv->req_seq++;
     fill_sampling_params(srv, req, prompt_tv.len, is_chat, starts_in_think, &gp);
+    if (is_chat && prior_asst_tv.ids && prior_asst_tv.len > 0 && gp.dry_multiplier > 1e-6f) {
+        gp.prior_assistant_tokens   = prior_asst_tv.ids;
+        gp.n_prior_assistant_tokens = prior_asst_tv.len;
+    }
     if (gp.reasoning_reuse == QWEN4_REASONING_REUSE_AUTO && is_chat) {
         gp.reasoning_reuse = inferred_reuse;
     }
@@ -2734,6 +2773,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         srv->is_processing = 0;
         pthread_mutex_unlock(&srv->infer_lock);
         free(prompt_tv.ids);
+        free(prior_asst_tv.ids);
         jval_free(req);
         send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error", err_msg);
         return;
@@ -2787,6 +2827,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             pthread_mutex_unlock(&srv->infer_lock);
             stream_gen_state_cleanup(&st);
             free(prompt_tv.ids);
+            free(prior_asst_tv.ids);
             jval_free(req);
             return;
         }
@@ -2801,6 +2842,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
                                                        req_vis_spans, req_n_vis, req_vis_hash,
                                                        &gp, gen_ids, gp.max_tokens,
                                                        on_server_token, &st, &gres) : -1;
+    free(prior_asst_tv.ids);
+    prior_asst_tv.ids = NULL;
     /* At clean EOS/stop, decode completed `<tool_calls><block><invoke>` batches even if the
      * model omitted the outer `</tool_calls>` tag before `<|im_end|>`; never execute `length` cuts. */
     if (gen_rc == 0 && is_chat && st.request_tools && st.n_tools == 0 &&
@@ -2987,9 +3030,9 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         "\"temperature\":0.6,\"dynatemp_range\":0.0,\"dynatemp_exponent\":1.0,"
         "\"top_k\":20,\"top_p\":0.95,\"min_p\":0.0,\"top_n_sigma\":-1.0,"
         "\"xtc_probability\":0.0,\"xtc_threshold\":0.1,\"typ_p\":1.0,\"typical_p\":1.0,"
-        "\"repeat_last_n\":64,\"repeat_penalty\":1.0,\"presence_penalty\":0.4,"
+        "\"repeat_last_n\":256,\"repeat_penalty\":1.05,\"presence_penalty\":0.6,"
         "\"frequency_penalty\":0.0,\"dry_multiplier\":%.2f,\"dry_base\":1.75,"
-        "\"dry_allowed_length\":2,\"dry_penalty_last_n\":256,"
+        "\"dry_allowed_length\":2,\"dry_penalty_last_n\":2048,"
         "\"dry_sequence_breakers\":[\"\\n\",\":\",\"\\\"\",\"*\"],"
         "\"mirostat\":0,\"mirostat_tau\":5.0,\"mirostat_eta\":0.1,"
         "\"stop\":[],\"n_keep\":0,\"n_discard\":0,\"ignore_eos\":false,\"stream\":true,"
@@ -3011,7 +3054,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
     jbuf_append_str(&b, ",\"model_ftype\":\"Q2_K - Medium\",\"model_path\":");
     jbuf_append_json_str(&b, srv->model_path_primary ? srv->model_path_primary : "");
     #define QWEN4_WEBUI_SPEED_JSON \
-        "{\"preEncodeConversation\":true,\"excludeReasoningFromContext\":true," \
+        "{\"preEncodeConversation\":true,\"excludeReasoningFromContext\":false," \
         "\"backend_sampling\":true,\"titleGenerationUseFirstLine\":true," \
         "\"titleGenerationUseLLM\":false,\"maxImageMPixels\":1," \
         "\"liveMarkdownPreview\":false,\"showMessageStats\":true," \
@@ -3330,7 +3373,7 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
     snprintf(etag, sizeof(etag), "W/\"%lx-%lx%s%s\"",
              (unsigned long) st_raw.st_mtime, (unsigned long) st_raw.st_size,
              use_gz ? "-gz" : "",
-             is_dynamic_asset ? "-q4logo2" : "");
+             is_dynamic_asset ? "-q4logo3" : "");
 
     const char *inm = find_header_ci(hdr_buf, hdr_len, "If-None-Match");
     const int immutable = (strncmp(rel, "_app/immutable/", 15) == 0);
@@ -3431,13 +3474,15 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                         "de.classList.toggle('dark',dark);"
                         "if(dark)de.removeAttribute('data-q4-light');else de.setAttribute('data-q4-light','1');"
                         "de.style.colorScheme=dark?'dark':'light';"
-                        "const V='sigma-speed-v1';"
+                        "const V='sigma-speed-v2';"
                         "if(localStorage.getItem('LlamaUi.speedProfile')!==V){"
                         "const ov=new Set(JSON.parse(localStorage.getItem('LlamaUi.userOverrides')||'[]'));"
-                        "const sp={preEncodeConversation:true,excludeReasoningFromContext:true,"
+                        "const sp={preEncodeConversation:true,excludeReasoningFromContext:false,"
                         "backend_sampling:true,titleGenerationUseFirstLine:true,titleGenerationUseLLM:false,"
                         "maxImageMPixels:1,liveMarkdownPreview:false,showMessageStats:true,"
-                        "alwaysShowMessageStats:true,showAgenticTurnStats:true};"
+                        "alwaysShowMessageStats:true,showAgenticTurnStats:true,"
+                        "dry_multiplier:0.85,dry_base:1.75,dry_allowed_length:2,dry_penalty_last_n:2048,"
+                        "repeat_last_n:256,repeat_penalty:1.05,presence_penalty:0.6};"
                         "for(const[k,v]of Object.entries(sp))if(!ov.has(k))cfg[k]=v;"
                         "localStorage.setItem('LlamaUi.config',JSON.stringify(cfg));"
                         "if(!localStorage.getItem('LlamaUi.reasoningEffortDefault'))"
@@ -3488,7 +3533,7 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                     const char *ver = strstr(raw, "version:`1797870910493`");
                     if (ver) {
                         jbuf_append_mem(&dyn, raw, (size_t)(ver - raw));
-                        jbuf_append_str(&dyn, "version:`1797870910498`");
+                        jbuf_append_str(&dyn, "version:`1797870910500`");
                         size_t rest_off = (size_t)(ver - raw) + strlen("version:`1797870910493`");
                         jbuf_append_mem(&dyn, raw + rest_off, fsz - rest_off);
                     } else {
@@ -4364,7 +4409,7 @@ int main(int argc, char **argv) {
     int mtp_draft_max = 2;
     float default_temp = -1.0f;
     float default_presence_pen = -1.0f;
-    float default_dry_mult = 0.8f;
+    float default_dry_mult = 0.85f;
     int think_loop_break = 1;
     const char *paths[3] = {NULL, NULL, NULL};
     int npaths = 0;
@@ -4689,7 +4734,8 @@ int main(int argc, char **argv) {
                     int w_ok = 0;
                     if (wreq && wreq->type == J_OBJ && jobj_get(wreq, "messages")) {
                         w_ok = (encode_chat_prompt(srv, &srv->tokenizer, &srv->sp, srv->reply_cache,
-                                                   wreq, srv->default_effort, &wtv, &wthink, &wreuse,
+                                                   wreq, srv->default_effort, &wtv, NULL,
+                                                   &wthink, &wreuse,
                                                    NULL, NULL, NULL, NULL) == 0 && wtv.len > 0);
                     } else {
                         w_ok = (tv_push_text(&wtv, &srv->tokenizer, wbuf) == 0 && wtv.len > 0);

@@ -2001,16 +2001,65 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
             logits[pen_ids[k]] -= params->dry_multiplier * powf(base, (float) exp_n);
         }
     }
+
+    /* 3. Cross-turn assistant & tool-call DRY: penalise verbatim repetition of prior assistant
+     *    replies and failed `<tool_call>` invocations across multi-turn chat without penalising
+     *    quotes from `user` or `<tool_response>` (`read` output). Allows a single `<22`-token
+     *    tool-schema header retry (`edit` with corrected `oldText`), then tightens to `>=6` tokens
+     *    if the same header already appeared `>=2` times in prior assistant turns. */
+    if (params->dry_multiplier > 1e-6f &&
+        params->prior_assistant_tokens && params->n_prior_assistant_tokens >= 6u &&
+        n_history >= 6u) {
+        const int *pa = params->prior_assistant_tokens;
+        const size_t n_pa = params->n_prior_assistant_tokens;
+        const float base = params->dry_base > 1.0f ? params->dry_base : 1.75f;
+        const int tail_tok = history[n_history - 1u];
+        int pa_ids[256];
+        int pa_max_len[256];
+        int pa_hits[256];
+        size_t n_pa_pen = 0;
+        for (size_t pos = n_pa - 1u; pos > 0u; pos--) {
+            if (pa[pos - 1u] != tail_tok) continue;
+            int next_tok = pa[pos];
+            if (next_tok < 0 || next_tok >= vocab_size || is_protected_exit_tok(params, next_tok))
+                continue;
+            int len = 1;
+            int max_l = 96;
+            while (len < max_l && pos - 1u >= (size_t) len && n_history > (size_t) len &&
+                   pa[pos - 1u - (size_t) len] == history[n_history - 1u - (size_t) len]) {
+                len++;
+            }
+            if (len < 34) continue;
+            size_t found = n_pa_pen;
+            for (size_t k = 0; k < n_pa_pen; k++) {
+                if (pa_ids[k] == next_tok) { found = k; break; }
+            }
+            if (found < n_pa_pen) {
+                if (len > pa_max_len[found]) pa_max_len[found] = len;
+                pa_hits[found]++;
+            } else if (n_pa_pen < 256u) {
+                pa_ids[n_pa_pen]     = next_tok;
+                pa_max_len[n_pa_pen] = len;
+                pa_hits[n_pa_pen]    = 1;
+                n_pa_pen++;
+            }
+        }
+        for (size_t k = 0; k < n_pa_pen; k++) {
+            int allowed_pa = (pa_hits[k] >= 2) ? 34 : 40;
+            if (pa_max_len[k] < allowed_pa) continue;
+            int exp_n = pa_max_len[k] - allowed_pa;
+            if (exp_n > 20) exp_n = 20;
+            logits[pa_ids[k]] -= params->dry_multiplier * powf(base, (float) exp_n);
+        }
+    }
 }
 
-/* Detect verbatim periodic loops (3x period >= 8 or 4x period 2..7) OR >= 4x repeated 8-gram
- * churn inside a `<think>...</think>` span (`QwenLM/Qwen4#23`). */
-int qwen4_detect_token_loop(const int *tokens, size_t n_tokens) {
+/* Detect verbatim periodic loops (`3x` period `8..384` or `4x` period `2..7`) OR `>= 4x` repeated
+ * 8-gram churn inside a `<think>...</think>` or visible output span (`QwenLM/Qwen4#23`). */
+static int detect_exact_periodic_tail(const int *tokens, size_t n_tokens) {
     if (!tokens || n_tokens < 24u) return 0;
-
-    /* (a) Exact tail period check: P in [2 .. 96] */
     size_t max_p = n_tokens / 3u;
-    if (max_p > 96u) max_p = 96u;
+    if (max_p > 384u) max_p = 384u;
     for (size_t p = 2u; p <= max_p; p++) {
         size_t reps = (p < 8u) ? 4u : 3u;
         if (p * reps < 24u) reps = (24u + p - 1u) / p;
@@ -2025,13 +2074,18 @@ int qwen4_detect_token_loop(const int *tokens, size_t n_tokens) {
         }
         if (all_match) return 1;
     }
+    return 0;
+}
 
-    /* (b) Paraphrase / tool-intention churn: trailing 8-gram appearing >= 4 times in last 256 tokens */
+int qwen4_detect_token_loop(const int *tokens, size_t n_tokens) {
+    if (!tokens || n_tokens < 24u) return 0;
+    if (detect_exact_periodic_tail(tokens, n_tokens)) return 1;
+
+    /* (b) Paraphrase / tool-intention churn: trailing 8-gram appearing >= 4 times in last 512 tokens */
     if (n_tokens >= 64u) {
         const size_t kgram = 8u;
         const int *needle = tokens + (n_tokens - kgram);
-        /* Ignore trivial single-token run (already caught above at p=2) */
-        size_t w0 = n_tokens > 256u ? (n_tokens - 256u) : 0u;
+        size_t w0 = n_tokens > 512u ? (n_tokens - 512u) : 0u;
         int hits = 1;
         for (size_t pos = w0; pos + 2u * kgram <= n_tokens; pos++) {
             if (memcmp(tokens + pos, needle, kgram * sizeof(int)) == 0) {
@@ -2062,12 +2116,15 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     params->dry_multiplier     = 0.0f;
     params->dry_base           = 1.75f;
     params->dry_allowed_length = 2;
-    params->dry_penalty_last_n = 256;
+    params->dry_penalty_last_n = 2048;
     params->penalize_prompt    = 1;
     params->think_loop_break   = 0;
+    params->output_loop_break  = 0;
     params->think_start_id     = -1;
     params->think_end_id       = -1;
     params->starts_in_think    = 0;
+    params->prior_assistant_tokens   = NULL;
+    params->n_prior_assistant_tokens = 0;
     params->seed               = 123456789ULL;
     params->enable_ngram       = 1;
     params->enable_mtp         = 1;
@@ -3135,11 +3192,13 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     const int end_think_tok = (params->think_end_id >= 0) ? params->think_end_id : sess->end_think_id;
     int in_think = params->starts_in_think;
     size_t think_start_pos = n_prompt;
+    size_t body_start_pos  = n_prompt;
     if (params->think_start_id >= 0 && id_last == params->think_start_id) {
         in_think = 1;
         think_start_pos = n_prompt + 1u;
     } else if (end_think_tok >= 0 && id_last == end_think_tok) {
         in_think = 0;
+        body_start_pos = n_prompt + 1u;
     }
 
     if (params->stop_on_eos && is_eos_tok(params, id_last)) {
@@ -3188,19 +3247,30 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                 res.think_loop_breaks++;
             }
         }
+        /* Post-`</think>` visible output / tool-call 3x periodic loop circuit-breaker */
+        if (!in_think && params->output_loop_break &&
+            sess->n_cached + 1u >= body_start_pos + 36u) {
+            sess->tokens[sess->n_cached] = id_last;
+            if (detect_exact_periodic_tail(sess->tokens + body_start_pos,
+                                           (sess->n_cached + 1u) - body_start_pos)) {
+                res.stopped_eos = 1;
+                break;
+            }
+        }
         if (forced_end_think) max_draft = 0;
 
         if (use_ngram) session_sync_ngram_index(sess);
 
-        /* Skip copy-based n-gram drafting only when DRY is active and the generated output
-         * itself already contains a repeated >=4-gram ending in `id_last` (preserves fast
-         * prompt-context 6-gram copies on code edits while stopping self-loop amplification!). */
+        /* Skip copy-based n-gram drafting when DRY is active and the trailing generated span
+         * either repeats inside the current turn OR copies verbatim from `prior_assistant_tokens`
+         * (preserves fast prompt-context 6-gram copies from `user`/`<tool_response>` on code edits
+         * while preventing N-Gram from amplifying cross-turn failed tool calls or self-loops!). */
         int allow_step_ngram = use_ngram;
-        if (allow_step_ngram && params->dry_multiplier > 1e-6f && sess->n_cached >= pen_base + 8u) {
+        if (allow_step_ngram && params->dry_multiplier > 1e-6f && sess->n_cached >= pen_base + 6u) {
             size_t dw0 = (params->dry_penalty_last_n > 0 &&
                           (size_t) params->dry_penalty_last_n < (sess->n_cached - pen_base))
                        ? (sess->n_cached - (size_t) params->dry_penalty_last_n) : pen_base;
-            if (dw0 + 3u < pen_base + 3u) dw0 = pen_base + 3u;
+            if (dw0 < pen_base + 3u) dw0 = pen_base + 3u;
             int t1 = sess->tokens[sess->n_cached - 3u];
             int t2 = sess->tokens[sess->n_cached - 2u];
             int t3 = sess->tokens[sess->n_cached - 1u];
@@ -3211,6 +3281,20 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     break;
                 }
                 if (p == dw0) break;
+            }
+            if (allow_step_ngram && params->prior_assistant_tokens &&
+                params->n_prior_assistant_tokens >= 16u && sess->n_cached >= pen_base + 15u) {
+                const int *pa = params->prior_assistant_tokens;
+                const size_t n_pa = params->n_prior_assistant_tokens;
+                int needle16[16];
+                memcpy(needle16, sess->tokens + (sess->n_cached - 15u), 15u * sizeof(int));
+                needle16[15] = id_last;
+                for (size_t p = 0; p + 16u <= n_pa; p++) {
+                    if (pa[p + 15u] == id_last && memcmp(pa + p, needle16, sizeof(needle16)) == 0) {
+                        allow_step_ngram = 0;
+                        break;
+                    }
+                }
             }
         }
 
@@ -3513,6 +3597,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                 think_start_pos = base_pos + 2u + (size_t) a;
             } else if (end_think_tok >= 0 && tok == end_think_tok) {
                 in_think = 0;
+                body_start_pos = base_pos + 2u + (size_t) a;
             }
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = tok;
             int idx = ngenerated++;
@@ -3533,6 +3618,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                 think_start_pos = sess->n_cached + 1u;
             } else if (end_think_tok >= 0 && id_last == end_think_tok) {
                 in_think = 0;
+                body_start_pos = sess->n_cached + 1u;
             }
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = id_last;
             int idx = ngenerated++;
