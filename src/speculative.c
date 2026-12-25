@@ -2096,6 +2096,13 @@ static void session_preserve_divergent_kv_above(qwen4_session *sess, int cut_pos
         qwen4_state_checkpoint *c = sess->ckpts[i];
         if (!c || !c->valid || c->pos <= cut_pos) continue;
 
+        /* Do not duplicate overlapping 256-stride intermediate block KV tails across gigabytes
+         * of heap when a request diverges far below them; preserve prompt/output/pinned tips! */
+        if (c->role == CKPT_ROLE_BLOCK && c->priority <= 1 && c->pos - aligned_cut > 512) {
+            qwen4_checkpoint_release(c);
+            continue;
+        }
+
         if (c->in_live_kv) {
             if ((size_t) c->pos > sess->n_cached ||
                 (c->pos > 0 && memcmp(c->tokens, sess->tokens, (size_t) c->pos * sizeof(int)) != 0)) {
@@ -2290,6 +2297,56 @@ static int session_restore_branched_checkpoint(qwen4_session *sess, int slot, in
     return 0;
 }
 
+size_t qwen4_session_longest_prefix_hit(const qwen4_session *sess,
+                                        const int *prompt_tokens, size_t n_prompt) {
+    if (!sess || !prompt_tokens || n_prompt <= 1u) return 0;
+    const size_t max_reuse = n_prompt - 1u;
+    size_t best = 0;
+
+    size_t live_lcp = 0;
+    while (live_lcp < sess->n_cached && live_lcp < max_reuse &&
+           sess->tokens[live_lcp] == prompt_tokens[live_lcp]) {
+        live_lcp++;
+    }
+    if (live_lcp == sess->n_cached) best = live_lcp;
+
+    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+        const qwen4_state_checkpoint *c = sess->ckpts[i];
+        if (!c || !c->valid || c->pos <= 0 || (size_t) c->pos > max_reuse) continue;
+        if ((size_t) c->pos > best &&
+            memcmp(c->tokens, prompt_tokens, (size_t) c->pos * sizeof(int)) == 0) {
+            best = (size_t) c->pos;
+        }
+    }
+    return best;
+}
+
+typedef struct {
+    qwen4_session *sess;
+    size_t         n_prompt;
+    size_t         reuse_pos;
+    size_t         cursor;
+    size_t         chunk;
+    double         t_start_ms;
+    int            cancelled;
+} prefill_block_step_ctx;
+
+static int prefill_block_step_cb(int blocks_done, int total_blocks, void *user) {
+    prefill_block_step_ctx *pb = (prefill_block_step_ctx *) user;
+    if (!pb || !pb->sess) return 0;
+    if (__atomic_load_n(&pb->sess->cancel_requested, __ATOMIC_ACQUIRE)) {
+        pb->cancelled = 1;
+        return 1;
+    }
+    if (pb->sess->on_prefill_progress && (blocks_done % 8) == 0 && blocks_done < total_blocks) {
+        size_t frac = (pb->chunk * (size_t) blocks_done) / (size_t)(total_blocks + 2);
+        pb->sess->on_prefill_progress(pb->n_prompt, pb->reuse_pos, pb->cursor + frac,
+                                      spec_now_ms() - pb->t_start_ms,
+                                      pb->sess->prefill_cb_user);
+    }
+    return 0;
+}
+
 int qwen4_session_generate(qwen4_session *sess,
                            const int *prompt_tokens, size_t n_prompt,
                            const qwen4_generate_params *params,
@@ -2456,7 +2513,15 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     if (params->use_prefix_cache && cursor > 0 && cursor == n_prompt - 1u) {
         req_prompt_slot = session_save_checkpoint_ex(sess, CKPT_ROLE_PROMPT, 1);
     }
+    if (sess->on_prefill_progress && cursor < n_prompt) {
+        sess->on_prefill_progress(n_prompt, reuse_pos, cursor, 0.0, sess->prefill_cb_user);
+    }
     while (cursor < n_prompt) {
+        if (__atomic_load_n(&sess->cancel_requested, __ATOMIC_SEQ_CST)) {
+            res.stopped_callback = 1;
+            rc = 0;
+            goto cleanup;
+        }
         size_t rem = n_prompt - cursor;
         size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
 #if defined(QWEN4_HAVE_XE)
@@ -2548,6 +2613,13 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             }
         }
 
+        prefill_block_step_ctx pb_ctx = {
+            .sess = sess, .n_prompt = n_prompt, .reuse_pos = reuse_pos,
+            .cursor = cursor, .chunk = chunk, .t_start_ms = t_prefill_start, .cancelled = 0
+        };
+        sess->engine->on_block_step   = prefill_block_step_cb;
+        sess->engine->block_step_user = &pb_ctx;
+
         int p_rc;
         if (is_last_chunk && fast_greedy) {
             p_rc = forward_pass_run_greedy_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
@@ -2557,6 +2629,18 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             p_rc = forward_pass_run_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
                                              0, is_last_chunk ? logits_buf : NULL, chunk_h,
                                              n_snaps, snap_indices, snap_ptrs);
+        }
+        sess->engine->on_block_step   = NULL;
+        sess->engine->block_step_user = NULL;
+        if (pb_ctx.cancelled) {
+            session_preserve_divergent_kv_above(sess, 0);
+            sess->n_cached = 0;
+            session_reset_ngram_index(sess);
+            forward_pass_reset(sess->engine);
+            if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
+            res.stopped_callback = 1;
+            rc = 0;
+            goto cleanup;
         }
         if (p_rc != 0) goto cleanup;
 

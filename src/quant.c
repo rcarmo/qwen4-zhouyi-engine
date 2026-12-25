@@ -594,6 +594,11 @@ int matmul_f32(const float *A, const float *B, float *C,
     if (!A || !B || !C || M == 0 || N == 0 || K == 0) return -1;
     if (C == A || C == B || M > SIZE_MAX / N || M * N > SIZE_MAX / sizeof(float)) return -1;
 
+#if defined(__x86_64__)
+    qwen4_f32_mm_fn f32_fn = qwen4_x86_get_kernels()->f32_mm;
+    if (f32_fn) return f32_fn(A, B, C, M, N, K);
+#endif
+
 #ifdef _OPENMP
 #pragma omp parallel if (QUANT_CAN_OMP(N, K))
 #endif
@@ -705,7 +710,7 @@ int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float 
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
     if (xk->q8_mx4 && xk->q8_prep && N >= 4u) {
         const size_t quads = N / 4u;
-        const size_t bm_step = 256u;
+        const size_t bm_step = 1024u;
         float   ad_stk[32 * 256];
         int32_t as_stk[32 * 256];
         const size_t need = (M < bm_step ? M : bm_step) * nb;
@@ -739,6 +744,14 @@ int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float 
                     const uint8_t *b2 = B_q8 + (nn + 2u) * row_bytes;
                     const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
                     size_t m = 0;
+                    if (xk->q8_mx8) {
+                        for (; m + 7u < m_len; m += 8u) {
+                            xk->q8_mx8(aq + (m0 + m) * row_bytes, row_bytes,
+                                       ad_buf + m * nb, as_buf + m * nb,
+                                       b0, b1, b2, b3, nb,
+                                       &C[(m0 + m) * ldc + nn], ldc);
+                        }
+                    }
                     for (; m + 3u < m_len; m += 4u) {
                         xk->q8_mx4(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
                                    b0, b1, b2, b3, nb, 4u,
@@ -923,7 +936,7 @@ int matmul_multi_q8_0_prequant_cpu(const uint8_t *aq, size_t n_mats,
         if (all_div4 && total_quads > 0) {
             const size_t nb = K / 32u;
             const size_t row_bytes = nb * 34u;
-            const size_t bm_step = 256u;
+            const size_t bm_step = 1024u;
             float   ad_stk[32 * 256];
             int32_t as_stk[32 * 256];
             const size_t need = (M < bm_step ? M : bm_step) * nb;
@@ -965,6 +978,14 @@ int matmul_multi_q8_0_prequant_cpu(const uint8_t *aq, size_t n_mats,
                         const uint8_t *b2 = B_q8 + (nn + 2u) * row_bytes;
                         const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
                         size_t m = 0;
+                        if (xk->q8_mx8) {
+                            for (; m + 7u < m_len; m += 8u) {
+                                xk->q8_mx8(aq + (m0 + m) * row_bytes, row_bytes,
+                                           ad_buf + m * nb, as_buf + m * nb,
+                                           b0, b1, b2, b3, nb,
+                                           &C[(m0 + m) * ldc + nn], ldc);
+                            }
+                        }
                         for (; m + 3u < m_len; m += 4u) {
                             xk->q8_mx4(aq + (m0 + m) * row_bytes, row_bytes, ad_buf + m * nb, as_buf + m * nb,
                                        b0, b1, b2, b3, nb, 4u,

@@ -1533,6 +1533,9 @@ static int send_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+#define QWEN4_CORS_ALLOW_HEADERS \
+    "Authorization, Content-Type, Accept, X-Conversation-Id, X-Tool-Cwd, X-Resp-Type, X-Tool-Runtime"
+
 static void send_json_response(int fd, int status, const char *status_text,
                                const char *body, size_t body_len) {
     jbuf hdr;
@@ -1542,8 +1545,8 @@ static void send_json_response(int fd, int status, const char *status_text,
                 "Content-Type: application/json; charset=utf-8\r\n"
                 "Content-Length: %zu\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: " QWEN4_CORS_ALLOW_HEADERS "\r\n"
+                "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
                 "Connection: close\r\n\r\n",
                 status, status_text, body_len);
     if (hdr.data) {
@@ -1589,7 +1592,9 @@ static size_t incomplete_utf8_tail(const char *buf, size_t len) {
 typedef struct {
     const qwen_tokenizer    *tok;
     const qwen4_special_ids *sp;
-    const qwen4_session     *sess;
+    qwen4_session           *sess;
+    pthread_mutex_t          write_mu;
+    int                      write_mu_init;
     int                      is_chat;
     int                      stream;
     int                      timings_per_token;
@@ -1674,11 +1679,24 @@ static void append_timings_fields(jbuf *b,
     jbuf_append_str(b, "}");
 }
 
+static int st_send_locked(stream_gen_state *st, const char *data, size_t len) {
+    if (!st || !data || len == 0) return -1;
+    if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return -1;
+    if (st->write_mu_init) pthread_mutex_lock(&st->write_mu);
+    int rc = __atomic_load_n(&st->send_failed, __ATOMIC_RELAXED) ? -1 : send_all(st->client_fd, data, len);
+    if (rc != 0) {
+        __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
+        if (st->sess) __atomic_store_n(&st->sess->cancel_requested, 1, __ATOMIC_SEQ_CST);
+    }
+    if (st->write_mu_init) pthread_mutex_unlock(&st->write_mu);
+    return rc;
+}
+
 static void on_server_prefill_progress(size_t total_tokens, size_t cached_tokens,
                                        size_t processed_tokens, double elapsed_ms,
                                        void *user_data) {
     stream_gen_state *st = (stream_gen_state *) user_data;
-    if (!st || !st->stream || st->send_failed) return;
+    if (!st || !st->stream || __atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
     jbuf chunk;
     jbuf_init(&chunk);
     jbuf_printf(&chunk,
@@ -1700,8 +1718,10 @@ static void on_server_prefill_progress(size_t total_tokens, size_t cached_tokens
     jbuf_printf(&chunk,
                 ",\"prompt_progress\":{\"total\":%zu,\"cache\":%zu,\"processed\":%zu,\"time_ms\":%.0f}}\n\n",
                 total_tokens, cached_tokens, processed_tokens, elapsed_ms);
-    if (!chunk.data || send_all(st->client_fd, chunk.data, chunk.len) != 0) {
-        st->send_failed = 1;
+    if (!chunk.data) {
+        __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
+    } else {
+        (void) st_send_locked(st, chunk.data, chunk.len);
     }
     jbuf_free(&chunk);
 }
@@ -1743,9 +1763,9 @@ static int sse_send_chat_delta(stream_gen_state *st, const char *field_name,
         }
     }
     jbuf_append_str(&chunk, "}\n\n");
-    int rc = chunk.data ? send_all(st->client_fd, chunk.data, chunk.len) : -1;
+    int rc = chunk.data ? st_send_locked(st, chunk.data, chunk.len) : -1;
     jbuf_free(&chunk);
-    if (rc != 0) st->send_failed = 1;
+    if (rc != 0) __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     return rc;
 }
 
@@ -1761,9 +1781,9 @@ static int sse_send_completion_delta(stream_gen_state *st, const char *text, siz
     jbuf_append_str(&chunk, ",\"choices\":[{\"index\":0,\"text\":");
     jbuf_append_json_str_n(&chunk, text, text_len);
     jbuf_append_str(&chunk, ",\"finish_reason\":null}]}\n\n");
-    int rc = chunk.data ? send_all(st->client_fd, chunk.data, chunk.len) : -1;
+    int rc = chunk.data ? st_send_locked(st, chunk.data, chunk.len) : -1;
     jbuf_free(&chunk);
-    if (rc != 0) st->send_failed = 1;
+    if (rc != 0) __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     return rc;
 }
 
@@ -1857,9 +1877,9 @@ static int publish_tool_call(stream_gen_state *st, parsed_tool_call tc) {
     jbuf_append_str(&chunk, ",\"arguments\":");
     jbuf_append_json_str(&chunk, tc.arguments_json);
     jbuf_append_str(&chunk, "}}]},\"finish_reason\":null}]}\n\n");
-    int rc = chunk.data ? send_all(st->client_fd, chunk.data, chunk.len) : -1;
+    int rc = chunk.data ? st_send_locked(st, chunk.data, chunk.len) : -1;
     jbuf_free(&chunk);
-    if (rc != 0) st->send_failed = 1;
+    if (rc != 0) __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     return rc;
 }
 
@@ -1918,7 +1938,8 @@ static int on_server_content(stream_gen_state *st, const char *piece, size_t pie
 
 static int on_server_token(int token_id, int index, void *user_data) {
     stream_gen_state *st = (stream_gen_state *) user_data;
-    if (st->send_failed) return 1;
+    if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return 1;
+    if (st->sess && __atomic_load_n(&st->sess->cancel_requested, __ATOMIC_ACQUIRE)) return 1;
     st->in_generation = 1;
     if (index == 0) {
         st->t_gen_start_ms = srv_now_ms();
@@ -2015,6 +2036,10 @@ static int on_server_token(int token_id, int index, void *user_data) {
 }
 
 static void stream_gen_state_cleanup(stream_gen_state *st) {
+    if (st->write_mu_init) {
+        pthread_mutex_destroy(&st->write_mu);
+        st->write_mu_init = 0;
+    }
     jbuf_free(&st->reasoning_buf);
     jbuf_free(&st->content_buf);
     jbuf_free(&st->tool_cur_xml);
@@ -2276,11 +2301,13 @@ static int server_run_session_generate(server_ctx *srv,
                                        int *out_ids, int out_cap,
                                        qwen4_token_cb cb, void *cb_user,
                                        qwen4_generate_result *result) {
+    __atomic_store_n(&srv->session.cancel_requested, 0, __ATOMIC_SEQ_CST);
     if (!srv->exec_alive) {
         return qwen4_session_generate_multimodal(&srv->session, prompt_ids, prompt_len,
                                                  vis_spans, n_vis_spans, vis_hash,
                                                  params, out_ids, out_cap, cb, cb_user, result);
     }
+    stream_gen_state *st = (cb == on_server_token) ? (stream_gen_state *) cb_user : NULL;
     pthread_mutex_lock(&srv->exec_mu);
     srv->exec_op          = EXEC_OP_GENERATE;
     srv->exec_prompt_ids  = prompt_ids;
@@ -2297,7 +2324,20 @@ static int server_run_session_generate(server_ctx *srv,
     srv->exec_pending     = 1;
     pthread_cond_signal(&srv->exec_cv_req);
     while (srv->exec_pending) {
-        pthread_cond_wait(&srv->exec_cv_done, &srv->exec_mu);
+        struct timespec abstime;
+        clock_gettime(CLOCK_REALTIME, &abstime);
+        abstime.tv_nsec += 900000000L; /* 900 ms SSE keepalive (< 3 s Web UI watchdog!) */
+        if (abstime.tv_nsec >= 1000000000L) {
+            abstime.tv_sec  += 1;
+            abstime.tv_nsec -= 1000000000L;
+        }
+        int wrc = pthread_cond_timedwait(&srv->exec_cv_done, &srv->exec_mu, &abstime);
+        if (wrc == ETIMEDOUT && srv->exec_pending && st && st->stream &&
+            !__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&srv->exec_mu);
+            (void) st_send_locked(st, ": ping\n\n", 8u);
+            pthread_mutex_lock(&srv->exec_mu);
+        }
     }
     int rc = srv->exec_rc;
     pthread_mutex_unlock(&srv->exec_mu);
@@ -2381,6 +2421,18 @@ static void parse_stop_sequences(const jval *req, stream_gen_state *st) {
             }
         }
     }
+}
+
+static int is_explicit_zero_predict(const jval *req) {
+    if (!req || req->type != J_OBJ) return 0;
+    const char *keys[3] = { "max_completion_tokens", "max_tokens", "n_predict" };
+    for (int i = 0; i < 3; i++) {
+        const jval *v = jobj_get(req, keys[i]);
+        if (v && v->type == J_NUM) {
+            return (v->nval >= 0.0 && v->nval < 1.0) ? 1 : 0;
+        }
+    }
+    return 0;
 }
 
 static void fill_sampling_params(const server_ctx *srv, const jval *req,
@@ -2540,6 +2592,79 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
     }
 
+    /* Fast non-mutating response for Llama Chat Web UI `preEncode` (`n_predict: 0` / `max_tokens: 0`):
+     * never treat explicit 0 as unbounded 128K generation, and never evict or block Turn 2! */
+    if (is_explicit_zero_predict(req)) {
+        if (prompt_tv.len >= srv->session.capacity) {
+            char err_msg[128];
+            snprintf(err_msg, sizeof(err_msg),
+                     "Prompt (%zu tokens) exceeds configured context window (%zu)",
+                     prompt_tv.len, srv->session.capacity);
+            pthread_mutex_unlock(&srv->infer_lock);
+            free(prompt_tv.ids);
+            jval_free(req);
+            send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error", err_msg);
+            return;
+        }
+        size_t cache_n = qwen4_session_longest_prefix_hit(&srv->session, prompt_tv.ids, prompt_tv.len);
+        uint64_t rseq = ++srv->req_seq;
+        pthread_mutex_unlock(&srv->infer_lock);
+
+        qwen4_generate_result zres;
+        memset(&zres, 0, sizeof(zres));
+        zres.prompt_tokens = prompt_tv.len;
+        zres.cached_tokens = cache_n;
+        zres.evaluated_prompt_tokens = prompt_tv.len >= cache_n ? (prompt_tv.len - cache_n) : 0u;
+
+        char req_id[64];
+        snprintf(req_id, sizeof(req_id), "%s-%" PRIu64, is_chat ? "chatcmpl" : "cmpl", rseq);
+        long now_ts = (long) time(NULL);
+
+        if (stream) {
+            jbuf fin;
+            jbuf_init(&fin);
+            jbuf_append_str(&fin,
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n"
+                "X-Accel-Buffering: no\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Headers: " QWEN4_CORS_ALLOW_HEADERS "\r\n"
+                "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\r\n");
+            jbuf_printf(&fin, "data: {\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                        req_id, is_chat ? "chat.completion.chunk" : "text_completion", now_ts);
+            jbuf_append_json_str(&fin, model_name);
+            if (is_chat) {
+                jbuf_append_str(&fin, ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"length\"}]");
+            } else {
+                jbuf_append_str(&fin, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"length\"}]");
+            }
+            if (include_usage) append_usage_and_timings(&fin, &zres);
+            jbuf_append_str(&fin, "}\n\ndata: [DONE]\n\n");
+            if (fin.data) (void) send_all(client_fd, fin.data, fin.len);
+            jbuf_free(&fin);
+        } else {
+            jbuf resp;
+            jbuf_init(&resp);
+            jbuf_printf(&resp, "{\"id\":\"%s\",\"object\":\"%s\",\"created\":%ld,\"model\":",
+                        req_id, is_chat ? "chat.completion" : "text_completion", now_ts);
+            jbuf_append_json_str(&resp, model_name);
+            if (is_chat) {
+                jbuf_append_str(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"length\"}]");
+            } else {
+                jbuf_append_str(&resp, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"length\"}]");
+            }
+            append_usage_and_timings(&resp, &zres);
+            jbuf_append_str(&resp, "}");
+            if (resp.data) send_json_response(client_fd, 200, "OK", resp.data, resp.len);
+            jbuf_free(&resp);
+        }
+        free(prompt_tv.ids);
+        jval_free(req);
+        return;
+    }
+
     srv->is_processing = 1;
 
     qwen4_generate_params gp;
@@ -2569,6 +2694,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
 
     stream_gen_state st;
     memset(&st, 0, sizeof(st));
+    pthread_mutex_init(&st.write_mu, NULL);
+    st.write_mu_init        = 1;
     st.tok                  = &srv->tokenizer;
     st.sp                   = &srv->sp;
     st.sess                 = &srv->session;
@@ -2602,9 +2729,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             "Connection: close\r\n"
             "X-Accel-Buffering: no\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n";
-        if (send_all(client_fd, sse_hdr, strlen(sse_hdr)) != 0) {
+            "Access-Control-Allow-Headers: " QWEN4_CORS_ALLOW_HEADERS "\r\n"
+            "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n\r\n";
+        if (st_send_locked(&st, sse_hdr, strlen(sse_hdr)) != 0) {
             srv->is_processing = 0;
             pthread_mutex_unlock(&srv->infer_lock);
             stream_gen_state_cleanup(&st);
@@ -2662,7 +2789,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         return;
     }
 
-    if (stream && !st.send_failed) {
+    if (stream && !__atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE)) {
         (void) flush_safe_content(&st, 1);
         const char *finish_reason = st.n_tools > 0 ? "tool_calls"
                                   : ((gres.stopped_eos || st.hit_stop_seq) ? "stop" : "length");
@@ -2682,7 +2809,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
         if (include_usage) append_usage_and_timings(&fin, &gres);
         jbuf_append_str(&fin, "}\n\ndata: [DONE]\n\n");
-        if (fin.data) (void) send_all(client_fd, fin.data, fin.len);
+        if (fin.data) (void) st_send_locked(&st, fin.data, fin.len);
         jbuf_free(&fin);
     } else if (!stream) {
         const char *finish_reason = st.n_tools > 0 ? "tool_calls"
@@ -3539,7 +3666,7 @@ static void handle_client(server_ctx *srv, int client_fd) {
         const char *cors =
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Authorization, Content-Type, X-Conversation-Id, X-Tool-Cwd, X-Resp-Type, X-Tool-Runtime\r\n"
+            "Access-Control-Allow-Headers: " QWEN4_CORS_ALLOW_HEADERS "\r\n"
             "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
             "Content-Length: 0\r\n"
             "Connection: close\r\n\r\n";
@@ -3660,6 +3787,13 @@ static void handle_client(server_ctx *srv, int client_fd) {
         send_openai_error(client_fd, 403, "Forbidden", "feature_disabled", "this feature is disabled");
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/streams/lookup") == 0) {
         send_json_response(client_fd, 200, "OK", "[]", 2);
+    } else if (strcmp(path, "/v1/stream") == 0 || strncmp(path, "/v1/stream/", 11) == 0) {
+        if (strcmp(method, "DELETE") == 0) {
+            __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
+            send_json_response(client_fd, 200, "OK", "{\"ok\":true}", 11);
+        } else {
+            send_openai_error(client_fd, 410, "Gone", "stream_gone", "Stream session ended");
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions/control") == 0) {
         jval *creq = json_parse(body ? body : "", content_len);
         const char *cact = creq ? jobj_str(creq, "action") : NULL;
@@ -3905,6 +4039,25 @@ static int run_tool_xml_self_tests(void) {
     jval_free(tools);
     if (!ok_bare || !ok_ant || !ok_pq || !ok_asym) {
         fprintf(stderr, "[self-test] FAIL case 5\n");
+        return 1;
+    }
+
+    /* 6. `n_predict: 0` / `max_tokens: 0` Web UI `preEncode` probe vs `-1`/omitted unbounded chat. */
+    const char *s_z0 = "{\"n_predict\":0,\"stream\":false}";
+    const char *s_z1 = "{\"max_tokens\":0}";
+    const char *s_z2 = "{\"max_tokens\":-1}";
+    const char *s_z3 = "{\"messages\":[]}";
+    jval *z0 = json_parse(s_z0, strlen(s_z0));
+    jval *z1 = json_parse(s_z1, strlen(s_z1));
+    jval *z2 = json_parse(s_z2, strlen(s_z2));
+    jval *z3 = json_parse(s_z3, strlen(s_z3));
+    int ok_zero = (z0 && is_explicit_zero_predict(z0) == 1 &&
+                   z1 && is_explicit_zero_predict(z1) == 1 &&
+                   z2 && is_explicit_zero_predict(z2) == 0 &&
+                   z3 && is_explicit_zero_predict(z3) == 0);
+    jval_free(z0); jval_free(z1); jval_free(z2); jval_free(z3);
+    if (!ok_zero) {
+        fprintf(stderr, "[self-test] FAIL case 6 (is_explicit_zero_predict)\n");
         return 1;
     }
     return 0;

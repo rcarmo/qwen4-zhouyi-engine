@@ -60,6 +60,10 @@ int qwen4_xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const w
 int qwen4_xe_moe_group_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
                           size_t experts, const qwen4_xe_route *route, size_t count,
                           int q4k_gu, float *out, qwen4_xe_moe_timing *timing);
+int qwen4_xe_moe_group_coop_ex(const uint8_t *input, size_t rows, const uint8_t *const weights[3],
+                               size_t experts, const qwen4_xe_route *route, size_t count,
+                               int q4k_gu, float *out, qwen4_xe_moe_timing *timing,
+                               int (*work)(void *), void *arg);
 int qwen4_xe_moe_block(const uint8_t *input, size_t rows, const uint8_t *const *weights,
                        size_t experts, const qwen4_xe_route *route, size_t count,
                        const size_t *slots, const float *mix, float *out, float *parts,
