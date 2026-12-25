@@ -5,6 +5,13 @@
 #include "hw_caps.h"
 #include "quant.h"
 #include <math.h>
+
+typedef struct {
+    int   id;
+    float logit;
+    float prob;
+} tok_cand_t;
+
 #if defined(__x86_64__)
 #include <immintrin.h>
 #include "quant_simd.h"
@@ -28,6 +35,78 @@ static SPEC_AVX2 inline float spec_max_logit_avx2(const float *logits, int n) {
     float best = _mm_cvtss_f32(v);
     for (; i < n; i++) if (logits[i] > best) best = logits[i];
     return best;
+}
+
+static SPEC_AVX2 inline int spec_argmax_avx2(const float *logits, int n) {
+    int best = 0;
+    float best_v = logits[0];
+    __m256 vb = _mm256_set1_ps(best_v);
+    int i = 1;
+    for (; i < n && (i & 7) != 0; i++) {
+        if (logits[i] > best_v) { best_v = logits[i]; best = i; vb = _mm256_set1_ps(best_v); }
+    }
+    for (; i + 31 < n; i += 32) {
+        __m256 v0 = _mm256_loadu_ps(logits + i +  0);
+        __m256 v1 = _mm256_loadu_ps(logits + i +  8);
+        __m256 v2 = _mm256_loadu_ps(logits + i + 16);
+        __m256 v3 = _mm256_loadu_ps(logits + i + 24);
+        __m256 m01 = _mm256_max_ps(v0, v1);
+        __m256 m23 = _mm256_max_ps(v2, v3);
+        int msk = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_max_ps(m01, m23), vb, _CMP_GT_OQ));
+        if (__builtin_expect(msk != 0, 0)) {
+            for (int k = 0; k < 32; k++) {
+                float x = logits[i + k];
+                if (x > best_v) { best_v = x; best = i + k; }
+            }
+            vb = _mm256_set1_ps(best_v);
+        }
+    }
+    for (; i < n; i++) {
+        if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+    }
+    return best;
+}
+
+static SPEC_AVX2 inline int spec_topk_scan_avx2(const float *logits, int vocab_size,
+                                                int K, float min_logit, tok_cand_t *top) {
+    int n = 0;
+    float floor_l = min_logit;
+    int i = 0;
+    for (; i < vocab_size && n < K; i++) {
+        float v = logits[i];
+        if (v < floor_l) continue;
+        int pos = n++;
+        while (pos > 0 && v > top[pos - 1].logit) { top[pos] = top[pos - 1]; pos--; }
+        top[pos].id = i; top[pos].logit = v; top[pos].prob = 0.0f;
+        if (n == K) floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+    }
+    __m256 vfl = _mm256_set1_ps(floor_l);
+    for (; i + 7 < vocab_size; i += 8) {
+        __m256 v8 = _mm256_loadu_ps(logits + i);
+        int msk = _mm256_movemask_ps(_mm256_cmp_ps(v8, vfl, _CMP_GT_OQ));
+        if (__builtin_expect(msk != 0, 0)) {
+            while (msk) {
+                int lane = __builtin_ctz((unsigned) msk);
+                msk &= msk - 1;
+                float v = logits[i + lane];
+                if (v <= floor_l) continue;
+                int pos = K - 1;
+                while (pos > 0 && v > top[pos - 1].logit) { top[pos] = top[pos - 1]; pos--; }
+                top[pos].id = i + lane; top[pos].logit = v; top[pos].prob = 0.0f;
+                floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+            }
+            vfl = _mm256_set1_ps(floor_l);
+        }
+    }
+    for (; i < vocab_size; i++) {
+        float v = logits[i];
+        if (v <= floor_l) continue;
+        int pos = K - 1;
+        while (pos > 0 && v > top[pos - 1].logit) { top[pos] = top[pos - 1]; pos--; }
+        top[pos].id = i; top[pos].logit = v; top[pos].prob = 0.0f;
+        floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+    }
+    return n;
 }
 
 static SPEC_AVX2 inline void spec_rms_norm_copy_avx2(const float *x, const float *gamma,
@@ -803,7 +882,9 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
                                 int only_last_ffn, int compute_logits, float *out_logits,
                                 int *out_argmax_id, float *out_top1_prob,
                                 int *out_top2_id, float *out_top2_prob,
-                                float *out_last_h) {
+                                float *out_last_h,
+                                const int *pen_hist, size_t n_pen_hist,
+                                const qwen4_generate_params *pen_params) {
     if (!mtp || !mtp->ready || !tokens || !h_in_rows || n_tokens == 0) return -1;
 
     const size_t concat_width = 2u * QWEN4_N_EMBD; /* 4096 */
@@ -951,6 +1032,47 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
             if (matmul_q8_0_f32(last_norm, mtp->output_weight, out_logits,
                                 1, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD) != 0)
                 goto cleanup;
+        } else if (mtp->output_q2h && pen_params && pen_hist && n_pen_hist > 0) {
+            /* Penalty-aware `q2h` top-32 exact Q8_0 rescore: aligns `blk.40` draft selection
+             * with server presence/frequency/repeat/DRY penalties in ~2 us! */
+            if (!mtp->logits_scratch) {
+                mtp->logits_scratch = calloc((size_t) QWEN4_VOCAB_SIZE, sizeof(float));
+                if (!mtp->logits_scratch) goto cleanup;
+            }
+            int c_ids[32];
+            float c_vals[32];
+            int n_c = 0;
+            if (matmul_q2h_rescore_q8_0_top32(last_norm, mtp->output_q2h, mtp->output_weight,
+                                              QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
+                                              c_ids, c_vals, &n_c) != 0 || n_c <= 0)
+                goto cleanup;
+            for (int k = 0; k < n_c; k++) mtp->logits_scratch[c_ids[k]] = c_vals[k];
+            qwen4_apply_sampling_penalties(mtp->logits_scratch, QWEN4_VOCAB_SIZE,
+                                           pen_hist, n_pen_hist, pen_params);
+            for (int k = 0; k < n_c; k++) c_vals[k] = mtp->logits_scratch[c_ids[k]];
+            for (int k = 1; k < n_c; k++) {
+                int id_k = c_ids[k];
+                float v_k = c_vals[k];
+                int p = k;
+                while (p > 0 && (v_k > c_vals[p - 1] || (v_k == c_vals[p - 1] && id_k < c_ids[p - 1]))) {
+                    c_vals[p] = c_vals[p - 1];
+                    c_ids[p]  = c_ids[p - 1];
+                    p--;
+                }
+                c_vals[p] = v_k;
+                c_ids[p]  = id_k;
+            }
+            int k_top = n_c < 10 ? n_c : 10;
+            *out_argmax_id = c_ids[0];
+            if (out_top2_id) *out_top2_id = (k_top >= 2) ? c_ids[1] : c_ids[0];
+            if (out_top1_prob || out_top2_prob) {
+                double se = 0.0;
+                for (int j = 0; j < k_top; j++) se += exp((double)(c_vals[j] - c_vals[0]));
+                if (out_top1_prob) *out_top1_prob = se > 0.0 ? (float)(1.0 / se) : 1.0f;
+                if (out_top2_prob) *out_top2_prob = (k_top >= 2 && se > 0.0)
+                                                  ? (float)(exp((double)(c_vals[1] - c_vals[0])) / se)
+                                                  : 0.0f;
+            }
         } else if (mtp->output_q2h) {
             if (matmul_q2h_rescore_q8_0_top2(last_norm, mtp->output_q2h, mtp->output_weight,
                                              QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
@@ -987,7 +1109,8 @@ static int qwen4_mtp_forward(qwen4_mtp_ctx *mtp, const int *tokens,
                              int *out_argmax_id, float *out_top1_prob,
                              float *out_last_h) {
     return qwen4_mtp_forward_ex(mtp, tokens, h_in_rows, n_tokens, 0, compute_logits,
-                                out_logits, out_argmax_id, out_top1_prob, NULL, NULL, out_last_h);
+                                out_logits, out_argmax_id, out_top1_prob, NULL, NULL, out_last_h,
+                                NULL, 0, NULL);
 }
 
 static int mtp_flush_deferred(qwen4_mtp_ctx *mtp) {
@@ -1125,9 +1248,11 @@ static int mtp_top1_and_prob(const float *logits, int n_vocab, float *out_top1_p
     return top_ids[0];
 }
 
-int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
-                         int *out_draft, int *out_count,
-                         int *out_alt_tok0, float *out_top1_prob, float *out_top2_prob) {
+static int qwen4_mtp_draft_top2_pen(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
+                                    int *out_draft, int *out_count,
+                                    int *out_alt_tok0, float *out_top1_prob, float *out_top2_prob,
+                                    int *hist_buf, size_t hist_pen_base, size_t hist_base_len,
+                                    size_t hist_cap, const qwen4_generate_params *pen_params) {
     if (!out_count) return -1;
     *out_count = 0;
     if (out_alt_tok0)  *out_alt_tok0  = -1;
@@ -1139,7 +1264,7 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
     float *logits = NULL;
     if (p_min > 0.0f && !mtp->output_q2h) {
         if (!mtp->logits_scratch) {
-            mtp->logits_scratch = malloc((size_t) QWEN4_VOCAB_SIZE * sizeof(float));
+            mtp->logits_scratch = calloc((size_t) QWEN4_VOCAB_SIZE, sizeof(float));
             if (!mtp->logits_scratch) return -1;
         }
         logits = mtp->logits_scratch;
@@ -1157,7 +1282,7 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
     } else if (p_min <= 0.0f) {
         p_min = 0.15f;
     }
-    float chain_pmin = 0.90f;
+    float chain_pmin = 0.96f;
     const char *epc = getenv("QWEN4_MTP_CHAIN_PMIN");
     if (epc && *epc) chain_pmin = strtof(epc, NULL);
 
@@ -1174,6 +1299,17 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
         float top_p = 1.0f, second_p = 0.0f;
         float req_p = (i == 0) ? p_min : (p_min > chain_pmin ? p_min : chain_pmin);
         int need_prob = (req_p > 0.0f || (i + 1 < n_max) || (i == 0 && (out_top1_prob || out_top2_prob)));
+
+        const int *p_hist = NULL;
+        size_t n_phist = 0;
+        if (pen_params && hist_buf && hist_base_len + (size_t) i < hist_cap) {
+            hist_buf[hist_base_len + (size_t) i] = cur_tok;
+            size_t cur_end = hist_base_len + (size_t) i + 1u;
+            if (cur_end > hist_pen_base) {
+                p_hist  = hist_buf + hist_pen_base;
+                n_phist = cur_end - hist_pen_base;
+            }
+        }
 
         const int n_def = (i == 0) ? mtp->n_deferred : 0;
         const int fused_def = (n_def > 0);
@@ -1192,15 +1328,19 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
         if (need_prob && !mtp->output_q2h) {
             if (!logits) {
                 if (!mtp->logits_scratch) {
-                    mtp->logits_scratch = malloc((size_t) QWEN4_VOCAB_SIZE * sizeof(float));
+                    mtp->logits_scratch = calloc((size_t) QWEN4_VOCAB_SIZE, sizeof(float));
                     if (!mtp->logits_scratch) { rc = -1; break; }
                 }
                 logits = mtp->logits_scratch;
             }
             if (qwen4_mtp_forward_ex(mtp, f_toks, f_h, f_n, fused_def, 1, logits,
-                                     NULL, NULL, NULL, NULL, (n_max > 1) ? step_h : NULL) != 0) {
+                                     NULL, NULL, NULL, NULL, (n_max > 1) ? step_h : NULL,
+                                     NULL, 0, NULL) != 0) {
                 rc = -1;
                 break;
+            }
+            if (p_hist && n_phist > 0) {
+                qwen4_apply_sampling_penalties(logits, QWEN4_VOCAB_SIZE, p_hist, n_phist, pen_params);
             }
             best_id = mtp_top1_and_prob(logits, QWEN4_VOCAB_SIZE, &top_p);
         } else {
@@ -1208,7 +1348,8 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
                                      &best_id, need_prob ? &top_p : NULL,
                                      (i == 0 && out_alt_tok0) ? &second_id : NULL,
                                      (i == 0 && out_top2_prob) ? &second_p : NULL,
-                                     (n_max > 1) ? step_h : NULL) != 0) {
+                                     (n_max > 1) ? step_h : NULL,
+                                     p_hist, n_phist, pen_params) != 0) {
                 rc = -1;
                 break;
             }
@@ -1242,6 +1383,14 @@ int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min
     }
     if (rc == 0) *out_count = n_drafted;
     return rc;
+}
+
+int qwen4_mtp_draft_top2(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
+                         int *out_draft, int *out_count,
+                         int *out_alt_tok0, float *out_top1_prob, float *out_top2_prob) {
+    return qwen4_mtp_draft_top2_pen(mtp, id_last, n_max, p_min, out_draft, out_count,
+                                    out_alt_tok0, out_top1_prob, out_top2_prob,
+                                    NULL, 0, 0, 0, NULL);
 }
 
 int qwen4_mtp_draft(qwen4_mtp_ctx *mtp, int id_last, int n_max, float p_min,
@@ -1484,12 +1633,6 @@ static float rng_next_f32(uint64_t *state) {
     return (float) ((rng_next_u64(state) >> 40) * (1.0 / 16777216.0));
 }
 
-typedef struct {
-    int   id;
-    float logit;
-    float prob;
-} tok_cand_t;
-
 static int cmp_cand_desc(const void *a, const void *b) {
     float la = ((const tok_cand_t *) a)->logit;
     float lb = ((const tok_cand_t *) b)->logit;
@@ -1504,6 +1647,11 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
                                     const qwen4_generate_params *params,
                                     uint64_t *rng_state) {
     if (!params || params->temperature <= 0.0f) {
+#if defined(__x86_64__)
+        if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
+            return spec_argmax_avx2(logits, vocab_size);
+        }
+#endif
         int best = 0;
         float best_v = logits[0];
         for (int i = 1; i < vocab_size; i++) {
@@ -1530,26 +1678,33 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
         min_logit = max_l + logf(params->min_p) * params->temperature;
     }
 
-    /* O(V) zero-malloc stack Top-K threshold filter (460x faster than 248K qsort!). */
+    /* O(V) zero-malloc stack Top-K threshold filter (AVX2 8-lane fast-skip!). */
     if (params->top_k > 0 && params->top_k <= 256) {
         const int K = params->top_k < vocab_size ? params->top_k : vocab_size;
         tok_cand_t top[256];
         int n = 0;
-        float floor_l = min_logit;
-        for (int i = 0; i < vocab_size; i++) {
-            float v = logits[i];
-            if (v < floor_l) continue;
-            if (n == K && v <= top[K - 1].logit) continue; /* lowest-ID tie-break */
-            int pos = (n < K) ? n++ : (K - 1);
-            while (pos > 0 && v > top[pos - 1].logit) {
-                top[pos] = top[pos - 1];
-                pos--;
-            }
-            top[pos].id    = i;
-            top[pos].logit = v;
-            top[pos].prob  = 0.0f;
-            if (n == K) {
-                floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+#if defined(__x86_64__)
+        if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
+            n = spec_topk_scan_avx2(logits, vocab_size, K, min_logit, top);
+        } else
+#endif
+        {
+            float floor_l = min_logit;
+            for (int i = 0; i < vocab_size; i++) {
+                float v = logits[i];
+                if (v < floor_l) continue;
+                if (n == K && v <= top[K - 1].logit) continue; /* lowest-ID tie-break */
+                int pos = (n < K) ? n++ : (K - 1);
+                while (pos > 0 && v > top[pos - 1].logit) {
+                    top[pos] = top[pos - 1];
+                    pos--;
+                }
+                top[pos].id    = i;
+                top[pos].logit = v;
+                top[pos].prob  = 0.0f;
+                if (n == K) {
+                    floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+                }
             }
         }
         if (n <= 0) {
@@ -2000,8 +2155,8 @@ static int session_mtp_extend_draft(const qwen4_session *sess, int id_last,
     size_t best_span = 0;
     size_t first_bp = 0;
     int cands = 0;
-    int tri_next = -1;
-    int tri_unanimous = 0;
+    int tri_next = -1, tri_next2 = -1;
+    int tri_unanimous = 0, tri2_unanimous = 0;
 
     for (int32_t bp = sess->ngram_head[h]; bp >= 2; bp = sess->ngram_prev[bp]) {
         if ((size_t) bp + 3u > cur_len) continue;
@@ -2009,13 +2164,19 @@ static int session_mtp_extend_draft(const qwen4_session *sess, int id_last,
         if (tokens[bp] != id_last || tokens[bp + 1] != mtp_tok0) continue;
         if (tokens[bp - 1] != t_m1) continue;
 
-        /* Track unanimous 3-gram `[t_{-1}, id_last, mtp_tok0] -> next` fallback */
+        /* Track unanimous 3-gram `[t_{-1}, id_last, mtp_tok0] -> next[, next2]` fallback */
         int cand_next = tokens[bp + 2];
+        int has_n2 = ((size_t) bp + 4u <= cur_len);
+        int cand_next2 = has_n2 ? tokens[bp + 3] : -1;
         if (tri_next < 0) {
             tri_next = cand_next;
             tri_unanimous = 1;
+            if (has_n2) { tri_next2 = cand_next2; tri2_unanimous = 1; }
         } else if (tri_next != cand_next) {
             tri_unanimous = 0;
+            tri2_unanimous = 0;
+        } else if (!has_n2 || tri_next2 != cand_next2) {
+            tri2_unanimous = 0;
         }
 
         if (tokens[bp - 2] != t_m2) continue;
@@ -2036,6 +2197,10 @@ static int session_mtp_extend_draft(const qwen4_session *sess, int id_last,
     if (best_bp == 0) {
         if (tri_unanimous && tri_next >= 0 && max_draft >= 2) {
             draft[1] = tri_next;
+            if (tri2_unanimous && tri_next2 >= 0 && max_draft >= 3) {
+                draft[2] = tri_next2;
+                return 2;
+            }
             return 1;
         }
         return 0;
@@ -2947,8 +3112,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         float mtp_p1 = 0.0f, mtp_p2 = 0.0f;
         if (!forced_end_think && n_draft == 0 && max_draft > 0 && use_mtp) {
             int mtp_lim = params->mtp_draft_max < max_draft ? params->mtp_draft_max : max_draft;
-            if (qwen4_mtp_draft_top2(sess->mtp, id_last, mtp_lim, params->mtp_p_min,
-                                     draft, &n_draft, &alt_tok0, &mtp_p1, &mtp_p2) != 0) {
+            if (qwen4_mtp_draft_top2_pen(sess->mtp, id_last, mtp_lim, params->mtp_p_min,
+                                         draft, &n_draft, &alt_tok0, &mtp_p1, &mtp_p2,
+                                         has_penalties ? sess->tokens : NULL,
+                                         pen_base, sess->n_cached, sess->capacity,
+                                         has_penalties ? params : NULL) != 0) {
                 goto cleanup;
             }
             if (n_draft > 0) {

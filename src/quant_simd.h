@@ -10,6 +10,10 @@ typedef void  (*qwen4_quant_quad)(const uint8_t *, const uint8_t *, const uint8_
                                   const uint8_t *, size_t, float *);
 typedef void  (*qwen4_k_mx1_fn)(const uint8_t *w, const uint8_t *const *q_ptrs, size_t m_rows,
                                 size_t nb, float *out_m);
+typedef void  (*qwen4_k_mx4_fn)(const uint8_t *aq, size_t rba, size_t m_rows,
+                                const uint8_t *w0, const uint8_t *w1,
+                                const uint8_t *w2, const uint8_t *w3,
+                                size_t nb, float *C, size_t ldc);
 typedef void  (*qwen4_q8_prep_fn)(const uint8_t *aq, size_t row_bytes, size_t m_rows, size_t nb,
                                   float *ad_out, int32_t *asum128_out);
 typedef void  (*qwen4_q8_mx2_fn)(const uint8_t *aq, size_t row_bytes, const float *ad, const int32_t *asum128,
@@ -21,10 +25,21 @@ typedef struct {
     int32_t asum128[8];
 } qwen4_q8_pack8_blk;
 
+typedef struct {
+    uint8_t qs[8][32];
+    float   ad[8];
+    int32_t asum128[8];
+} qwen4_q8_pack4_blk;
+
 typedef void  (*qwen4_q8_pack8_fn)(const uint8_t *aq, size_t row_bytes, size_t m_rows, size_t nb,
                                    qwen4_q8_pack8_blk *dst);
 typedef void  (*qwen4_q8_pack8_mm_fn)(const qwen4_q8_pack8_blk *ap, size_t n_m8,
                                       const uint8_t *b_cols, size_t nb, float *c_col0, size_t ldc);
+typedef void  (*qwen4_q8_pack4_fn)(const uint8_t *aq, size_t row_bytes, size_t valid_m, size_t nb,
+                                   qwen4_q8_pack4_blk *dst);
+typedef void  (*qwen4_q8_pack4_mm_fn)(const qwen4_q8_pack4_blk *ap, size_t valid_m,
+                                      const uint8_t *w_cols, size_t row_bytes, size_t nb,
+                                      float *C, size_t ldc);
 
 typedef void  (*qwen4_q8_mx4_fn)(const uint8_t *aq, size_t row_bytes, const float *ad, const int32_t *asum128,
                                  const uint8_t *b0, const uint8_t *b1, const uint8_t *b2, const uint8_t *b3,
@@ -39,6 +54,8 @@ typedef void  (*qwen4_q2h_quad_fn)(const uint8_t *aq, const float *a2, const flo
                                    const uint8_t *r0, const uint8_t *r1,
                                    const uint8_t *r2, const uint8_t *r3,
                                    size_t npairs, float out4[4]);
+typedef void  (*qwen4_q2h_oct_fn)(const uint8_t *aq, const float *a2, const float *abias,
+                                  const uint8_t *rows, size_t stride, size_t npairs, float out8[8]);
 typedef int   (*qwen4_bf16_mm_fn)(const uint16_t *abf, const uint16_t *B_bf16, float *C,
                                   size_t M, size_t N, size_t K);
 typedef int   (*qwen4_f16_mm_fn)(const float *A, const uint16_t *B_f16, float *C,
@@ -59,6 +76,7 @@ typedef struct {
     qwen4_quant_pair   q2k_pair, q4k_pair;
     qwen4_quant_quad   q2k_quad, q4k_quad;
     qwen4_k_mx1_fn     q2k_mx1, q4k_mx1;
+    qwen4_k_mx4_fn     q2k_mx4, q4k_mx4;
     qwen4_q8_prep_fn   q8_prep;
     qwen4_q8_mx2_fn    q8_mx2;
     qwen4_q8_mx4_fn      q8_mx4;
@@ -66,8 +84,11 @@ typedef struct {
     qwen4_q8_pack8_fn    q8_pack8;
     qwen4_q8_pack8_mm_fn q8_pack8x8;
     qwen4_q8_pack8_mm_fn q8_pack8x4;
+    qwen4_q8_pack4_fn    q8_pack4;
+    qwen4_q8_pack4_mm_fn q8_pack4x8;
     qwen4_q2h_pair_fn  q2h_pair;
     qwen4_q2h_quad_fn  q2h_quad;
+    qwen4_q2h_oct_fn   q2h_oct;
     qwen4_bf16_mm_fn   bf16_mm;
     qwen4_f16_mm_fn    f16_mm;
     qwen4_f32_mm_fn      f32_mm;

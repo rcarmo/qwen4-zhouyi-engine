@@ -194,7 +194,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_DISABLE_WY_GDN` | unset | Set `1` to disable `BT = 64` WY chunked Gated Delta-Net prefill |
 | `QWEN4_PREFILL_CHUNK` | `1024` (`--xe`) / `1344` (`--npu`) / `256` (CPU) | Unsplit prompt prefill chunk size in tokens (`64`–`4096`) |
 | `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 normalised probability gate (`0.0` disables gating) |
-| `QWEN4_MTP_CHAIN_PMIN` | `0.90` | Confidence threshold required before chaining MTP draft step `>= 1` |
+| `QWEN4_MTP_CHAIN_PMIN` | `0.96` | Confidence threshold required before chaining MTP draft step `>= 1` |
 | `QWEN4_DISABLE_MTP_TREE2` | unset | Set `1` to disable 2-branch `[id_last, top1, top2]` MTP1 tree verification (`p_top1 < 0.55 && p_top2 >= 0.25`) |
 | `QWEN4_NO_MTP_EXTEND` | unset | Set `1` to disable $O(1)$ session bigram `3/4`-gram suffix extension of step-0 MTP drafts |
 | `QWEN4_MTP_Q4K_EXPS` | unset (`Q2_K` `gate/up` default) | Set `1` to pack `blk.40` draft `gate`/`up` into `Q4_K` (`432 MiB`) instead of `Q2_K` (`312 MiB`) |

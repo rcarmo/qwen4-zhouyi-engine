@@ -1014,13 +1014,9 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
                 /* Decode / speculative verify (T = 1..4): single OpenMP team, 0 heap bytes! */
                 float   xn_stk[4u * QWEN4_HC_DIM];
                 float   di_stk[4u * (QWEN4_HC_LOW_RANK + QWEN4_HC_STREAMS)];
-                float   lo_stk[4u * QWEN4_HC_LOW_RANK];
                 uint8_t xn_q8[4u * 256u * 34u];
                 float   xn_ad[4u * 256u];
                 int32_t xn_as[4u * 256u];
-                uint8_t lo_q8[4u * 8u * 34u];
-                float   lo_ad[4u * 8u];
-                int32_t lo_as[4u * 8u];
                 int nonfinite = 0;
 
 #ifdef _OPENMP
@@ -1042,21 +1038,19 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
                         float sum_sq = sum_sq_2048_x86(st);
                         float inv_rms = 1.0f / sqrtf(sum_sq * (1.0f / (float) QWEN4_N_EMBD) + ctx->rms_eps);
                         float *dst = xn_stk + t * QWEN4_HC_DIM + s * QWEN4_N_EMBD;
+                        uint8_t *qdst = xn_q8 + t * rb_dn + s * (64u * 34u);
                         rms_scale_2048_x86(st, gm, inv_rms, dst);
                         if (ctx->owned_norm) {
                             const float *onm = ctx->owned_norm + s * QWEN4_N_EMBD;
                             float qsrc[QWEN4_N_EMBD];
                             for (int i = 0; i < QWEN4_N_EMBD; i++) qsrc[i] = dst[i] * onm[i];
-                            q8_0_quant_row(qsrc, xn_q8 + t * rb_dn + s * (64u * 34u), QWEN4_N_EMBD);
+                            q8_0_quant_row(qsrc, qdst, QWEN4_N_EMBD);
                         } else {
-                            q8_0_quant_row(dst, xn_q8 + t * rb_dn + s * (64u * 34u), QWEN4_N_EMBD);
+                            q8_0_quant_row(dst, qdst, QWEN4_N_EMBD);
                         }
-                    }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif
-                    if (tid == 0) {
-                        xk->q8_prep(xn_q8, rb_dn, n_tokens, nb_dn, xn_ad, xn_as);
+                        xk->q8_prep(qdst, 64u * 34u, 1u, 64u,
+                                    xn_ad + t * nb_dn + s * 64u,
+                                    xn_as + t * nb_dn + s * 64u);
                     }
 #ifdef _OPENMP
 #pragma omp barrier
@@ -1077,10 +1071,27 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
 #ifdef _OPENMP
 #pragma omp barrier
 #endif
-                    if (tid == 0) {
+                    if (tid == 0 && ctx->has_inject && inject) {
                         for (size_t t = 0; t < n_tokens; t++) {
                             const float *row = di_stk + t * di_cols;
-                            float *lo_row = lo_stk + t * QWEN4_HC_LOW_RANK;
+                            float *inj_row = inject + t * QWEN4_HC_STREAMS;
+                            for (int s = 0; s < QWEN4_HC_STREAMS; s++)
+                                inj_row[s] = row[QWEN4_HC_LOW_RANK + s] * inv_hc;
+                        }
+                    }
+
+                    const size_t ch_octs = QWEN4_N_EMBD / 8u; /* 256 */
+                    size_t co_beg = 0, co_end = ch_octs;
+                    qwen4_omp_range(ch_octs, tid, nth, &co_beg, &co_end);
+                    if (co_beg < co_end) {
+                        /* Thread-local L1d quantise of the tiny 256-dim low-rank vector (eliminates barrier!) */
+                        float   lo_loc[4u * QWEN4_HC_LOW_RANK];
+                        uint8_t lo_q8[4u * 8u * 34u];
+                        float   lo_ad[4u * 8u];
+                        int32_t lo_as[4u * 8u];
+                        for (size_t t = 0; t < n_tokens; t++) {
+                            const float *row = di_stk + t * di_cols;
+                            float *lo_row = lo_loc + t * QWEN4_HC_LOW_RANK;
                             float scaled[QWEN4_HC_LOW_RANK];
                             for (int i = 0; i < QWEN4_HC_LOW_RANK; i++) scaled[i] = row[i] * inv_hc;
                             xk->silu_vec(lo_row, scaled, QWEN4_HC_LOW_RANK);
@@ -1088,50 +1099,43 @@ int hc_mix(hc_ctx *ctx, const float *streams, size_t n_tokens,
                                 for (int i = 0; i < QWEN4_HC_LOW_RANK; i++)
                                     lo_row[i] *= ctx->up_col_scale[i];
                             }
-                            if (ctx->has_inject && inject) {
-                                float *inj_row = inject + t * QWEN4_HC_STREAMS;
-                                for (int s = 0; s < QWEN4_HC_STREAMS; s++)
-                                    inj_row[s] = row[QWEN4_HC_LOW_RANK + s] * inv_hc;
-                            }
                             q8_0_quant_row(lo_row, lo_q8 + t * rb_up, QWEN4_HC_LOW_RANK);
                         }
                         xk->q8_prep(lo_q8, rb_up, n_tokens, nb_up, lo_ad, lo_as);
-                    }
-#ifdef _OPENMP
-#pragma omp barrier
-#endif
-                    const size_t ch_quads = QWEN4_N_EMBD / 4u;
-                    size_t cq_beg = 0, cq_end = ch_quads;
-                    qwen4_omp_range(ch_quads, tid, nth, &cq_beg, &cq_end);
-                    for (size_t cq = cq_beg; cq < cq_end; cq++) {
-                        const size_t i0 = 4u * cq;
-                        float acc[4][4] = {{0}};
-                        float g4[4][4];
-                        float sig4[16];
-                        for (size_t s = 0; s < QWEN4_HC_STREAMS; s++) {
-                            const size_t rn = s * QWEN4_N_EMBD + i0;
-                            xk->q8_mx4(lo_q8, rb_up, lo_ad, lo_as,
-                                       w_up + (rn + 0u) * rb_up, w_up + (rn + 1u) * rb_up,
-                                       w_up + (rn + 2u) * rb_up, w_up + (rn + 3u) * rb_up,
-                                       nb_up, n_tokens,
-                                       g4[0], n_tokens > 1u ? g4[1] : NULL,
-                                       n_tokens > 2u ? g4[2] : NULL, n_tokens > 3u ? g4[3] : NULL);
-                            xk->sigmoid_vec(sig4, &g4[0][0], n_tokens * 4u);
-                            for (size_t t = 0; t < n_tokens; t++) {
-                                const float *xs = xn_stk + t * QWEN4_HC_DIM + s * QWEN4_N_EMBD + i0;
-                                const float *sg = sig4 + t * 4u;
-                                acc[t][0] += xs[0] * sg[0];
-                                acc[t][1] += xs[1] * sg[1];
-                                acc[t][2] += xs[2] * sg[2];
-                                acc[t][3] += xs[3] * sg[3];
+
+                        for (size_t co = co_beg; co < co_end; co++) {
+                            const size_t i0 = 8u * co;
+                            float acc[4][8] = {{0}};
+                            float g8[4][8];
+                            float sig8[32];
+                            for (size_t s = 0; s < QWEN4_HC_STREAMS; s++) {
+                                const size_t rn = s * QWEN4_N_EMBD + i0;
+                                xk->q8_mx4(lo_q8, rb_up, lo_ad, lo_as,
+                                           w_up + (rn + 0u) * rb_up, w_up + (rn + 1u) * rb_up,
+                                           w_up + (rn + 2u) * rb_up, w_up + (rn + 3u) * rb_up,
+                                           nb_up, n_tokens,
+                                           &g8[0][0], n_tokens > 1u ? &g8[1][0] : NULL,
+                                           n_tokens > 2u ? &g8[2][0] : NULL, n_tokens > 3u ? &g8[3][0] : NULL);
+                                xk->q8_mx4(lo_q8, rb_up, lo_ad, lo_as,
+                                           w_up + (rn + 4u) * rb_up, w_up + (rn + 5u) * rb_up,
+                                           w_up + (rn + 6u) * rb_up, w_up + (rn + 7u) * rb_up,
+                                           nb_up, n_tokens,
+                                           &g8[0][4], n_tokens > 1u ? &g8[1][4] : NULL,
+                                           n_tokens > 2u ? &g8[2][4] : NULL, n_tokens > 3u ? &g8[3][4] : NULL);
+                                xk->sigmoid_vec(sig8, &g8[0][0], n_tokens * 8u);
+                                for (size_t t = 0; t < n_tokens; t++) {
+                                    const float *xs = xn_stk + t * QWEN4_HC_DIM + s * QWEN4_N_EMBD + i0;
+                                    const float *sg = sig8 + t * 8u;
+                                    for (size_t k = 0; k < 8u; k++) acc[t][k] += xs[k] * sg[k];
+                                }
                             }
-                        }
-                        for (size_t t = 0; t < n_tokens; t++) {
-                            float *mx = mixed + t * QWEN4_N_EMBD + i0;
-                            for (size_t k = 0; k < 4u; k++) {
-                                float v = acc[t][k] * inv_hc;
-                                mx[k] = v;
-                                if (!isfinite(v)) nonfinite = 1;
+                            for (size_t t = 0; t < n_tokens; t++) {
+                                float *mx = mixed + t * QWEN4_N_EMBD + i0;
+                                for (size_t k = 0; k < 8u; k++) {
+                                    float v = acc[t][k] * inv_hc;
+                                    mx[k] = v;
+                                    if (!isfinite(v)) nonfinite = 1;
+                                }
                             }
                         }
                     }
