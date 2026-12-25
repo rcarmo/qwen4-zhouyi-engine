@@ -287,6 +287,7 @@ typedef struct {
     int32_t  *mrope_pos;    /* [capacity * 3] optional (pt, ph, pw) 3D IMRoPE coordinates */
     size_t    mrope_end;    /* exclusive end KV index of explicitly assigned 3D IMRoPE slots */
     int32_t   rope_delta;   /* 1D RoPE offset (sum of max(nx,ny) - nx*ny across prior image spans) */
+    int       used_mmap;    /* 1 when k/v/index_raw/index_pooled are demand-paged mmap regions */
 } qwen4_attention_state;
 
 void *qwen4_attention_state_create(size_t capacity);

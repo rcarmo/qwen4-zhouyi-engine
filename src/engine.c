@@ -721,23 +721,87 @@ typedef struct {
     const float           *in;
     size_t                 rows;
     float                 *out;
+    const uint8_t         *c_q8k;
+    const qwen4_xe_route  *cpu_route;
+    size_t                 cpu_count;
+    float                 *cpu_parts;
 } xe_shared_job;
 
 static int xe_shared_cb(void *opaque) {
     xe_shared_job *s = (xe_shared_job *) opaque;
-    return shared_expert_run_rows(&s->blk->shared_expert, s->in, s->rows, s->out);
+    if (shared_expert_run_rows(&s->blk->shared_expert, s->in, s->rows, s->out) != 0)
+        return -1;
+    if (s->cpu_count == 0 || !s->cpu_route || !s->cpu_parts)
+        return 0;
+
+    /* Run sparse tail experts across all 12 CPU cores concurrently while Iris Xe
+     * executes the dense multi-token experts on the GPU! */
+    const size_t q8k_in_row = (QWEN4_N_EMBD / 256u) * 292u;
+    size_t span_off[QWEN4_N_EXPERTS + 1];
+    size_t n_spans = 0;
+    span_off[0] = 0;
+    for (size_t i = 0; i < s->cpu_count;) {
+        size_t j = i + 1;
+        while (j < s->cpu_count && s->cpu_route[j].expert == s->cpu_route[i].expert) j++;
+        span_off[++n_spans] = j;
+        i = j;
+    }
+
+    int fail = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) reduction(|:fail)
+#endif
+    for (size_t sp = 0; sp < n_spans; sp++) {
+        const size_t b0  = span_off[sp];
+        const size_t cnt = span_off[sp + 1] - b0;
+        const unsigned eid = s->cpu_route[b0].expert;
+        uint8_t q8k_stk[8u * (QWEN4_N_EMBD / 256u) * 292u];
+        uint8_t *gq = cnt <= 8u ? q8k_stk : malloc(cnt * q8k_in_row);
+        if (!gq) { fail = 1; continue; }
+        for (size_t r = 0; r < cnt; r++) {
+            memcpy(gq + r * q8k_in_row,
+                   s->c_q8k + (size_t) s->cpu_route[b0 + r].token * q8k_in_row,
+                   q8k_in_row);
+        }
+        const uint8_t *gw = s->blk->gate_exps + (size_t) eid * s->blk->gate_exp_stride;
+        const uint8_t *uw = s->blk->up_exps   + (size_t) eid * s->blk->up_exp_stride;
+        const uint8_t *dw = s->blk->down_exps + (size_t) eid * s->blk->down_exp_stride;
+        if (run_packed_expert_rows(gq, cnt, gw, s->blk->gate_exp_type,
+                                   uw, s->blk->up_exp_type, dw, s->blk->down_exp_type,
+                                   s->cpu_parts + b0 * QWEN4_N_EMBD) != 0) {
+            fail = 1;
+        }
+        if (gq != q8k_stk) free(gq);
+    }
+    return fail ? -1 : 0;
 }
 
 static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
                              const float *ffn_in, size_t n_rows,
                              const int *sel_ids, const float *sel_w, float *ffn_out) {
-    const size_t max_r = QWEN4_XE_MOE_MAX_ROWS;
+    size_t max_r = QWEN4_XE_MOE_MAX_ROWS;
+    const char *emxr = getenv("QWEN4_XE_MOE_MAX_CHUNK");
+    if (emxr && *emxr) {
+        long v = strtol(emxr, NULL, 10);
+        if (v >= 16 && (size_t) v <= QWEN4_XE_MOE_MAX_ROWS) max_r = (size_t) v;
+    }
+    size_t gpu_pct = 60u;
+    const char *egp = getenv("QWEN4_XE_MOE_GPU_PCT");
+    if (egp && *egp) {
+        long v = strtol(egp, NULL, 10);
+        if (v >= 10 && v <= 100) gpu_pct = (size_t) v;
+    }
+
     const size_t n_chunks = (n_rows + max_r - 1u) / max_r;
     const size_t q8k_in_row = (QWEN4_N_EMBD / 256u) * 292u;
     const uint8_t *weights[3] = { blk->gate_exps, blk->up_exps, blk->down_exps };
     qwen4_xe_route *route = malloc(max_r * QWEN4_TOP_K * sizeof(*route));
     size_t         *slots = malloc(max_r * QWEN4_TOP_K * sizeof(*slots));
-    if (!route || !slots) { free(route); free(slots); return 1; }
+    size_t         *slot_to_p = malloc(max_r * QWEN4_TOP_K * sizeof(*slot_to_p));
+    if (!route || !slots || !slot_to_p) {
+        free(route); free(slots); free(slot_to_p);
+        return 1;
+    }
     int rc = 0;
     size_t r0 = 0;
     for (size_t ci = 0; ci < n_chunks; ci++) {
@@ -760,7 +824,6 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
         }
 
         size_t cnt_e[QWEN4_N_EXPERTS];
-        size_t off_e[QWEN4_N_EXPERTS];
         memset(cnt_e, 0, sizeof(cnt_e));
         const size_t tot = chunk * QWEN4_TOP_K;
         unsigned max_e = 0;
@@ -772,30 +835,115 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
             if (e > max_e) max_e = e;
         }
         if (bad_id) { rc = -1; break; }
-        size_t acc = 0;
+
+        const int q4k_gu = (blk->gate_exp_type == GGML_T_Q4_K) ? 1 : 0;
+        const int use_coop_split = (chunk >= 96u && gpu_pct < 100u && ctx->moe_all_exp_out != NULL);
+
+        if (!use_coop_split) {
+            size_t off_e[QWEN4_N_EXPERTS];
+            size_t acc = 0;
+            for (unsigned e = 0; e <= max_e; e++) {
+                off_e[e] = acc;
+                acc += cnt_e[e];
+            }
+            for (size_t i = 0; i < tot; i++) {
+                unsigned e = (unsigned) c_ids[i];
+                size_t p = off_e[e]++;
+                route[p] = (qwen4_xe_route){ (uint32_t)(i / QWEN4_TOP_K), e };
+                slots[p] = i;
+            }
+            xe_shared_job job = { blk, c_in, chunk, c_out, NULL, NULL, 0, NULL };
+            if (qwen4_xe_moe_block_ex(c_q8k, chunk, weights, max_e + 1u, route, tot,
+                                      q4k_gu, slots, c_w, c_out, NULL, NULL, xe_shared_cb, &job) != 0) {
+                rc = 1;
+                break;
+            }
+            r0 += chunk;
+            continue;
+        }
+
+        /* Sort active experts by DESCENDING token count so Iris Xe (`TILE_M = 4`) executes
+         * the densest multi-token experts while 12 AVX-VNNI CPU cores handle `shared_expert`
+         * plus the sparse 1..3-row tail concurrently during `vkWaitForFences`! */
+        unsigned order[QWEN4_N_EXPERTS];
+        size_t n_act = 0;
         for (unsigned e = 0; e <= max_e; e++) {
+            if (cnt_e[e] > 0) order[n_act++] = e;
+        }
+        for (size_t i = 1; i < n_act; i++) {
+            unsigned ke = order[i];
+            size_t kc = cnt_e[ke];
+            size_t j = i;
+            while (j > 0 && cnt_e[order[j - 1]] < kc) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = ke;
+        }
+
+        size_t off_e[QWEN4_N_EXPERTS];
+        size_t acc = 0;
+        size_t target_gpu = (tot * gpu_pct) / 100u;
+        size_t gpu_count = 0;
+        for (size_t u = 0; u < n_act; u++) {
+            unsigned e = order[u];
             off_e[e] = acc;
             acc += cnt_e[e];
+            if (gpu_count == 0 || (acc <= target_gpu && cnt_e[e] >= 3u)) {
+                gpu_count = acc;
+            }
+        }
+        if (gpu_count == 0 || gpu_count > tot) gpu_count = tot;
+        unsigned max_gpu_e = 0;
+        {
+            size_t seen = 0;
+            for (size_t u = 0; u < n_act && seen < gpu_count; u++) {
+                if (order[u] > max_gpu_e) max_gpu_e = order[u];
+                seen += cnt_e[order[u]];
+            }
         }
 
         for (size_t i = 0; i < tot; i++) {
             unsigned e = (unsigned) c_ids[i];
             size_t p = off_e[e]++;
             route[p] = (qwen4_xe_route){ (uint32_t)(i / QWEN4_TOP_K), e };
-            slots[p] = i;
+            slot_to_p[i] = p;
         }
 
-        xe_shared_job job = { blk, c_in, chunk, c_out };
-        const int q4k_gu = (blk->gate_exp_type == GGML_T_Q4_K) ? 1 : 0;
-        if (qwen4_xe_moe_block_ex(c_q8k, chunk, weights, max_e + 1u, route, tot,
-                                  q4k_gu, slots, c_w, c_out, NULL, NULL, xe_shared_cb, &job) != 0) {
+        float *parts_buf = ctx->moe_all_exp_out + r0 * QWEN4_TOP_K * QWEN4_N_EMBD;
+        xe_shared_job job = {
+            .blk = blk, .in = c_in, .rows = chunk, .out = c_out,
+            .c_q8k = c_q8k,
+            .cpu_route = route + gpu_count,
+            .cpu_count = tot - gpu_count,
+            .cpu_parts = parts_buf + gpu_count * QWEN4_N_EMBD,
+        };
+        if (qwen4_xe_moe_group_coop_ex(c_q8k, chunk, weights, max_gpu_e + 1u,
+                                       route, gpu_count, q4k_gu, parts_buf,
+                                       NULL, xe_shared_cb, &job) != 0) {
             rc = 1;
             break;
         }
+
+        /* Exact left-to-right `k = 0..7` top-k accumulation into `c_out` (already holding `shared_expert`) */
+        int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && chunk >= 16u)
+#endif
+        for (size_t t = 0; t < chunk; t++) {
+            float *dst = c_out + t * QWEN4_N_EMBD;
+            const size_t j = t * QWEN4_TOP_K;
+            for (size_t k = 0; k < QWEN4_TOP_K; k++) {
+                const float *eo = parts_buf + slot_to_p[j + k] * QWEN4_N_EMBD;
+                if (moe_madd_check_2048(dst, eo, c_w[j + k]) != 0) bad = 1;
+            }
+        }
+        if (bad) { rc = -1; break; }
         r0 += chunk;
     }
     free(route);
     free(slots);
+    free(slot_to_p);
     return rc;
 }
 #endif
@@ -926,7 +1074,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         ((blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K) ||
          (blk->gate_exp_type == GGML_T_Q4_K && blk->up_exp_type == GGML_T_Q4_K)) &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 384u;
+        size_t xe_min_rows = 128u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);
@@ -1114,7 +1262,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         ((blk->gate_exp_type == GGML_T_Q2_K && blk->up_exp_type == GGML_T_Q2_K) ||
          (blk->gate_exp_type == GGML_T_Q4_K && blk->up_exp_type == GGML_T_Q4_K)) &&
         blk->down_exp_type == GGML_T_Q4_K) {
-        size_t xe_min_rows = 384u;
+        size_t xe_min_rows = 128u;
         const char *emr = getenv("QWEN4_XE_MOE_MIN_ROWS");
         if (emr && *emr) {
             long v = strtol(emr, NULL, 10);
@@ -1693,6 +1841,11 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         if (do_profile) t_moe += profile_now_ms() - tb;
 
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
+
+        if (T >= 64u && ctx->on_block_step &&
+            ctx->on_block_step(b + 1, QWEN4_N_BLOCKS, ctx->block_step_user) != 0) {
+            goto cleanup;
+        }
     }
 
     if (out_h_nextn) {

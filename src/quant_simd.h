@@ -18,6 +18,9 @@ typedef void  (*qwen4_q8_mx2_fn)(const uint8_t *aq, size_t row_bytes, const floa
 typedef void  (*qwen4_q8_mx4_fn)(const uint8_t *aq, size_t row_bytes, const float *ad, const int32_t *asum128,
                                  const uint8_t *b0, const uint8_t *b1, const uint8_t *b2, const uint8_t *b3,
                                  size_t nb, size_t m_rows, float *c0, float *c1, float *c2, float *c3);
+typedef void  (*qwen4_q8_mx8_fn)(const uint8_t *aq, size_t row_bytes, const float *ad, const int32_t *asum128,
+                                 const uint8_t *b0, const uint8_t *b1, const uint8_t *b2, const uint8_t *b3,
+                                 size_t nb, float *c_base, size_t ldc);
 typedef void  (*qwen4_q2h_pair_fn)(const uint8_t *aq, const float *a2, const float *abias,
                                    const uint8_t *r0, const uint8_t *r1, size_t npairs,
                                    float *out0, float *out1);
@@ -28,6 +31,8 @@ typedef void  (*qwen4_q2h_quad_fn)(const uint8_t *aq, const float *a2, const flo
 typedef int   (*qwen4_bf16_mm_fn)(const uint16_t *abf, const uint16_t *B_bf16, float *C,
                                   size_t M, size_t N, size_t K);
 typedef int   (*qwen4_f16_mm_fn)(const float *A, const uint16_t *B_f16, float *C,
+                                 size_t M, size_t N, size_t K);
+typedef int   (*qwen4_f32_mm_fn)(const float *A, const float *B, float *C,
                                  size_t M, size_t N, size_t K);
 typedef void  (*qwen4_q8_quant_fn)(const float *x, uint8_t *qrow, size_t K);
 typedef void  (*qwen4_vec_act_fn)(float *dst, const float *src, size_t n);
@@ -44,10 +49,12 @@ typedef struct {
     qwen4_q8_prep_fn   q8_prep;
     qwen4_q8_mx2_fn    q8_mx2;
     qwen4_q8_mx4_fn    q8_mx4;
+    qwen4_q8_mx8_fn    q8_mx8;
     qwen4_q2h_pair_fn  q2h_pair;
     qwen4_q2h_quad_fn  q2h_quad;
     qwen4_bf16_mm_fn   bf16_mm;
     qwen4_f16_mm_fn    f16_mm;
+    qwen4_f32_mm_fn    f32_mm;
     qwen4_q8_quant_fn  q8_quant;
     qwen4_q8_quant_fn  q8k_quant;
     qwen4_vec_act_fn   silu_vec;

@@ -110,6 +110,10 @@ typedef struct {
     /* Optional multimodal visual spans active for the current prefill request */
     const qwen4_vis_span_t *vis_spans;
     int                     n_vis_spans;
+
+    /* Optional intra-pass prefill progress & early-cancel hook (`return != 0` aborts pass) */
+    int                   (*on_block_step)(int blocks_done, int total_blocks, void *user);
+    void                   *block_step_user;
 } forward_pass_ctx;
 
 /* Zero-copy CoW hybrid state checkpoint (~3.3 MiB base: O(1) refcounted GDN slabs + PLE + MTP h,

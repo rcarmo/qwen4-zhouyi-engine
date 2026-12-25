@@ -200,10 +200,12 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_MTP_Q4K_EXPS` | unset (`Q2_K` `gate/up` default) | Set `1` to pack `blk.40` draft `gate`/`up` into `Q4_K` (`432 MiB`) instead of `Q2_K` (`312 MiB`) |
 | `QWEN4_MTP_KEEP_Q8_EXPS` | unset | Set `1` to retain raw `855 MiB` `Q8_0` `blk.40` draft experts without load-time requantisation |
 | `QWEN4_MTP_FULL_Q8_HEAD` | unset | Set `1` to disable the `151.5 MiB` `q2h` 2-bit coarse draft head and scan full `540 MiB` `Q8_0` on drafts |
-| `QWEN4_XE_MOE_MIN_ROWS` | `384` | Minimum token rows before routing MoE blocks to Iris Xe (`<= 0` disables Xe MoE) |
-| `QWEN4_XE_DENSE_MIN_ROWS` | `384` | Minimum token rows before cooperative Iris Xe + CPU dense `Q8_0` dispatch (`<= 0` disables) |
+| `QWEN4_XE_MOE_MIN_ROWS` | `128` | Minimum token rows before routing MoE blocks to Iris Xe (`<= 0` disables Xe MoE) |
+| `QWEN4_XE_MOE_GPU_PCT` | `60` | Routed token-expert share (`10`–`100%`) executed on Iris Xe when `M >= 96` (sorted by descending expert token count so Iris Xe runs dense multi-token experts while 12 CPU cores run `shared_expert` + sparse tail concurrently) |
+| `QWEN4_XE_MOE_MAX_CHUNK` | `1024` | Maximum rows per cooperative Iris Xe MoE chunk (`16`–`1024`) |
+| `QWEN4_XE_DENSE_MIN_ROWS` | `192` | Minimum token rows before cooperative Iris Xe + CPU dense `Q8_0` dispatch (`<= 0` disables) |
 | `QWEN4_XE_HEAD_MIN_ROWS` | `32` | Minimum logit rows before cooperative Iris Xe + CPU `output.weight` dispatch (`<= 0` disables) |
-| `QWEN4_XE_DENSE_PCT` / `QSA_PCT` / `OUT_PCT` / `HC_PCT` | `50` / `60` / `45` / `50` | Iris Xe work share (`0`–`100%`; `N`-column split for `M <= 192`, GT-L3-resident `M`-row split for `M > 192`) |
+| `QWEN4_XE_DENSE_PCT` / `QSA_PCT` / `OUT_PCT` / `HC_PCT` | `26` / `32` / `26` / `26` (`M >= 384`), `45` / `50` / `45` / `50` (`M < 384`) | Iris Xe work share (`0`–`100%`; `N`-column split for `M <= 256`, GT-L3-resident `M`-row split for `M > 256`) |
 | `QWEN4_XE_NO_ARENA` | unset | Set `1` to skip persistent `HOST_CACHED` Vulkan weight arenas (for `userptr`/reflink testing) |
 | `QWEN4_VISION_MAX_PIXELS` | `524288` (`512` merged tokens) | Maximum resized pixel budget (`65536`–`4194304`) per image in `engine_server` |
 | `QWEN4_XE_VIS_PCT` | `40` | Iris Xe `N`-column share (`0`–`100%`) for cooperative ViT + merger `Q8_0` execution (`PHASE = 4/5` register-hoisted `xe_q8_0.comp`; `0` disables ViT Vulkan arenas and runs on 12-core CPU) |

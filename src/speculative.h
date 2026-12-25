@@ -267,6 +267,7 @@ typedef struct {
     uint64_t         live_draft_offered;
     uint64_t         live_draft_accepted;
     volatile int     force_end_think;
+    volatile int     cancel_requested;
     int              end_think_id;
 
     /* Cumulative session telemetry (exposed on /slots). */
@@ -291,6 +292,8 @@ int  qwen4_detect_token_loop(const int *tokens, size_t n_tokens);
 int  qwen4_session_init(qwen4_session *sess, forward_pass_ctx *engine, qwen4_mtp_ctx *mtp);
 void qwen4_session_reset(qwen4_session *sess);
 void qwen4_session_cleanup(qwen4_session *sess);
+size_t qwen4_session_longest_prefix_hit(const qwen4_session *sess,
+                                        const int *prompt_tokens, size_t n_prompt);
 
 int  qwen4_session_generate(qwen4_session *sess,
                             const int *prompt_tokens, size_t n_prompt,
