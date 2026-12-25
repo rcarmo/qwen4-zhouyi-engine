@@ -72,7 +72,7 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 | `QWEN4_NPU_MAX_TILES` | `192` | Max `>=12`-row MoE tiles dispatched to `/dev/aipu` per block |
 | `QWEN4_PREFILL_CHUNK` | `1344` (`--npu`) / `1024` (`--xe`) / `256` (CPU) | Unsplit prefill chunk size in tokens |
 | `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 probability threshold (`0.0` disables gating) |
-| `QWEN4_MTP_CHAIN_PMIN` | `0.90` | Step-1+ MTP chaining probability threshold (`mtp_draft_max = 2`) |
+| `QWEN4_MTP_CHAIN_PMIN` | `0.96` | Step-1+ MTP chaining probability threshold (`mtp_draft_max = 2`) |
 | `QWEN4_DISABLE_MTP_TREE2` | Unset | Set `1` to disable 2-branch `[id_last, top1, top2]` MTP1 tree verification |
 | `QWEN4_NO_MTP_EXTEND` | Unset | Set `1` to disable $O(1)$ session bigram `3/4`-gram MTP suffix extension |
 | `QWEN4_MTP_Q4K_EXPS` | Unset (`Q2_K` `gate/up` default) | Set `1` to use `Q4_K` (`432 MiB`) instead of `Q2_K` (`312 MiB`) for `blk.40` draft `gate`/`up` |

@@ -470,6 +470,38 @@ static int test_b2_numerics(void) {
             ASSERT_TRUE(fabsf(c2_f8[i] - c2_e8[i]) < 1e-4f, "fast q2k 8-col matches exact");
             ASSERT_TRUE(fabsf(c4_f8[i] - c4_e8[i]) < 1e-4f, "fast q4k 8-col matches exact");
         }
+
+        /* Verify M=3 N=8 decode paths (q8_pack4x8 bit-exact, q2k_mx4, q4k_mx4) and 16-row q2h_oct */
+        float c2_m3e[24], c2_m3f[24], c4_m3e[24], c4_m3f[24], c8_m3e[24], c8_m3f[24];
+        uint8_t tq2h[16 * 160], tq8_16[16 * 16 * 34];
+        for (size_t r = 0; r < 16u; r++) {
+            memcpy(tq8_16 + r * 16u * 34u, tq8_w + (r % tn) * 16u * 34u, 16u * 34u);
+        }
+        ASSERT_TRUE(q2h_pack_from_q8_0(tq8_16, tq2h, 16u, tk) == 0, "q2h 16-row pack");
+        int b_e1 = -1, b_e2 = -1, b_f1 = -1, b_f2 = -1;
+        float p_e1 = 0, p_e2 = 0, p_f1 = 0, p_f2 = 0;
+
+        unsetenv("QWEN4_COMPACT_HC");
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_m3e, 3u, 8u, tk) == 0, "exact q2k M=3 N=8");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_m3e, 3u, 8u, tk) == 0, "exact q4k M=3 N=8");
+        ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_m3e, 3u, 8u, tk) == 0, "exact q8_0 M=3 N=8");
+        ASSERT_TRUE(matmul_q2h_rescore_q8_0_top2(tx, tq2h, tq8_16, 16u, tk, &b_e1, &p_e1, &b_e2, &p_e2) == 0, "q2h quad");
+
+        setenv("QWEN4_COMPACT_HC", "1", 1);
+        ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_m3f, 3u, 8u, tk) == 0, "fast q2k_mx4 M=3 N=8");
+        ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_m3f, 3u, 8u, tk) == 0, "fast q4k_mx4 M=3 N=8");
+        ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_m3f, 3u, 8u, tk) == 0, "fast q8_pack4x8 M=3 N=8");
+        ASSERT_TRUE(matmul_q2h_rescore_q8_0_top2(tx, tq2h, tq8_16, 16u, tk, &b_f1, &p_f1, &b_f2, &p_f2) == 0, "q2h oct");
+
+        if (saved_chc[0]) setenv("QWEN4_COMPACT_HC", saved_chc, 1);
+        else unsetenv("QWEN4_COMPACT_HC");
+
+        for (size_t i = 0; i < 24u; i++) {
+            ASSERT_TRUE(fabsf(c2_m3f[i] - c2_m3e[i]) < 1e-4f, "q2k_mx4 matches exact M=3");
+            ASSERT_TRUE(fabsf(c4_m3f[i] - c4_m3e[i]) < 1e-4f, "q4k_mx4 matches exact M=3");
+            ASSERT_TRUE(c8_m3f[i] == c8_m3e[i], "q8_pack4x8 bit-exact M=3");
+        }
+        ASSERT_TRUE(b_f1 == b_e1 && fabsf(p_f1 - p_e1) < 1e-5f, "q2h_oct matches q2h_quad top-1");
     }
     return 0;
 }
