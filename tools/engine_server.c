@@ -61,8 +61,7 @@
 
 #define MAX_HTTP_HEADER_BYTES (64 * 1024)
 #define MAX_HTTP_BODY_BYTES   (64 * 1024 * 1024)
-#define CHAT_REPLY_DEFAULT 8192
-#define CHAT_THINK_DEFAULT 2048
+#define CHAT_REPLY_DEFAULT (-1)
 #define MAX_STOP_SEQS         8
 #define MAX_STOP_LEN          128
 #define MAX_TOOL_CALLS        16
@@ -2551,6 +2550,9 @@ static void append_usage_and_timings(jbuf *b, const qwen4_generate_result *gres)
         gres->prompt_tokens, gres->generated_tokens,
         gres->prompt_tokens + (size_t) gres->generated_tokens,
         gres->cached_tokens);
+    jbuf_printf(b, ",\"loop_detection\":{\"reasoning_exits\":%" PRIu64
+                ",\"redirects\":%d,\"stopped\":%s}", gres->think_loop_breaks,
+                gres->loop_redirects, gres->stopped_loop ? "true" : "false");
     append_timings_fields(b,
                           gres->cached_tokens,
                           gres->evaluated_prompt_tokens,
@@ -2592,19 +2594,9 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
                               jobj_num(req, "max_tokens",
                                        jobj_num(req, "n_predict", -1.0)));
     int max_toks = raw_max > 0 && raw_max <= INT_MAX ? (int) raw_max : -1;
-    /* The Web UI sends -1 for automatic limits. Never spend the whole
-     * context on a default chat reply. Zero was handled as prefill above. */
-    if (is_chat && max_toks <= 0) max_toks = CHAT_REPLY_DEFAULT;
-    if (is_chat) {
-        int budget = jobj_int(req, "thinking_budget_tokens", -1);
-        gp->thinking_budget = budget >= 0 ? budget : CHAT_THINK_DEFAULT;
-    }
-    int room = 0;
-    if (prompt_len + 4u < srv->session.capacity) {
-        room = (int)(srv->session.capacity - prompt_len - 4u);
-    } else if (prompt_len < srv->session.capacity) {
-        room = (int)(srv->session.capacity - prompt_len);
-    }
+    /* Automatic generation uses the remaining context, not a reply quota. */
+    if (is_chat) gp->thinking_budget = jobj_int(req, "thinking_budget_tokens", -1);
+    int room = prompt_len < srv->session.capacity ? (int)(srv->session.capacity - prompt_len) : 0;
     if (max_toks <= 0 || max_toks > room) max_toks = room;
     if (max_toks < 1) max_toks = 1;
 
@@ -2652,6 +2644,7 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
         if (gp->repeat_penalty < 1.05f) gp->repeat_penalty = 1.05f;
         if (gp->presence_penalty < 0.5f) gp->presence_penalty = 0.6f;
     }
+    gp->allow_loop_recovery = is_chat && !jobj_get(req, "tools") && !jobj_get(req, "response_format");
     gp->think_start_id     = srv->sp.id_think_start;
     gp->think_end_id       = srv->sp.id_think_end;
     gp->starts_in_think    = is_chat ? starts_in_think : 0;
@@ -4484,9 +4477,9 @@ static int run_tool_xml_self_tests(void) {
     test_srv->think_loop_break = 1;
     qwen4_generate_params cfg;
     fill_sampling_params(test_srv, z2, 31448, 1, 1, &cfg);
-    if (cfg.max_tokens != 8192 || cfg.thinking_budget != 2048) return 1;
+    if (cfg.max_tokens != 131072 - 31448 || cfg.thinking_budget != -1) return 1;
     fill_sampling_params(test_srv, z3, 31448, 1, 1, &cfg);
-    if (cfg.max_tokens != 8192 || cfg.thinking_budget != 2048) return 1;
+    if (cfg.max_tokens != 131072 - 31448 || cfg.thinking_budget != -1) return 1;
     const char *explicit = "{\"temperature\":0,\"thinking_budget_tokens\":7,\"max_tokens\":9000}";
     jval *limits = json_parse(explicit, strlen(explicit));
     if (!limits) return 1;
@@ -4494,10 +4487,10 @@ static int run_tool_xml_self_tests(void) {
     if (!cfg.output_loop_break || cfg.thinking_budget != 7 || cfg.max_tokens != 9000 ||
         qwen4_params_has_penalties(&cfg)) return 1;
     fill_sampling_params(test_srv, limits, 131060, 1, 1, &cfg);
-    if (cfg.max_tokens != 8) return 1;
+    if (cfg.max_tokens != 12) return 1;
     jval_free(limits);
     free(test_srv);
-    puts("PASS: bounded chat defaults, explicit limits and greedy protection");
+    puts("PASS: context-only defaults, explicit limits and greedy protection");
     jval_free(z0); jval_free(z1); jval_free(z2); jval_free(z3);
     if (!ok_zero) {
         fprintf(stderr, "[self-test] FAIL case 6 (is_explicit_zero_predict)\n");

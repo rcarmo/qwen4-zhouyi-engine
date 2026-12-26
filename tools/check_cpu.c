@@ -1171,6 +1171,9 @@ static int test_e2_e3_ngram_and_adaptive(void) {
                     (int64_t) rw * (int64_t) rh <= 524288LL &&
                     (int64_t) rw * (int64_t) rh >= 65536LL,
                     "smart_resize aligns 1920x1080 to 32-pixel spatial-merge grid within pixel cap");
+        qwen4_vision_smart_resize(1, 16384, 32, 65536, 524288, &rw, &rh);
+        ASSERT_TRUE(rw >= 32 && rh >= 32 && (int64_t)rw * rh <= 524288,
+                    "minimum grid width must not exceed the vision pixel budget");
         qwen4_attention_state *ast = (qwen4_attention_state *) qwen4_attention_state_create(128);
         ASSERT_TRUE(ast != NULL, "create 128-slot attention state for IMRoPE check");
         ASSERT_TRUE(qwen4_attention_set_mrope_span(ast, 5, 4, 3) == 0, "set 4x3 IMRoPE span at kv=5");
@@ -1249,8 +1252,8 @@ static int test_e2_e3_ngram_and_adaptive(void) {
         memcpy(churn_seq + 22, anchor, sizeof(anchor));
         memcpy(churn_seq + 47, anchor, sizeof(anchor));
         memcpy(churn_seq + 72, anchor, sizeof(anchor));
-        ASSERT_TRUE(qwen4_detect_token_loop(churn_seq, 80) == 1,
-                    "4x non-contiguous 8-gram tool-intention churn triggers <think> circuit-breaker");
+        ASSERT_TRUE(qwen4_detect_token_loop(churn_seq, 80) == 0,
+                    "four headings with distinct content must not end reasoning");
 
         int wide_cycle[600];
         for (int r = 0; r < 3; r++)

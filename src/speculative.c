@@ -2074,70 +2074,48 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
     }
 }
 
-/* Detect verbatim periodic loops (`3x` period `8..2048` or `4x` period `2..7`) OR `>= 4x` repeated
- * 8-gram churn inside a `<think>...</think>` or visible output span (`QwenLM/Qwen4#23`). */
-static int detect_exact_periodic_tail(const int *tokens, size_t n_tokens) {
-    if (!tokens || n_tokens < 24u) return 0;
-    size_t max_p = n_tokens / 3u;
-    if (max_p > 2048u) max_p = 2048u;
-    for (size_t p = 2u; p <= max_p; p++) {
-        size_t reps = (p < 8u) ? 4u : 3u;
-        if (p * reps < 24u) reps = (24u + p - 1u) / p;
-        if (n_tokens < p * reps) continue;
-        const int *tail = tokens + (n_tokens - p);
-        if (tail[-1] != tokens[n_tokens - 1u]) continue;
-        int all_match = 1;
-        for (size_t r = 2u; r <= reps; r++) {
-            if (memcmp(tokens + (n_tokens - r * p), tail, p * sizeof(int)) != 0) {
-                all_match = 0;
-                break;
-            }
-        }
-        if (all_match) return 1;
+/* Return the period, so the sampler can exclude the predicted continuation. */
+static size_t detect_exact_periodic_tail(const int *tokens, size_t n) {
+    if (!tokens || n < 24u) return 0;
+    for (size_t p = 1; p <= n / 3 && p <= 2048; ++p) {
+        size_t need = p < 8 ? 4 * p : 3 * p;
+        if (need < 24) need = 24;
+        if (n < need || tokens[n-1] != tokens[n-p-1]) continue;
+        if (!memcmp(tokens + n - need, tokens + n - need + p, (need - p) * sizeof(int))) return p;
     }
     return 0;
 }
 
-/* A counter, punctuation change or insertion defeats an exact cycle. Require
- * most of a 96-token tail to occur twice in earlier, disjoint passages.
- * Only inspect generated tokens; repeated headings alone are insufficient. */
-static int repeated_passage(const int *ids, size_t n) {
-    enum { span = 96, tile = 8, window = 4096 };
-    if (n < 3u * span) return 0;
-    size_t tail = n - span;
-    size_t start = tail > window ? tail - window : 0;
-    int missed = 0;
-    for (size_t t = tail; t < n; t += tile) {
-        int hits = 0;
-        for (size_t j = start; j + tile <= tail; j++) {
-            if (ids[j] != ids[t] || memcmp(ids + j, ids + t, tile * sizeof(int))) continue;
-            if (++hits == 2) break;
-            j += span - 1u;
-        }
-        if (hits < 2 && ++missed > 2) return 0;
+/* Compare whole passages in order. Disallow overlapping matches and allow
+ * small substitutions or insertions, not a bag of unrelated common phrases. */
+static int similar_passage(const int *a, const int *b, size_t n) {
+    size_t i = 0, j = 0;
+    int edits = 0;
+    while (i < n && j < n) {
+        if (a[i] == b[j]) { i++; j++; continue; }
+        if (++edits > 4) return 0;
+        if (i + 1 < n && a[i+1] == b[j]) i++;
+        else if (j + 1 < n && a[i] == b[j+1]) j++;
+        else { i++; j++; }
     }
     return 1;
 }
 
-int qwen4_detect_token_loop(const int *tokens, size_t n_tokens) {
-    if (!tokens || n_tokens < 24u) return 0;
-    if (detect_exact_periodic_tail(tokens, n_tokens)) return 1;
-
-    /* (b) Paraphrase / tool-intention churn: trailing 8-gram appearing >= 4 times in last 512 tokens */
-    if (n_tokens >= 64u) {
-        const size_t kgram = 8u;
-        const int *needle = tokens + (n_tokens - kgram);
-        size_t w0 = n_tokens > 512u ? (n_tokens - 512u) : 0u;
-        int hits = 1;
-        for (size_t pos = w0; pos + 2u * kgram <= n_tokens; pos++) {
-            if (memcmp(tokens + pos, needle, kgram * sizeof(int)) == 0) {
-                hits++;
-                if (hits >= 4) return 1;
-                pos += kgram - 1u; /* non-overlapping matches */
-            }
-        }
+static int repeated_passage(const int *ids, size_t n) {
+    enum { span = 96, window = 16384 };
+    if (!ids || n < 3u * span) return 0;
+    size_t tail = n - span, start = tail > window ? tail - window : 0;
+    int hits = 0;
+    for (size_t j = start; j + span <= tail; j++) {
+        if (ids[j] != ids[tail] || !similar_passage(ids+j, ids+tail, span)) continue;
+        if (++hits == 2) return 1;
+        j += span - 1;
     }
     return 0;
+}
+
+int qwen4_detect_token_loop(const int *tokens, size_t n_tokens) {
+    return detect_exact_periodic_tail(tokens, n_tokens) || repeated_passage(tokens, n_tokens);
 }
 
 void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
@@ -3250,7 +3228,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     const int end_think_tok = (params->think_end_id >= 0) ? params->think_end_id : sess->end_think_id;
     int in_think = params->starts_in_think;
     int think_left = params->thinking_budget;
-    size_t next_passage_check = 288;
+    size_t next_passage_check = 288, redirected_at = 0;
     size_t think_start_pos = n_prompt;
     size_t body_start_pos  = n_prompt;
     int id_last = (in_think && think_left == 0 && end_think_tok >= 0) ? end_think_tok
@@ -3297,9 +3275,9 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         int n_mtp_ext = 0;
         int used_ngram = 0;
         int used_mtp = 0;
-        int forced_end_think = 0;
+        int forced_end_think = 0, avoid_token = -1;
         if (end_think_tok >= 0 &&
-            __atomic_exchange_n(&sess->force_end_think, 0, __ATOMIC_SEQ_CST) != 0) {
+            __atomic_exchange_n(&sess->force_end_think, 0, __ATOMIC_SEQ_CST) != 0 && in_think) {
             forced_end_think = 1;
         }
         if (in_think && think_left >= 0 && end_think_tok >= 0) {
@@ -3313,24 +3291,41 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             const size_t start = in_think ? think_start_pos : body_start_pos;
             const int *span = sess->tokens + start;
             size_t len = sess->n_cached + 1u - start;
-            int loop = in_think ? qwen4_detect_token_loop(span, len)
-                                : detect_exact_periodic_tail(span, len);
-            /* Batch lengths vary under MTP and n-gram speculation. Never
-             * depend on landing on an exact multiple of the check interval. */
+            size_t period = detect_exact_periodic_tail(span, len);
+            int loop = period != 0;
             if ((size_t)ngenerated >= next_passage_check) {
                 next_passage_check = (size_t)ngenerated + 16u;
-                loop |= repeated_passage(span, len);
+                if (!redirected_at || (size_t)ngenerated - redirected_at >= 96u)
+                    loop |= repeated_passage(span, len);
             }
-            if (loop && !in_think) {
+            /* Repeated control markers can reset the active span every cycle. */
+            if (!loop && len < 24 && start != n_prompt && params->output_loop_break &&
+                detect_exact_periodic_tail(sess->tokens + n_prompt, (size_t)ngenerated)) {
                 res.stopped_loop = 1;
                 break;
             }
-            if (loop) {
+            if (loop && in_think) {
                 forced_end_think = 1;
                 res.think_loop_breaks++;
+            } else if (loop) {
+                /* One target-only attempt to leave an exact cycle. Do not alter
+                 * greedy, tool or structured output, or invent an exit for a
+                 * fuzzy match with no known next token. */
+                if (period && !redirected_at && params->allow_loop_recovery && params->temperature > 0) {
+                    int predicted = span[len-period];
+                    if (predicted >= 0 && predicted < QWEN4_VOCAB_SIZE &&
+                        !is_protected_exit_tok(params, predicted)) avoid_token = predicted;
+                }
+                if (avoid_token >= 0) {
+                    redirected_at = (size_t)ngenerated;
+                    res.loop_redirects++;
+                } else {
+                    res.stopped_loop = 1;
+                    break;
+                }
             }
         }
-        if (forced_end_think) max_draft = 0;
+        if (forced_end_think || avoid_token >= 0) max_draft = 0;
 
         if (use_ngram) session_sync_ngram_index(sess);
 
@@ -3618,6 +3613,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                         qwen4_apply_sampling_penalties(n_logits, QWEN4_VOCAB_SIZE,
                                                        sess->tokens + pen_base, cur_end - pen_base, params);
                     }
+                    if (avoid_token >= 0) n_logits[avoid_token] = -INFINITY;
                     next_tok = fast_greedy
                         ? verify_argmax[n_draft]
                         : sample_token_from_logits(n_logits, QWEN4_VOCAB_SIZE, params, &rng);
