@@ -4,6 +4,8 @@ This directory archives the bounded Iris Xe MoE kernel tuning campaigns (`C17`â€
 
 [C116: 12-core RCO8 MoE dispatch](c116/README.md) compares 64 and 128 as the minimum row count for Xe.
 
+[C119: live 128/96/128 comparison](c119/README.md) records why the service keeps the 128-row default.
+
 ## Isolated 128-row MoE block progression
 
 | Round | Retained / tested change | Xe at 128 rows | Matched CPU |
