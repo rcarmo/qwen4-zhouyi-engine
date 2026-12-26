@@ -47,6 +47,12 @@ qwen4_init_paths() {
         echo "Refusing unsafe workspace root '$workspace'" >&2; return 1
     }
 
+    case "$source_path" in
+        "$workspace/tmp"|"$workspace/tmp/"*)
+            echo "Use a permanent checkout outside the workspace tmp directory: $source_path" >&2
+            return 1 ;;
+    esac
+
     PROJECT_SLUG=${PROJECT_SLUG:-qwen4-zhouyi-engine}
     arch=$(uname -m 2>/dev/null || printf 'unknown')
     BUILD_CONFIG=${BUILD_CONFIG:-host-${arch}}
