@@ -285,3 +285,9 @@ The isolated source is under `<workspace>/tmp/qwen4-zhouyi-engine/runs/xe-e2e-20
 |---|---|---|
 | `engine_server` | `b159ac4f7db6230f328aae7d72142d5c1e9879560a6177d74fc8a9dd5504e573` | `fa8ed4f989021c56c433500d4ea4dbfa25bbdbbda41620fe82b8f6462151a815` |
 | `engine_main` | `6c108b9618a17a219cde0df9bcb930e26b235e8a4318a16714e7cbc21a6d7f3d` | `aeaaff951636118ea0d020510b60812ad9048ccf6016da51f3747c39ce303fc6` |
+
+## MoE threshold check
+
+- [x] C115 · Built `xe-moe-threshold` for native and generic x86. The fixture binds one block and calls `engine_run_block_moe` with alternating thresholds. On 12 pinned threads the RCO8 block 0 and 19 smoke tests each passed 64 timed pairs, eight warm-up pairs and 72 Xe arena dispatches. Peak memory stayed below 1 GiB per scope. The service and runtime defaults were unchanged.
+- [ ] C116 · Test all 40 RCO8 blocks individually. Alternate 128 and 64 at 64–95 rows (all routed experts on Xe) and 96–127 rows (cooperative split). Use 63 and 128 as controls. Reject a blanket change if either band regresses or parity fails.
+- [ ] C117 · Record the decision, check service health and verify each checkpoint on Gitea `xe`.
