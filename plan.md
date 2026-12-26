@@ -289,5 +289,6 @@ The isolated source is under `<workspace>/tmp/qwen4-zhouyi-engine/runs/xe-e2e-20
 ## MoE threshold check
 
 - [x] C115 · Built `xe-moe-threshold` for native and generic x86. The fixture binds one block and calls `engine_run_block_moe` with alternating thresholds. On 12 pinned threads the RCO8 block 0 and 19 smoke tests each passed 64 timed pairs, eight warm-up pairs and 72 Xe arena dispatches. Peak memory stayed below 1 GiB per scope. The service and runtime defaults were unchanged.
-- [ ] C116 · Test all 40 RCO8 blocks individually. Alternate 128 and 64 at 64–95 rows (all routed experts on Xe) and 96–127 rows (cooperative split). Use 63 and 128 as controls. Reject a blanket change if either band regresses or parity fails.
+- [x] C116 · The [alternating sweep](docs/benchmarks/sigma-xe/c116/alternating.csv) on all 40 RCO8 blocks passed 2,560 output comparisons (maximum absolute error 3.47e-7 or less) and 2,880/2,880 arena dispatches including warm-ups. At 64 rows, threshold 64 took 22.2% longer by median paired ratio. At 112 and 127 rows it won all 640 pairs. The first path had a large effect at 64–96 rows. Do not lower the default on these results alone.
+- [ ] C116a · Cross-check with two held-out inputs in both orders on ten blocks. `--steady` discards the first three calls per path and averages the next three. Smoke checks passed on blocks 0 and 19 with 192/192 arena dispatches each.
 - [ ] C117 · Record the decision, check service health and verify each checkpoint on Gitea `xe`.

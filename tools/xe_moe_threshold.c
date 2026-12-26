@@ -56,23 +56,40 @@ static int run_one(forward_pass_ctx *ctx, int layer, size_t rows, const float *i
     return 0;
 }
 
-static int compare(forward_pass_ctx *ctx, int layer) {
+/* Let each path settle after switching devices. Keep the final buffer for
+ * element-wise comparison, checking dispatch counters on all six calls. */
+static int series(forward_pass_ctx *ctx, int layer, size_t rows, const float *in,
+                  float *out, int arm, int steady, double *elapsed) {
+    if (!steady) return run_one(ctx, layer, rows, in, out, arm, elapsed);
+    double sum = 0;
+    for (int i = 0; i < 6; i++) {
+        double t;
+        REQUIRE(!run_one(ctx, layer, rows, in, out, arm, &t));
+        if (i >= 3) sum += t;
+    }
+    *elapsed = sum / 3;
+    return 0;
+}
+
+static int compare(forward_pass_ctx *ctx, int layer, int steady) {
     static const size_t sizes[] = {63, 64, 80, 95, 96, 112, 127, 128};
     static float in[128 * QWEN4_N_EMBD], out[2][128 * QWEN4_N_EMBD];
     const int count = sizeof(sizes) / sizeof(sizes[0]);
     /* Warm every size, then rotate sizes and reverse the first arm each round. */
     puts("layer,rows,pair,first,ms128,ms64,max_abs");
-    for (int p = 0; p <= 8; p++) {
+    for (int p = steady ? 1 : 0; p <= (steady ? 4 : 8); p++) {
+        /* In steady mode each held-out input is tested in both orders. */
+        int seed = steady ? 9 + (p - 1) / 2 : p;
         for (int j = 0; j < count; j++) {
             int idx = (j + 3 * p) % count;
             size_t rows = sizes[idx];
             for (size_t i = 0; i < rows; i++)
-                REQUIRE(!engine_embed_token(ctx, 42 + 1024 * p + (int)i, in + i * QWEN4_N_EMBD));
+                REQUIRE(!engine_embed_token(ctx, 42 + 1024 * seed + (int)i, in + i * QWEN4_N_EMBD));
             int first = (p + idx) & 1;
             double ms[2];
             for (int i = 0; i < 2; i++) {
                 int arm = first ^ i;
-                REQUIRE(!run_one(ctx, layer, rows, in, out[arm], arm, &ms[arm]));
+                REQUIRE(!series(ctx, layer, rows, in, out[arm], arm, steady, &ms[arm]));
             }
             float err = 0;
             for (size_t i = 0; i < rows * QWEN4_N_EMBD; i++) {
@@ -88,8 +105,9 @@ static int compare(forward_pass_ctx *ctx, int layer) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "Usage: %s LAYER SHARD1 SHARD2 SHARD3\n", argv[0]);
+    int steady = argc == 6 && !strcmp(argv[5], "--steady");
+    if (argc != 5 && !steady) {
+        fprintf(stderr, "Usage: %s LAYER SHARD1 SHARD2 SHARD3 [--steady]\n", argv[0]);
         return 2;
     }
     char *end;
@@ -103,7 +121,7 @@ int main(int argc, char **argv) {
     if (gguf_set_open(&set, files, 3)) return 1;
     forward_pass_ctx *ctx = calloc(1, sizeof(*ctx));
     int failed = !ctx || set.total_tensors != 882 || bind_block(ctx, &set, (int)layer) ||
-                 compare(ctx, (int)layer);
+                 compare(ctx, (int)layer, steady);
     forward_pass_cleanup(ctx);
     free(ctx);
     gguf_set_close(&set);
