@@ -1467,19 +1467,27 @@ static int test_f1_agent_tools_sandbox(void) {
         .command = "cat <<'EOF' > hello_sh.txt 2>/dev/null\nsandboxed-ok\nEOF\ncat hello_sh.txt",
         .timeout_sec = 10,
     };
-    char *bres_ok = qwen4_agent_exec_bash(&sb, &b_ok, stream_accum_cb, NULL, &streamed, NULL);
-    ASSERT_TRUE(bres_ok && strstr(bres_ok, "sandboxed-ok") && streamed >= 12u,
-                "bash allows in-sandbox writes, here-docs ($TMPDIR), /dev/null, and streaming");
-    free(bres_ok);
+    qwen4_agent_sandbox unavailable = sb;
+    unavailable.landlock_abi = 2;
+    char *blocked = qwen4_agent_exec_bash(&unavailable, &b_ok, NULL, NULL, NULL, NULL);
+    ASSERT_TRUE(blocked && strstr(blocked, "requires Landlock"), "refuse shell without truncate isolation");
+    free(blocked);
+    if (sb.landlock_abi >= 3) {
+        char *bres_ok = qwen4_agent_exec_bash(&sb, &b_ok, stream_accum_cb, NULL, &streamed, NULL);
+        ASSERT_TRUE(bres_ok && strstr(bres_ok, "sandboxed-ok") && streamed >= 12u,
+                    "bash allows in-sandbox writes, here-docs ($TMPDIR), /dev/null, and streaming");
+        free(bres_ok);
 
-    if (sb.landlock_abi > 0) {
-        char cmd_escape[PATH_MAX + 128];
-        snprintf(cmd_escape, sizeof(cmd_escape), "echo PWNED > '%s'", outside_file);
-        qwen4_agent_call b_esc = { .command = cmd_escape, .timeout_sec = 10 };
-        char *bres_esc = qwen4_agent_exec_bash(&sb, &b_esc, NULL, NULL, NULL, NULL);
-        ASSERT_TRUE(bres_esc && strstr(bres_esc, "Command exited with code"),
-                    "Landlock kernel-blocks bash redirection outside sandbox");
-        free(bres_esc);
+        {
+            char cmd_escape[PATH_MAX + 128];
+            snprintf(cmd_escape, sizeof(cmd_escape), "echo PWNED > '%s'", outside_file);
+            qwen4_agent_call b_esc = { .command = cmd_escape, .timeout_sec = 10 };
+            char *bres_esc = qwen4_agent_exec_bash(&sb, &b_esc, NULL, NULL, NULL, NULL);
+            ASSERT_TRUE(bres_esc && strstr(bres_esc, "Command exited with code"),
+                        "Landlock kernel-blocks bash redirection outside sandbox");
+            free(bres_esc);
+        }
+
     }
 
     /* Verify outside_file is still 100% intact ("DO_NOT_TOUCH\n") */
@@ -1494,16 +1502,18 @@ static int test_f1_agent_tools_sandbox(void) {
     }
 
     /* 6. Bash timeout kills runaway process group cleanly */
-    qwen4_agent_call b_to = { .command = "sleep 15", .timeout_sec = 1 };
-    char *bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
-    ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
-                "bash timeout terminates process group cleanly");
-    free(bres_to);
-    b_to.command = "exec 1>&- 2>&-; sleep 3";
-    bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
-    ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
-                "closing stdout and stderr must not disable the timeout");
-    free(bres_to);
+    if (sb.landlock_abi >= 3) {
+        qwen4_agent_call b_to = { .command = "sleep 15", .timeout_sec = 1 };
+        char *bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
+        ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
+                    "bash timeout terminates process group cleanly");
+        free(bres_to);
+        b_to.command = "exec 1>&- 2>&-; sleep 3";
+        bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
+        ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
+                    "closing stdout and stderr must not disable the timeout");
+        free(bres_to);
+    }
 
     /* Clean up scratch directory */
     char rm_cmd[PATH_MAX + 32];

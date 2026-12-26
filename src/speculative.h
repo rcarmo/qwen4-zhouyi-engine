@@ -293,6 +293,7 @@ typedef struct {
     uint64_t total_mtp_offered;
     uint64_t total_mtp_accepted;
 
+    int      last_use_mtp; /* target-only and draft-enabled states are not interchangeable */
     uint64_t last_vis_hash;
 } qwen4_session;
 

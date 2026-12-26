@@ -63,6 +63,7 @@ static int check_cancel(void) {
     st->slabs[0][0] = 41;
     m->pending_h[0] = 17;
     int ids[256] = {7};
+    s.last_use_mtp = 1;
     s.n_cached = f->pos = m->pos = 20;
     memcpy(s.tokens, ids, 20 * sizeof(int));
     qwen4_generate_params gp;
@@ -77,6 +78,17 @@ static int check_cancel(void) {
     CHECK(st->active_slab == 0 && st->slabs[0][0] == 41 && st->conv_history[0] == 23);
     CHECK(st->ple_prev_count == 1 && st->refcnt[0] == 1 && st->refcnt[1] == 0);
     CHECK(qwen4_session_longest_prefix_hit(&s, ids, 256) == 20);
+    s.cancel_requested = 0;
+    gp.enable_mtp = 0;
+    gp.max_tokens = 1;
+    CHECK(qwen4_session_generate(&s, ids, 1, &gp, NULL, 0, NULL, NULL, &r) == 0);
+    CHECK(!r.cached_tokens && !s.last_use_mtp && f->pos == 1 && m->pos == 0);
+    int slot = session_find_exact_ckpt(&s, ids, 1);
+    CHECK(slot >= 0 && !s.ckpts[slot]->kv_has_mtp);
+    gp.enable_mtp = 1;
+    gp.max_tokens = 0;
+    CHECK(qwen4_session_generate(&s, ids, 256, &gp, NULL, 0, NULL, NULL, &r) == 0);
+    CHECK(!r.cached_tokens && r.stopped_callback && !s.n_cached && s.last_use_mtp);
     qwen4_session_cleanup(&s);
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         if (f->blocks[b].is_qsa) qwen4_attention_state_free(f->kv_cache[b]);
@@ -93,7 +105,7 @@ static int check_cancel(void) {
  * No repeated 8-gram in any 512-token window and no short exact period. */
 static int structured;
 static int fixture_token(int i) {
-    if (structured == 2) return 300 + i % 10;
+    if (structured == 2 || structured == 4) return 300 + i % 10;
     if (structured == 3) return 248068 + i % 2;
     if (structured) return i % 48 < 44 ? 100 + i % 48 : 1000 + i;
     return i % 541 ? i % 541 : 1000 + i / 541;
@@ -120,7 +132,7 @@ int fixture_sample(forward_pass_ctx *ctx, const int *ids, int n, int all, float 
     (void)all; (void)h; (void)idx; (void)snap;
     if (n != 1) return -1;
     memset(logits, 0, QWEN4_VOCAB_SIZE * sizeof(float));
-    logits[ids[0] == 777 ? 248046 : fixture_token(ctx->pos)] = 20;
+    logits[ids[0] == 777 && structured == 2 ? 248046 : fixture_token(ctx->pos)] = 20;
     logits[777] = 10;
     ctx->pos++;
     return 0;
@@ -188,6 +200,9 @@ static int check_loop(void) {
     gp.top_k = 1;
     CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
     CHECK(r.loop_redirects == 1 && !r.stopped_loop && r.stopped_eos && out[30] == 777);
+    structured = 4;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.loop_redirects == 1 && r.stopped_loop && !r.stopped_eos && r.generated_tokens == 61);
     gp.allow_loop_recovery = 0;
     CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
     CHECK(!r.loop_redirects && r.stopped_loop && r.generated_tokens == 30);
