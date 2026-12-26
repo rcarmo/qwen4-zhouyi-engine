@@ -152,10 +152,16 @@ ifeq ($(ENABLE_XE),1)
 hw-xe: $(BUILD)/xe_selftest
 	$(RUN_ENV) && "$(BUILD)/xe_selftest" $(SHARDS)
 
+# Single-block hardware fixture. Include the backend once for private dispatch counters.
+$(BUILD)/xe_moe_threshold: $(OBJDIR)/xe_moe_threshold.tool.o $(filter-out $(XE_OBJS),$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+xe-moe-threshold: $(BUILD)/xe_moe_threshold
+
 hw-xe-moe: $(BUILD)/xe_moe_bench
 	$(RUN_ENV) && "$(BUILD)/xe_moe_bench" $(SHARDS)
 else
-hw-xe hw-xe-moe:
+hw-xe hw-xe-moe xe-moe-threshold:
 	@echo 'Rebuild with ENABLE_XE=1 to run hardware checks' >&2; exit 2
 endif
 
@@ -234,4 +240,4 @@ check-xe-fallback: $(BUILD)/check_xe_safety $(BUILD)/xe_selftest
 	$(RUN_ENV) && "$(BUILD)/check_xe_safety" && \
 		VK_DRIVER_FILES=/nonexistent VK_ICD_FILENAMES=/nonexistent "$(BUILD)/xe_selftest" --fallback $(SHARDS)
 endif
-.PHONY: check-xe-fallback hw-xe-moe
+.PHONY: check-xe-fallback hw-xe-moe xe-moe-threshold
