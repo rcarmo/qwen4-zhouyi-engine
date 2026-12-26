@@ -2398,6 +2398,7 @@ void qwen4_session_reset(qwen4_session *sess) {
     sess->lineage_prev_out_slot = -1;
     sess->lineage_full_len      = 0;
     sess->last_vis_hash         = 0;
+    sess->last_use_mtp          = 0;
     for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
         if (sess->ckpts[i]) qwen4_checkpoint_release(sess->ckpts[i]);
         sess->ckpt_stamp[i] = 0;
@@ -2685,8 +2686,9 @@ static int session_find_exact_ckpt(const qwen4_session *sess, const int *tokens,
 
 static int session_save_checkpoint_ex(qwen4_session *sess, int role, int priority) {
     if (!sess || !sess->engine) return -1;
-    const int use_mtp = (sess->mtp && sess->mtp->ready);
-    if (use_mtp && mtp_flush_deferred(sess->mtp) != 0) return -1;
+    const int use_mtp = sess->last_use_mtp;
+    if (use_mtp && (!sess->mtp || !sess->mtp->ready || mtp_flush_deferred(sess->mtp) != 0 ||
+                    sess->mtp->pos != sess->engine->pos)) return -1;
     const int cur_pos = sess->engine->pos;
     int existing = session_find_exact_ckpt(sess, sess->tokens, cur_pos);
     if (existing >= 0) {
@@ -2860,6 +2862,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     const int use_spec = use_mtp || use_ngram;
     const int max_draft_cap = use_spec ? QWEN4_SPEC_MAX_DRAFT : 0;
 
+    /* A target-only pass does not advance the draft cache. Never infer
+     * draft validity from equal positions on different token branches. */
+    if (sess->last_use_mtp != use_mtp) qwen4_session_reset(sess);
+
     /* Only identical visual input can reuse an image-bearing session. */
     const int same_vis = (n_vis_spans == 0 && sess->last_vis_hash == 0) ||
                          (n_vis_spans > 0 && vis_hash != 0 && vis_hash == sess->last_vis_hash);
@@ -2948,6 +2954,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         sess->last_vis_hash = 0;
     }
 
+    sess->last_use_mtp = use_mtp;
     res.cached_tokens = reuse_pos;
     res.evaluated_prompt_tokens = n_prompt - reuse_pos;
 
@@ -3771,7 +3778,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             ends_in_tool = 1; /* forced tool call carries no end marker */
         } else if (params->n_tool_call_end_ids > 0) {
             for (int t = 0; t < n_tail_gen; t++) {
-                for (int m = 0; m < params->n_tool_call_end_ids; m++) {
+                for (int m = 0; m < params->n_tool_call_end_ids && m < 4; m++) {
                     if (tail_gen[t] == params->tool_call_end_ids[m]) {
                         ends_in_tool = 1;
                         break;

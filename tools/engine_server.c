@@ -2252,6 +2252,7 @@ struct server_ctx {
     qwen4_ngram_config ngram_cfg;
     _Atomic uint64_t   req_seq;
     char               active_req_id[64];
+    char               active_conv_id[512]; /* X-Conversation-Id, guarded by exec_mu */
     assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS];
     int                reply_cache_next;
     uint64_t           start_ns;
@@ -2441,7 +2442,7 @@ static int server_run_session_generate(server_ctx *srv,
                                        int *out_ids, int out_cap,
                                        qwen4_token_cb cb, void *cb_user,
                                        qwen4_generate_result *result) {
-    __atomic_store_n(&srv->session.cancel_requested, 0, __ATOMIC_SEQ_CST);
+    if (cb != on_server_token) __atomic_store_n(&srv->session.cancel_requested, 0, __ATOMIC_SEQ_CST);
     if (!srv->exec_alive) {
         return qwen4_session_generate_multimodal(&srv->session, prompt_ids, prompt_len,
                                                  vis_spans, n_vis_spans, vis_hash,
@@ -2465,6 +2466,7 @@ static int server_run_session_generate(server_ctx *srv,
     srv->exec_result      = result;
     srv->exec_pending     = 1;
     pthread_cond_signal(&srv->exec_cv_req);
+    const int watch_fd = st && !st->stream ? st->client_fd : preencode_fd;
     while (srv->exec_pending) {
         struct timespec abstime;
         clock_gettime(CLOCK_REALTIME, &abstime);
@@ -2476,11 +2478,11 @@ static int server_run_session_generate(server_ctx *srv,
         }
         int wrc = pthread_cond_timedwait(&srv->exec_cv_done, &srv->exec_mu, &abstime);
         if (wrc == ETIMEDOUT && srv->exec_pending) {
-            if (preencode_fd >= 0) {
-                struct pollfd pfd = { .fd = preencode_fd, .events = POLLIN | POLLERR | POLLHUP };
+            if (watch_fd >= 0) {
+                struct pollfd pfd = { .fd = watch_fd, .events = POLLIN | POLLERR | POLLHUP };
                 if (poll(&pfd, 1u, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLIN))) {
                     char peek_b;
-                    ssize_t pr = recv(preencode_fd, &peek_b, 1u, MSG_PEEK | MSG_DONTWAIT);
+                    ssize_t pr = recv(watch_fd, &peek_b, 1u, MSG_PEEK | MSG_DONTWAIT);
                     if ((pfd.revents & (POLLERR | POLLHUP)) || pr == 0) {
                         __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
                     }
@@ -2501,10 +2503,10 @@ static void record_reply_cache(server_ctx *srv, int includes_think_end,
                                const stream_gen_state *st,
                                const char *content, size_t content_len,
                                const char *reasoning, size_t reasoning_len,
-                               const int *gen_ids, int n_gen, int eos_id) {
+                               const int *gen_ids, int n_gen, int stopped_eos) {
     if (!srv || !gen_ids || n_gen <= 0) return;
     size_t n_body = (size_t) n_gen;
-    if (n_body > 0 && gen_ids[n_body - 1u] == eos_id) n_body--;
+    if (stopped_eos) n_body--;
     if (n_body == 0) return;
 
     int slot = srv->reply_cache_next;
@@ -2708,7 +2710,7 @@ static int conflicting_probe(const qwen4_session *s, const jval *req, const int 
 }
 
 static void handle_inference_request(server_ctx *srv, int client_fd,
-                                     const char *body, size_t body_len, int is_chat) {
+                                     const char *body, size_t body_len, int is_chat, const char *conv_id) {
     jval *req = json_parse(body, body_len);
     if (!req || req->type != J_OBJ) {
         jval_free(req);
@@ -2973,6 +2975,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     srv->session.prefill_cb_user = stream ? &st : NULL;
     pthread_mutex_lock(&srv->exec_mu);
     __atomic_store_n(&srv->session.force_end_think, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&srv->session.cancel_requested, 0, __ATOMIC_SEQ_CST);
+    snprintf(srv->active_conv_id, sizeof(srv->active_conv_id), "%s", conv_id);
     snprintf(srv->active_req_id, sizeof(srv->active_req_id), "%s", req_id);
     pthread_mutex_unlock(&srv->exec_mu);
     qwen4_generate_result gres = {0};
@@ -2997,17 +3001,18 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
     }
     if (gen_rc == 0 && is_chat && gres.generated_tokens > 0) srv->has_chat = 1;
-    if (gen_rc == 0 && is_chat && !gres.stopped_loop && !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
+    if (gen_rc == 0 && is_chat && !gres.stopped_loop && !gres.stopped_callback && !st.in_tool &&
+        !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
         record_reply_cache(srv, starts_in_think, &st,
                            st.content_buf.data ? st.content_buf.data : "", st.content_buf.len,
                            st.reasoning_buf.data ? st.reasoning_buf.data : "", st.reasoning_buf.len,
-                           gen_ids, gres.generated_tokens, srv->tokenizer.eos_id);
+                           gen_ids, gres.generated_tokens, gres.stopped_eos);
     }
     free(gen_ids);
     srv->session.on_prefill_progress = NULL;
     srv->session.prefill_cb_user     = NULL;
     pthread_mutex_lock(&srv->exec_mu);
-    srv->active_req_id[0] = '\0';
+    srv->active_req_id[0] = srv->active_conv_id[0] = '\0';
     pthread_mutex_unlock(&srv->exec_mu);
     publish_stats(srv);
     st.in_generation                 = 0;
@@ -4033,6 +4038,27 @@ static void handle_tools_post(const server_ctx *srv, int client_fd,
     free(resp_json);
 }
 
+/* Web UI sends the conversation/model pair as an encoded query parameter.
+ * Do not turn a late cancellation from another tab into a global stop. */
+static int stream_matches(const server_ctx *srv, const char *path, const char *query) {
+    if (!srv->active_req_id[0]) return 0;
+    if (path[10] == '/') return !query && !strcmp(path + 11, srv->active_req_id);
+    if (!query) return 1; /* explicit unscoped stop for the single slot */
+    if (strncmp(query, "conv_id=", 8) || !srv->active_conv_id[0]) return 0;
+    const unsigned char *expected = (const unsigned char *)srv->active_conv_id;
+    for (const char *p = query + 8; *p && *p != '&'; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '%') {
+            int hi = hex_digit(p[1]);
+            if (hi < 0 || hex_digit(p[2]) < 0) return 0;
+            ch = (unsigned char)(hi * 16 + hex_digit(p[2]));
+            p += 2;
+        }
+        if (!ch || ch != *expected++) return 0;
+    }
+    return *expected == 0;
+}
+
 static void handle_client(server_ctx *srv, int client_fd) {
     int one = 1;
     (void) setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -4134,7 +4160,7 @@ static void handle_client(server_ctx *srv, int client_fd) {
         unsigned long long v = strtoull(cl_hdr, NULL, 10);
         if (v > MAX_HTTP_BODY_BYTES) {
             send_openai_error(client_fd, 413, "Payload Too Large", "invalid_request_error",
-                              "HTTP body exceeds 16 MiB limit");
+                              "HTTP body exceeds 64 MiB limit");
             free(hdr_buf);
             return;
         }
@@ -4166,6 +4192,9 @@ static void handle_client(server_ctx *srv, int client_fd) {
     copy_header_value(hdr_buf, hdr_len, "X-Tool-Cwd", cwd_hdr, sizeof(cwd_hdr));
     copy_header_value(hdr_buf, hdr_len, "X-Resp-Type", resp_type_hdr, sizeof(resp_type_hdr));
     copy_header_value(hdr_buf, hdr_len, "X-Tool-Runtime", runtime_hdr, sizeof(runtime_hdr));
+    char conv_id[513];
+    copy_header_value(hdr_buf, hdr_len, "X-Conversation-Id", conv_id, sizeof(conv_id));
+    if (strlen(conv_id) >= sizeof(srv->active_conv_id)) conv_id[0] = 0;
     free(hdr_buf);
 
     if (strcmp(path, "/props") == 0) {
@@ -4203,8 +4232,12 @@ static void handle_client(server_ctx *srv, int client_fd) {
         send_json_response(client_fd, 200, "OK", "[]", 2);
     } else if (strcmp(path, "/v1/stream") == 0 || strncmp(path, "/v1/stream/", 11) == 0) {
         if (strcmp(method, "DELETE") == 0) {
-            __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
-            send_json_response(client_fd, 200, "OK", "{\"ok\":true}", 11);
+            pthread_mutex_lock(&srv->exec_mu);
+            int matched = stream_matches(srv, path, qmark ? qmark + 1 : NULL);
+            if (matched) __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&srv->exec_mu);
+            if (matched) send_json_response(client_fd, 200, "OK", "{\"ok\":true}", 11);
+            else send_openai_error(client_fd, 410, "Gone", "stream_gone", "No matching stream");
         } else {
             send_openai_error(client_fd, 410, "Gone", "stream_gone", "Stream session ended");
         }
@@ -4231,10 +4264,10 @@ static void handle_client(server_ctx *srv, int client_fd) {
         handle_detokenize(srv, client_fd, body ? body : "", content_len);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
-        handle_inference_request(srv, client_fd, body ? body : "", content_len, 1);
+        handle_inference_request(srv, client_fd, body ? body : "", content_len, 1, conv_id);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/completions") == 0 || strcmp(path, "/completions") == 0)) {
-        handle_inference_request(srv, client_fd, body ? body : "", content_len, 0);
+        handle_inference_request(srv, client_fd, body ? body : "", content_len, 0, conv_id);
     } else {
         send_openai_error(client_fd, 404, "Not Found", "invalid_request_error",
                           "Unknown endpoint");
@@ -4489,6 +4522,13 @@ static int run_tool_xml_self_tests(void) {
     fill_sampling_params(test_srv, limits, 131060, 1, 1, &cfg);
     if (cfg.max_tokens != 12) return 1;
     jval_free(limits);
+    strcpy(test_srv->active_req_id, "chatcmpl-1");
+    strcpy(test_srv->active_conv_id, "a::model");
+    if (!stream_matches(test_srv, "/v1/stream", "conv_id=a%3A%3Amodel") ||
+        !stream_matches(test_srv, "/v1/stream/chatcmpl-1", NULL) ||
+        stream_matches(test_srv, "/v1/stream/chatcmpl-2", NULL) ||
+        stream_matches(test_srv, "/v1/stream", "conv_id=b%3A%3Amodel") ||
+        stream_matches(test_srv, "/v1/stream", "conv_id=a%")) return 1;
     free(test_srv);
     puts("PASS: context-only defaults, explicit limits and greedy protection");
     jval_free(z0); jval_free(z1); jval_free(z2); jval_free(z3);

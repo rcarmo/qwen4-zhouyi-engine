@@ -211,7 +211,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--webui` / `--no-webui` | server | enabled | Enable or disable static Web UI serving (`--ui` / `--no-ui` aliases) |
 | `--webui-dir <dir>`, `--path <dir>` | server | auto-detected | Directory containing Web UI assets (`webui/` and `webui/_gzip/`) |
 | `--ui-agent` / `--no-ui-agent` | server | enabled | Advertise `ui_agent: true/false` in `/props` (browser-only Web UI agent tools when `--agent` is omitted) |
-| `--agent`, `-ag` / `--no-agent`, `-no-ag` | server | off | Enable `GET /tools` and `POST /tools` (JSON and SSE `stream: true`) exposing `bash`, `read`, `write`, and `edit` (with line-numbered `+/-` diff summaries), confined to `--agent-sandbox` via `O_NOFOLLOW` path traversal checks and Linux Landlock LSM (`landlock_restrict_self`) |
+| `--agent`, `-ag` / `--no-agent`, `-no-ag` | server | off | Enable `GET /tools` and `POST /tools` (JSON and SSE `stream: true`) exposing `bash`, `read`, `write`, and `edit` (with line-numbered `+/-` diff summaries), with path checks for writes. Shell execution requires Landlock ABI 3 or later. This is write isolation, not read or network isolation. Only expose agent mode to trusted clients. |
 | `--agent-sandbox <dir>` | server | `<workspace>/tmp/qwen4-zhouyi-engine/agent-sandbox` | Safe directory where `--agent` `write`, `edit`, and Landlock-sandboxed `bash` commands are permitted to create or modify files |
 | `--prompt <text>` / `--prompt-file <path>` | CLI | — | Input prompt string or file for `engine_main` |
 | `--max-tokens <N>` | CLI | `16` | Tokens to generate in `engine_main` (`1`–`4096`) |

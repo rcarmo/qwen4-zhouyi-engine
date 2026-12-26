@@ -213,9 +213,7 @@ static int query_landlock_abi(void) {
 static int apply_landlock_write_sandbox(const qwen4_agent_sandbox *sb) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
     int abi = query_landlock_abi();
-    if (abi <= 0) {
-        return sb->require_landlock ? -1 : 0;
-    }
+    if (abi < 3) return -1;
 
     uint64_t handled = QWEN4_LL_FS_EXECUTE | QWEN4_LL_FS_WRITE_FILE |
                        QWEN4_LL_FS_READ_FILE | QWEN4_LL_FS_READ_DIR |
@@ -289,7 +287,8 @@ out:
 #else
 static int query_landlock_abi(void) { return 0; }
 static int apply_landlock_write_sandbox(const qwen4_agent_sandbox *sb) {
-    return sb->require_landlock ? -1 : 0;
+    (void)sb;
+    return -1;
 }
 #endif
 
@@ -358,7 +357,7 @@ int qwen4_agent_sandbox_init(qwen4_agent_sandbox *sb, const char *requested_dir)
     if (mkdir_p_path(sb->tmp_dir) != 0) return -1;
 
     sb->landlock_abi = query_landlock_abi();
-    sb->require_landlock = (sb->landlock_abi > 0) ? 1 : 0;
+    sb->require_landlock = 1;
     return 0;
 }
 
@@ -1347,6 +1346,11 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
         return json_error_fmt("bash: missing required 'command' parameter");
     }
 
+    if (sb->landlock_abi < 3) {
+        const char *why = "bash requires Landlock ABI 3 or later";
+        if (out_err_msg) *out_err_msg = strdup(why);
+        return json_error_fmt("%s", why);
+    }
     int timeout_s = call->timeout_sec > 0 ? call->timeout_sec : AGENT_BASH_DEFAULT_SEC;
     if (timeout_s > AGENT_BASH_MAX_SEC) timeout_s = AGENT_BASH_MAX_SEC;
 
