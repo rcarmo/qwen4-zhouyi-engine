@@ -116,8 +116,19 @@ validate-paths:
 	@bash "$(ENV_SH)" validate
 
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
-check-offline: $(BUILD)/check_cpu $(BUILD)/engine_server
-	$(RUN_ENV); "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test
+# The synthetic fixture includes the private attention kernels, like check_xe_safety.
+$(BUILD)/check_qsa: $(OBJDIR)/check_qsa.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+check-qsa: $(BUILD)/check_qsa
+	$(RUN_ENV) && "$(BUILD)/check_qsa"
+
+check-repair:
+	$(RUN_ENV) && python3 -B tools/check_repair.py
+
+.PHONY: check-qsa check-repair
+check-offline: check-qsa $(BUILD)/check_cpu $(BUILD)/engine_server
+	$(RUN_ENV) && "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test
 
 # CPU-only validation of the original CIX three-shard checkpoint (read-only mmap).
 check-shards: $(BUILD)/check_cpu $(BUILD)/gguf_inspect
@@ -127,14 +138,14 @@ check-shards: $(BUILD)/check_cpu $(BUILD)/gguf_inspect
 
 # Opt-in live hardware targets — run ONLY when authorized and service is confirmed inactive
 hw-m1: $(BUILD)/m1_devtest
-	$(RUN_ENV); "$(BUILD)/m1_devtest" /dev/aipu
+	$(RUN_ENV) && "$(BUILD)/m1_devtest" /dev/aipu
 
 hw-m2-replay: $(BUILD)/m2_replay
 	@test -n "$(DUMP_DIR)" || { echo "Usage: make hw-m2-replay DUMP_DIR=<capture-dir>" >&2; exit 2; }
-	$(RUN_ENV); "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
+	$(RUN_ENV) && "$(BUILD)/m2_replay" "$(DUMP_DIR)" /dev/aipu 5 --pack
 
 hw-prefill: $(BUILD)/npu_prefill_test
-	$(RUN_ENV); "$(BUILD)/npu_prefill_test" $(SHARDS)
+	$(RUN_ENV) && "$(BUILD)/npu_prefill_test" $(SHARDS)
 
 # Live Intel Iris Xe zero-copy host-import + SPIR-V hardware check.
 ifeq ($(ENABLE_XE),1)
@@ -151,7 +162,7 @@ endif
 # Bun-only offline verification of vendored UI assets and license notices.
 BUN_BIN ?= $(shell command -v bun 2>/dev/null || printf '%s' '/var/opt/piclaw/releases/piclaw-4.0.10-linux-x64-baseline-03cae157/bun/bin/bun')
 check-webui:
-	$(RUN_ENV); "$(BUN_BIN)" tools/webui_notices.ts --check
+	$(RUN_ENV) && "$(BUN_BIN)" tools/webui_notices.ts --check
 
 STAGE_DIR ?= $(HOME)/.local/lib/qwen4-zhouyi-engine
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user

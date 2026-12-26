@@ -175,7 +175,7 @@ typedef struct {
     float    dry_multiplier;    /* 0.0f -> disabled (subtracts dry_multiplier * dry_base^(L - allowed)) */
     float    dry_base;          /* default 1.75f */
     int      dry_allowed_length;/* default 2 */
-    int      dry_penalty_last_n;/* default 256 */
+    int      dry_penalty_last_n;/* default 2048 */
     int      penalize_prompt;   /* 1: include prompt in penalty/DRY window; 0: generated output only */
     int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
     int      output_loop_break; /* 1: stop cleanly if post-</think> visible output enters 3x verbatim cycle */

@@ -324,8 +324,7 @@ int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
      * shared zero-copy with `qwen4_mtp_ctx`!) so trunk decode cuts `output.weight` LPDDR5
      * traffic by 3.57x (`540 -> 151.5 MiB`, saving ~7 ms/pass); `check-shards` stays bit-exact! */
     {
-        const char *chc = getenv("QWEN4_COMPACT_HC");
-        if (chc && (*chc == '1' || *chc == 'y' || *chc == 'Y' || *chc == 't' || *chc == 'T') &&
+        if (qwen4_compact_hc_enabled() &&
             ctx->output_type == GGML_T_Q8_0 && ctx->vocab_size == QWEN4_VOCAB_SIZE &&
             !getenv("QWEN4_MTP_FULL_Q8_HEAD") && !getenv("QWEN4_TRUNK_FULL_Q8_HEAD")) {
             size_t q2h_bytes = (size_t) QWEN4_VOCAB_SIZE * q2h_row_bytes(QWEN4_N_EMBD);

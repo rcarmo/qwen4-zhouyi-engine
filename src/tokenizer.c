@@ -115,8 +115,7 @@ static int parse_string_array(const uint8_t *p, uint64_t count, char ***out_ptrs
     for (uint64_t i = 0; i < count; i++) {
         uint64_t n;
         memcpy(&n, p, 8); p += 8;
-        if (n > UINT16_MAX) { free(ptrs); free(lens); return -1; }
-        ptrs[i] = malloc((size_t) n + 1);
+        if (n <= UINT16_MAX) ptrs[i] = malloc((size_t) n + 1);
         if (!ptrs[i]) {
             while (i > 0) free(ptrs[--i]);
             free(ptrs); free(lens); return -1;

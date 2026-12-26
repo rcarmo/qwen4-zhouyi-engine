@@ -2,7 +2,7 @@
 
 Use the original CIX engine checkpoint: the three ggml-org `Q2_K` shards (882 tensors) and the separate Unsloth `Q8_0` MTP sidecar (32 tensors). On Sigma they are in `projects/models/Qwen4-35B-A3B-Q2_K-ggml-org/` relative to the workspace. Check the files with `sha256sum --check SHA256SUMS` from that directory. `SOURCES.txt` records the pinned URLs. GSQ-RCO is a different checkpoint and is not part of this verification.
 
-The [Sigma benchmark archive](benchmarks/sigma-xe/README.md) contains the tuned MoE reports, fixtures, end-to-end agentic logs, and checkpoint file checksums. When `--xe` is passed, `forward_pass_init` populates one persistent coherent unified-RAM MoE weight arena (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) per layer, drops the unmapped source GGUF page-cache spans (`madvise` + `posix_fadvise`), dispatches batched MoE prefill chunks (`n_rows >= 16`, configurable via `QWEN4_XE_MOE_MIN_ROWS`) directly to Iris Xe with zero `userptr` pins or dirty-page marks, and shares the same unified WB-cached pointers with the multi-row AVX-VNNI CPU decode path.
+The [Sigma benchmark archive](benchmarks/sigma-xe/README.md) contains the tuned MoE reports, fixtures, end-to-end agentic logs, and checkpoint file checksums. When `--xe` is passed, `forward_pass_init` populates one persistent coherent unified-RAM MoE weight arena (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) per layer, drops the unmapped source GGUF page-cache spans (`madvise` + `posix_fadvise`), dispatches batched MoE prefill chunks (`n_rows >= 128`, configurable via `QWEN4_XE_MOE_MIN_ROWS`) directly to Iris Xe with zero `userptr` pins or dirty-page marks, and shares the same unified WB-cached pointers with the multi-row AVX-VNNI CPU decode path.
 
 ## CPU verification
 
@@ -10,15 +10,58 @@ From the engine checkout:
 
 ```bash
 bash scripts/project-env.sh make paths validate-paths
-QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make all check-offline check-shards check-webui
+QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make all check-offline check-repair check-webui
+# On Sigma, stop the service before any full model test. Run each test separately.
+QWEN4_CPUSET=0,2,4,6 bash scripts/project-env.sh make check-shards
 QWEN4_X86_SIMD=avx-vnni bash scripts/project-env.sh make check-cix-quant GGML_CPU_SO=/path/to/libggml-cpu.so
 ```
 
 The GGML oracle is test-only. Use llama.cpp revision `8a7564c5257d9cf6ff4220a2a50845f189522db0`. Repeat with `QWEN4_X86_SIMD=scalar` and `avx2` to check the other dispatch paths. The original CIX `Hi` fixture generates token IDs `11 271 40 1044 4313 310 958 279`, with and without the external MTP sidecar.
 
+The second original fixture, `Hello, world! 1`, generates `15 16 15 16 15 16 15 16`. Both the deployed `d904e9a` and the first review build missed it. Contracting the scaled Q8_0 block product with the running sum changed rounding. The vectorised GDN recurrence also changed reduction order. The revised x86 Q8_0 kernels round the scaled block before addition. Non-compact GDN uses the reference reduction order, including during replay. `--compact-hc` keeps the fast recurrence.
+
+On 26 December 2026 both fixtures matched the unchanged references in all 24 cases: scalar, AVX2 and AVX-VNNI, with and without MTP, on a cold prompt and an immediate repeat. The offline suite includes a separate opposing-block test for Q8_0 rounding. These results apply to the original shards without compaction. The LAN service uses different weights and has its own comparison below.
+
+## Sparse attention review
+
+The 4.7K HTTP comparison for `d904e9a` did **not** show a speedup. The earlier run processed 4,706 tokens in 41.397 s (113.68 tok/s). The later run processed 4,694 in 44.936 s (104.46 tok/s). The prompts differed. Flash2 required at least eight tokens per pool and at most 64 pools. The CIX model uses four and 512 respectively, so it never ran that kernel.
+
+The revised CPU path emits selected pool IDs in order using a bitset and gathers values in 16-key tiles. `make check-qsa` compares projected attention against a scalar reference, including batches crossing the 256-score scratch boundary and the first sparse row. To time just this stage, run the resulting `check_qsa --bench` with `QWEN4_COMPACT_HC=1 OMP_NUM_THREADS=4 OMP_DYNAMIC=false GOMP_SPINCOUNT=5000` on CPUs `0,2,4,6`.
+
+| Synthetic KV offset | Before | Revised | Median time reduction |
+|---:|---:|---:|---:|
+| 4,096 | 19.475 ms | 14.806 ms | 24.0% |
+| 16,384 | 27.100 ms | 23.546 ms | 13.1% |
+
+Each cell is the median of six samples, alternating build order. Each sample averaged three passes over 96 queries after warm-up. The baseline extracted the same scoring function before tuning. Checksums matched at both offsets. These times exclude weight projections, all other layers and HTTP handling.
+
+## Matched service checks
+
+On 26 December 2026 the final review build matched all 16 HTTP records from `d904e9a` on prompt, cache and generation token counts and output. Both runs used the same RCO8 shards, BF16 PLE, MTP2, `--xe` and `--compact-hc`. Each run started with a 753-token warm-up. The table gives median tok/s and range for three samples per build.
+
+| Workload | `d904e9a` | Final review build |
+|---|---:|---:|
+| Uncached prefill, 1,125–1,126 tokens | 118.45 (111.73–120.56) | 122.16 (118.21–122.39) |
+| Uncached prefill, 4,931–4,932 tokens | 75.10 (73.54–105.97) | 105.66 (77.90–114.92) |
+| Greedy Python completion, 80 tokens | 20.38 (20.11–20.40) | 20.39 (19.20–20.76) |
+
+Each prefill used `max_tokens: 0`. Its exact replay evaluated zero tokens and took 1 ms at the client's reporting precision. The three greedy requests used `temperature: 0`, `seed: 817` and `cache_prompt: false`. Decode was effectively unchanged. The long-prompt ranges overlap and the original build ran first. These samples do not establish a repeatable service speedup.
+
+Switching the image from red to blue and back recomputed 101 tokens each time and returned the correct colour. A request with 16 distinct images evaluated 1,091 tokens and reused all of them on replay. A separate client disconnected during prefill. The slot returned to idle in 0.256 s with no cached tokens. A fresh 12-token request, exact replay and five-token generation then passed. `/detokenize` rejected `1.1` and `1e100` with HTTP 400. The service cgroup peaked at 19.22 GiB with no OOM events or automatic restarts during the checks.
+
+### MoE dispatch threshold
+
+The next candidate is `QWEN4_XE_MOE_MIN_ROWS`. On the original CIX shards with four OpenMP threads, Xe beat CPU in all 12 paired MoE checks at 32 and 64 rows across blocks 0 and 36. At 64 rows, median CPU and Xe times were 23.00 and 20.46 ms for block 0, and 21.05 and 14.81 ms for block 36. At 16 rows, Xe lost all three pairs on block 0. The fixture uses token embeddings and runs the shared expert on CPU. Test 64 against the current 128-row threshold on the 12-core RCO8 service before changing the default.
+
+### Rollback on Sigma
+
+Run only one full model at a time on this 32 GiB host. Stop the service and check for other model processes before running `check-shards`, `check-xe-fallback`, `hw-xe`, `hw-xe-moe` or the standalone CLI. Use the HTTP API while the service is running.
+
+The review saved the original `engine_server` and `engine_main` together and tested restoring them. The [tracker](../plan.md#review-of-d904e9a) records the local backup and hashes. To roll back, first verify both backups and drain incoming requests. Confirm `/slots` is idle. Stop `qwen4-cix-sigma-lan.service` with `systemctl --user stop` and verify that no model process remains. Install both originals with mode `0755` in `~/.local/lib/qwen4-zhouyi-engine/bin/` and compare them with the backups before starting the unit. Check `/health` for `status: ok` and `mtp_ready: true`, then test a short completion. Restoring `d904e9a` also restores the known numerical discrepancy.
+
 ## Run the Xe MTP profile on Sigma
 
-The persistent LAN user unit `qwen4-cix-sigma-lan.service` (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, staged under `~/.local/lib/qwen4-zhouyi-engine`) serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-xe-mtp`, PiClaw provider `local-cix/qwen4-xe-mtp`) with `--xe --compact-hc --reasoning-effort low`, the `Qwen4-35B-A3B-Q2_K-RCO8` shards (`8` RCO-critical MoE layers upgraded to `Q4_K`), `--ple` pointing at the lossless `BF16` Engram sidecar (see [`docs/qwen4-loop-mitigation-report.md`](qwen4-loop-mitigation-report.md)), and all Web UI speed settings enabled out of the box via `/props` (`ui_settings` / `webui_settings`) and the `sigma-speed-v1` bootstrap (`preEncodeConversation: true` backed by zero-head `max_tokens == 0` KV/GDN/MTP pre-warming, `excludeReasoningFromContext: true`, `backend_sampling: true`, `reasoningEffortDefault: "low"`, deterministic first-line titles, `maxImageMPixels: 1`, and persistent message + agentic turn `tok/s` telemetry). Pass `--api-key <key>` if authentication is required outside a trusted LAN.
+The persistent LAN user unit `qwen4-cix-sigma-lan.service` (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, staged under `~/.local/lib/qwen4-zhouyi-engine`) serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-xe-mtp`, PiClaw provider `local-cix/qwen4-xe-mtp`) with `--xe --compact-hc --reasoning-effort low`, the `Qwen4-35B-A3B-Q2_K-RCO8` shards (`8` RCO-critical MoE layers upgraded to `Q4_K`), `--ple` pointing at the lossless `BF16` Engram sidecar (see [`docs/qwen4-loop-mitigation-report.md`](qwen4-loop-mitigation-report.md)), and all Web UI speed settings enabled out of the box via `/props` (`ui_settings` / `webui_settings`) and the `sigma-speed-v1` bootstrap (`preEncodeConversation: true` backed by zero-head `max_tokens == 0` KV/GDN/MTP pre-warming, `excludeReasoningFromContext: false`, `backend_sampling: true`, `reasoningEffortDefault: "low"`, deterministic first-line titles, `maxImageMPixels: 1`, and persistent message + agentic turn `tok/s` telemetry). Pass `--api-key <key>` if authentication is required outside a trusted LAN.
 
 For a foreground CPU-only loopback instance, use:
 
@@ -30,7 +73,7 @@ This runs a foreground server at `http://127.0.0.1:9932/v1` using all 12 physica
 
 On an isolated CPU-only tool loop with this speculation profile and low reasoning effort (`0,2,4,6` P-cores), the initial port (C07a) decoded at 3.86–4.27 tok/s (1.90 tok/s including prefill; 125.7 s total). After adding multi-row AVX-VNNI/AVX2/F16C `Q8_0`, `Q2_K`, `Q4_K`, `4x8` transposed `BF16`, VNNI `q2h` draft-head, GDN, and QSA kernels (C26–C27), the same three-turn CPU-only tool loop prefills at **20.4–24.8 tok/s** and decodes at **11.2–12.7 tok/s** (**38.3–39.0 s** total; **4.80–4.89 tok/s** end to end, 3.28× faster). Warm short-prompt decode on four P-cores reaches **10.75 tok/s** without MTP (`93.0 ms/tok`) and **10.87–10.94 tok/s** with MTP2 (`91.4 ms/tok`).
 
-For the fastest overall Sigma profile (`--xe --compact-hc`: cooperative `>= 384`-row dense `Q8_0` and MoE prefill on Iris Xe + 12-core `4P + 8E` AVX-VNNI CPU over persistent unified-RAM `HOST_CACHED` arenas with `2 MiB` THP, no `QWEN4_XE_REFLINK_DIR` required), build with `ENABLE_XE=1` and run:
+For the fastest overall Sigma profile (`--xe --compact-hc`: cooperative `>= 128`-row dense `Q8_0` and MoE prefill on Iris Xe + 12-core `4P + 8E` AVX-VNNI CPU over persistent unified-RAM `HOST_CACHED` arenas with `2 MiB` THP, no `QWEN4_XE_REFLINK_DIR` required), build with `ENABLE_XE=1` and run:
 
 ```bash
 bash scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include serve-cix-xe
@@ -65,7 +108,7 @@ RUN_PURPOSE=cix-xe-reflink bash scripts/project-env.sh exec bash -c '
 '
 ```
 
-`hw-xe` passed all three real Q8_0 projections, with maximum absolute error `2.6226e-6` and no fallback. The backend supports single-input-row Q8_0 operations within device limits. It uses CPU for other operations. On uncertain completion, it disables the queue and retains the backing mappings until process exit.
+`hw-xe` passed all three real Q8_0 projections, with maximum absolute error `2.6226e-6` and no fallback. The batch tests passed 8/8 dense arena dispatches and `hw-xe-moe` passed 33/33 MoE dispatches. Unsupported operations use the CPU. On uncertain completion, it disables the queue and retains the backing mappings until process exit.
 
 ## Benchmark gate
 
@@ -139,14 +182,14 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 
 | Flag | Tool | Default | Effect |
 |---|---|---|---|
-| `--xe` | both | off | Enable Iris Xe Vulkan arenas and cooperative `>= 384`-row dense `Q8_0` and MoE prefill (`ENABLE_XE=1` build required) |
+| `--xe` | both | on for Xe server builds, off for CLI | Enable Iris Xe Vulkan arenas and cooperative `>= 128`-row dense `Q8_0` and MoE prefill (`ENABLE_XE=1` build required) |
 | `--npu` / `--no-npu` | both | off | Enable or disable `/dev/aipu` Zhouyi v3 NPU prefill |
 | `--cpu-only` | both | off | Override both `--xe` and `--npu` and run all stages on CPU |
-| `--compact-hc` | both | off | Set `QWEN4_COMPACT_HC=1`: convert remaining `BF16` Hyper-Connection matrices (`hc_ffn.up`, `output_hc`, `mtp.hc_*`) to `Q8_0` in RAM at load time (`-92 MiB` RSS, `-2.4 ms` per `T = 1` pass). Omit for bit-exact `check-shards` runs |
+| `--compact-hc` | both | on for server, off for CLI | Set `QWEN4_COMPACT_HC=1`: convert remaining `BF16` Hyper-Connection matrices (`hc_ffn.up`, `output_hc`, `mtp.hc_*`) to `Q8_0` in RAM at load time (`-92 MiB` RSS, `-2.4 ms` per `T = 1` pass). Omit for bit-exact `check-shards` runs |
 | `--ctx-size <N>`, `-c <N>` | server | `131072` | Session KV and prefix-cache token capacity (`512`–`1048576`) |
-| `--mtp-model <path>`, `--spec-draft-model`, `-md` | both | none | Path to the `blk.40` `Q8_0` MTP sidecar GGUF |
+| `--mtp-model <path>`, `--spec-draft-model`, `-md` | both | auto-discovered by server | Path to the `blk.40` `Q8_0` MTP sidecar GGUF |
 | `--mtp-draft-max <N>` | both | `2` | Maximum MTP draft depth per verification pass (`1`–`127`) |
-| `--mmproj <path>`, `-mm <path>` | both | none | Path to `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`585.7 MiB`, `qwen3vl_merger`). Enables OpenAI `image_url` / base64 image inputs and sets `vision: true` on `/props` and `/v1/models` |
+| `--mmproj <path>`, `-mm <path>` | both | auto-discovered by server | Path to `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`585.7 MiB`, `qwen3vl_merger`). Enables OpenAI `image_url` / base64 image inputs and sets `vision: true` on `/props` and `/v1/models` |
 | `--ple <path>` | both | none | Override `per_layer_token_embd.weight` with an external GGUF (`BF16`, `Q8_0`, `Q5_1`, or `IQ4_NL`) mapped `MADV_RANDOM | MADV_NOHUGEPAGE`, dropping Shard 2's unused `11.52 GB` `IQ4_NL` pages |
 | `--compact-mmproj` / `--compact-mmproj-q2k` | both | off | Compact `--mmproj` weights in RAM to zero-padded `Q4_K` (`254.3 MiB`) or `Q2_K` (`148.3 MiB`) and release GGUF page cache. Default `Q8_0` preserves fine-print OCR accuracy and avoids load-time requantisation |
 | `--image <path>` | CLI | none | Encode a local image (PNG/JPEG/BMP/GIF/TGA/PPM) with `--mmproj` and inject its 3D `IMRoPE` visual tokens into `engine_main` |
@@ -154,7 +197,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--spec-type <list>` | both | `ngram-simple,draft-mtp` | Comma-separated drafters (`ngram-simple`, `draft-mtp`, or `none`) |
 | `--ngram-n <N>` / `--ngram-m <M>` | both | `6` / `127` | N-gram match length and maximum adaptive draft span |
 | `--no-ngram-adaptive` / `--no-ngram-rank` | both | adaptive + ranked | Disable the `8/12/31/63/127` adaptive ladder or backwards-span ranking |
-| `--reasoning-effort <lvl>` | server | `high` | Default template effort (`off`, `low`, `high`, `xhigh`) when omitted by the client |
+| `--reasoning-effort <lvl>` | server | `low` | Default template effort (`off`, `low`, `high`, `xhigh`) when omitted by the client |
 | `--default-temp <F>`, `--temp <F>` | server | mode-aware (`0.6` / `0.7`) | Override default sampling temperature when omitted by an HTTP client (`0.6` thinking, `0.7` non-thinking; explicit `"temperature": 0` requests stay deterministic) |
 | `--presence-penalty <F>` | both | mode-aware (`0.4` / `1.5`) on server; `0.0` CLI | Default presence penalty over `penalty_last_n` (`64`), exempting EOS, `</think>`, and `</tool_call>` |
 | `--dry-multiplier <F>` | both | `0.8` on server; `0.0` CLI | Exponential DRY suffix-repetition penalty multiplier (`dry_base = 1.75`, `dry_allowed_length = 2`, `dry_penalty_last_n = 256`; set `0` to disable) |
@@ -190,7 +233,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `QWEN4_NO_XE` | unset | Set `1` (or pass `--no-xe` / `--cpu-only`) to disable default Iris Xe offload in `ENABLE_XE=1` `engine_server` |
 | `QWEN4_NO_WARMUP` | unset | Set `1` (or pass `--no-warmup`) to skip default zero-head plain + `--agent` preamble startup pre-warming in `engine_server` |
 | `QWEN4_HC_FFN_BF16` | unset | Set `1` to keep `blk.*.hc_ffn_down_inject` in raw `BF16` instead of `Q8_0` |
-| `QWEN4_ENGRAM_SETS` | `1024` (`4096` entries) | Set count (`64`–`16384`, 4 ways/set) for the Block-1 PLE Engram cache |
+| `QWEN4_ENGRAM_SETS` | `2048` (`8192` entries) | Set count (`64`–`16384`, rounded up to a power of two, 4 ways/set) for the Block-1 PLE Engram cache |
 | `QWEN4_PLE_PATH` | unset | Path to external `--ple` `per_layer_token_embd.weight` GGUF override |
 | `QWEN4_DISABLE_WY_GDN` | unset | Set `1` to disable `BT = 64` WY chunked Gated Delta-Net prefill |
 | `QWEN4_PREFILL_CHUNK` | `1024` (`--xe`) / `1344` (`--npu`) / `256` (CPU) | Unsplit prompt prefill chunk size in tokens (`64`–`4096`) |

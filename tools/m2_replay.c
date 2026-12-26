@@ -103,7 +103,7 @@ static int parse_manifest(const char *path, manifest *m) {
     uint32_t sum_w = 0;
     for (uint32_t i = 0; i < m->nwidths; i++, p += 4) {
         m->widths[i] = rd_u32(p);
-        if (m->widths[i] == 0) { free(d); return -1; }
+        if (m->widths[i] == 0 || m->widths[i] > m->ntasks - sum_w) { free(d); return -1; }
         sum_w += m->widths[i];
     }
     if (sum_w != m->ntasks) { free(d); return -1; }

@@ -224,6 +224,20 @@ static int test_a1_ownership(void) {
  * [A3] Offline 13-task q4m launch plan check
  * ============================================================================ */
 static int test_a3_plan(void) {
+    zhouyi_dev mock_dev = {0};
+    prefill_ctx mock_ctx = { .dev = &mock_dev, .ready = 1 };
+    npu_moe_tile tile = { .arena_slot = -1, .count = 25 };
+    float data[2048] = { 7.0f };
+    const uint8_t stub = 0;
+    for (int i = 0; i < 5; i++) {
+        if (i == 1) { tile.count = 1; tile.rows[0] = 1; }
+        if (i == 2) { tile.rows[0] = 0; tile.expert_id = 256; }
+        if (i == 3) { tile.expert_id = 0; tile.arena_slot = 0; }
+        if (i == 4) { tile.arena_slot = -1; tile.weights[0] = NAN; }
+        ASSERT_TRUE(prefill_run_routed_tiles(&mock_ctx, 0, data, 1, &tile, 1,
+                    &stub, &stub, &stub, data) == -1 && errno == EINVAL && data[0] == 7.0f,
+                    "bad routed tile rejected before dispatch or output write");
+    }
     npu_q4m_plan p;
     /* Undersized C buffer (old M5 bug: 49152 B instead of 792576 B) must be rejected */
     ASSERT_TRUE(npu_build_q4m_down_plan(&p, 0x10000, NPU_Q4M_DOWN_A_BYTES,
@@ -318,7 +332,11 @@ static int test_b1_negative_gguf(void) {
     uint64_t nb = 0;
     ASSERT_TRUE(gguf_tensor_nbytes(&q8, &nb) != 0, "unaligned Q8_0 dim0 rejected");
 
-    char path[] = "/tmp/qwen4-bad-gguf-XXXXXX";
+    const char *dir = getenv("QWEN4_RUN_DIR");
+    char path[PATH_MAX];
+    ASSERT_TRUE(dir && *dir, "use scripts/project-env.sh for offline fixtures");
+    int len = snprintf(path, sizeof(path), "%s/qwen4-bad-gguf-XXXXXX", dir);
+    ASSERT_TRUE(len > 0 && (size_t) len < sizeof(path), "bad GGUF fixture path");
     int fd = mkstemp(path);
     ASSERT_TRUE(fd >= 0, "mkstemp bad GGUF");
     uint8_t bad[24] = {0x42, 0x41, 0x44, 0x21};
@@ -419,6 +437,37 @@ static int test_b2_numerics(void) {
                 "Q8_0 -> Q4_K requant dot accuracy");
     ASSERT_TRUE(fabsf(rq_c2[0] - rq_ref[0]) < 0.75f && fabsf(rq_c2[1] - rq_ref[1]) < 0.75f,
                 "Q8_0 -> Q2_K requant dot accuracy");
+
+#if defined(__x86_64__)
+    /* Equal and opposite Q8_0 blocks cancel exactly when each scaled dot is
+     * rounded before addition. An FMA in the second block leaves a residual.
+     * Exercise single, paired, quad, packed and tail dispatches independently. */
+    {
+        uint8_t a[11][68], b[13][68];
+        float c[11 * 13];
+        const uint16_t scale = 0x3c01; /* binary16: 1 + 2^-10 */
+        for (size_t r = 0; r < 13; r++) {
+            for (size_t off = 0; off < 68; off += 34) {
+                memcpy(b[r] + off, &scale, sizeof(scale));
+                memset(b[r] + off + 2, off ? -127 : 127, 32);
+            }
+        }
+        for (size_t r = 0; r < 11; r++) {
+            memcpy(a[r], b[0], 34);
+            memcpy(a[r] + 34, b[0], 34);
+        }
+        const size_t cols[] = {1, 2, 4, 8, 13};
+        for (size_t m = 1; m <= 11; m++) {
+            for (size_t i = 0; i < sizeof(cols) / sizeof(cols[0]); i++) {
+                size_t n = cols[i];
+                memset(c, 0xff, sizeof(c));
+                ASSERT_TRUE(matmul_q8_0_prequant_cpu(a[0], b[0], c, m, n, 64) == 0, "Q8_0 cancellation");
+                for (size_t j = 0; j < m * n; j++)
+                    ASSERT_TRUE(c[j] == 0.0f, "Q8_0 must round each scaled block before summing");
+            }
+        }
+    }
+#endif
 
     /* Verify multi-row (M=11 = 8+3) fast-path Q2_K, Q4_K (both 8-col N=8 and 4-col N=12), Q8_0, and F32 */
     {
@@ -919,7 +968,7 @@ static int test_shards(const char *const *paths) {
 
         const int p_turn1[4] = {9419, 11, 1814, 0}; /* "Hello, world!" */
         const int p_turn2[6] = {9419, 11, 1814, 0, 220, 16}; /* extends shared 4-token prefix */
-        int gen_cold[6] = {0}, gen_warm1[6] = {0}, gen_warm2[6] = {0}, gen_turn2_cold[6] = {0};
+        int gen_cold[6] = {0}, gen_warm1[6] = {0}, gen_warm2[8] = {0}, gen_turn2_cold[8] = {0};
         qwen4_generate_result r1, r2, r3, r4;
 
         ASSERT_TRUE(qwen4_session_generate(&sess, p_turn1, 4, &gparams, gen_cold, 6, NULL, NULL, &r1) == 0,
@@ -936,15 +985,23 @@ static int test_shards(const char *const *paths) {
                     "warm prefix-cached generation matches cold token IDs bit-for-bit");
 
         /* Branching follow-up sharing first 4 tokens -> must restore checkpoint and match cold scratch run */
-        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn2, 6, &gparams, gen_warm2, 6, NULL, NULL, &r3) == 0,
+        gparams.max_tokens = 8;
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn2, 6, &gparams, gen_warm2, 8, NULL, NULL, &r3) == 0,
                     "session branched turn2");
         ASSERT_TRUE(r3.cached_tokens >= 3, "branched turn2 reused shared prefix checkpoint");
 
         gparams.use_prefix_cache = 0;
-        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn2, 6, &gparams, gen_turn2_cold, 6, NULL, NULL, &r4) == 0,
+        ASSERT_TRUE(qwen4_session_generate(&sess, p_turn2, 6, &gparams, gen_turn2_cold, 8, NULL, NULL, &r4) == 0,
                     "session uncached reference turn2");
         ASSERT_TRUE(memcmp(gen_warm2, gen_turn2_cold, sizeof(gen_warm2)) == 0,
                     "branched prefix-cached continuation matches uncached reference bit-for-bit");
+
+#if defined(__x86_64__)
+        /* The second Sigma golden detects drift even when warm and cold agree. */
+        const int turn2_ref[8] = {15, 16, 15, 16, 15, 16, 15, 16};
+        ASSERT_TRUE(memcmp(gen_turn2_cold, turn2_ref, sizeof(turn2_ref)) == 0,
+                    "Hello, world! 1: eight-token CIX greedy reference");
+#endif
 
         /* [vllm#75424] Dual/multi-offset in-pass export + non-destructive sibling branching:
          *   - Prompt A (80 tokens) exports BOTH 64-token match-unit fallback (`pos=64`) AND
@@ -1201,6 +1258,33 @@ static int test_e2_e3_ngram_and_adaptive(void) {
         ASSERT_TRUE(qwen4_detect_token_loop(wide_cycle, 600) == 1,
                     "3x 200-token paragraph/tool-call cycle triggers P<=384 loop detector");
 
+        /* A successful tool step must not create artificial DRY matches at the join. */
+        const int saved[] = {10, 20, 30, 40, 50, 90, 91, 92, 93};
+        gp.same_turn_tokens = saved;
+        gp.n_same_turn_tokens = sizeof(saved) / sizeof(saved[0]);
+        for (int i = 0; i < 128; i++) logits[i] = 4.0f;
+        qwen4_apply_sampling_penalties(logits, 128, NULL, 0, &gp);
+        ASSERT_TRUE(logits[50] == 0.25f && logits[90] == 4 && logits[93] == 4,
+                    "same-turn frequency penalties apply immediately but spare exits");
+        gp.penalty_last_n = 0;
+        for (int i = 0; i < 128; i++) logits[i] = 4.0f;
+        qwen4_apply_sampling_penalties(logits, 128, saved, 3, &gp);
+        ASSERT_TRUE(logits[40] == 4, "three-token tool prefix remains free");
+        qwen4_apply_sampling_penalties(logits, 128, saved, 4, &gp);
+        ASSERT_TRUE(fabsf(logits[50] - 3.2f) < 1e-5f, "four-token same-turn DRY threshold");
+        const int join[] = {30, 40, 50, 90, 91, 92, 93};
+        qwen4_apply_sampling_penalties(logits, 128, join, 7, &gp);
+        ASSERT_TRUE(logits[30] == 4, "no invented transition from prior step to current token");
+        int long_history[2100];
+        for (int i = 0; i < 2100; i++) long_history[i] = -1;
+        long_history[2000] = long_history[2098] = 60;
+        long_history[2001] = long_history[2099] = 61;
+        long_history[2002] = 62;
+        long_history[1999] = 7; /* Only the final two tokens match. */
+        gp.dry_penalty_last_n = 2048;
+        qwen4_apply_sampling_penalties(logits, 128, long_history, 2100, &gp);
+        ASSERT_TRUE(fabsf(logits[62] - 3.2f) < 1e-5f, "long replies retain normal DRY threshold");
+
         /* Cross-turn `prior_assistant_tokens` DRY: leaves `<40`-token `<function=edit>...` schema
          * wrapper untouched so JSON/XML parameter names never mutate, then heavily penalises
          * repeating `>=40`-token `oldText` bodies (or `>=34` tokens on `>=2` prior hits)! */
@@ -1411,6 +1495,11 @@ static int test_f1_agent_tools_sandbox(void) {
     char *bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
     ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
                 "bash timeout terminates process group cleanly");
+    free(bres_to);
+    b_to.command = "exec 1>&- 2>&-; sleep 3";
+    bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
+    ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
+                "closing stdout and stderr must not disable the timeout");
     free(bres_to);
 
     /* Clean up scratch directory */

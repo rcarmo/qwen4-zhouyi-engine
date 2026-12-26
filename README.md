@@ -14,9 +14,11 @@ No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime 
 
 ---
 
-## Headline Performance (Post-Model-Load, Intel Core i5-1340P + Iris Xe)
+The [matched Sigma service checks](docs/sigma-xe.md#matched-service-checks) cover uncached prefill, greedy decode, image replay and recovery after a client disconnect. See [CPU verification](docs/sigma-xe.md#cpu-verification) for the original CIX token sequences.
 
-| Workload (`RCO8` + `40.96 GB` `BF16` `--ple` + `MTP2`, `128K` ctx) | Initial Port (`C07a`) | Current `xe` Engine | Gain |
+## Historical measurements after model load (Intel Core i5-1340P + Iris Xe)
+
+| Workload (`RCO8` + `40.96 GB` `BF16` `--ple` + `MTP2`, `128K` ctx) | Initial Port (`C07a`) | Earlier `xe` runs | Gain |
 |---|---:|---:|---:|
 | **Target-only decode (`T = 1`, no speculation)** | `5.04 tok/s` (`198.4 ms`) | **`16.84 tok/s`** (`59.37 ms/tok`) | **`3.34×` faster** |
 | **Speculative C-code decode (`MTP2` + `N-Gram 6/127`)** | `3.86–4.27 tok/s` | **`22.31 tok/s`** (`44.83 ms/tok`) | **`5.2×` faster** |
@@ -31,8 +33,8 @@ No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime 
 ## Key Highlights
 
 - **High-Performance Server Defaults (`tools/engine_server.c`):** Out of the box, `engine_server` enables `--xe` (`ENABLE_XE=1`), `--compact-hc` (SmoothQuant `Q8_0` HC + fast SIMD/VNNI dispatch), `--reasoning-effort low`, Ranked Adaptive `6/127` N-Gram + auto-discovered `MTP2` (`draft_max = 2`) and `--mmproj` sidecars, dual plain + `--agent` zero-head startup KV/Vulkan pre-warming, append-only multi-turn KV/GDN prefix continuity (`0.34 s` post-tool follow-up TTFT) + same-turn/cross-turn assistant & tool-call DRY, and Web UI speed settings (`preEncodeConversation`, `backend_sampling`, `maxImageMPixels: 1`, and live `tok/s` telemetry).
-- **Cooperative Iris Xe + 12-Core (`4P + 8E`) Execution (`src/xe_backend.c`, `src/xe_moe.comp`, `src/xe_q8_0.comp`, `src/quant_simd.c`):** Persistent unified-RAM `HOST_CACHED` Vulkan arenas (`subgroupAdd` `Q2_K`/`Q4_K` MoE and `Q8_0` shaders), zero-copy `qwen4_xe_moe_coop_reduce_ex` (`46%` Iris Xe dense experts overlapped with 12-core `shared_expert` + `8`-column `q2k_mm_dual_vnni_fast`/`q4k_mm_dual_vnni_fast`), and `1.02 TFLOP/s` bit-exact `8×8` VNNI `Q8_0` (`q8_pack8x8_vnni`).
-- **`8`-Token / `2`-Token L1d Flash-GQA & Fused `(kh, kh+16)` WY GDN (`src/layers.c`):** `qsa_flash8_gqa_x86` (`<2K` causal) and `24.5 KiB` E-core-L1d-resident `qsa_flash2_sparse_gqa_x86` (`>=2K` block-sparse with zero-`memset` `4×4` pool indexer) cut causal/sparse `FP16` KV bandwidth up to `8×`, while `(kh, kh+16)` K-head-paired `conv1d -> WY` GDN (`BT = 64`, AVX2 `wy_decay_l_row_x86` + fused `gdn_rmsnorm128_sigmoid_x86`) eliminates `32 MiB` intermediate DRAM round-trips on `2 MiB` Copy-on-Write slabs.
+- **Cooperative Iris Xe + 12-Core (`4P + 8E`) Execution (`src/xe_backend.c`, `src/xe_moe.comp`, `src/xe_q8_0.comp`, `src/quant_simd.c`):** Persistent unified-RAM `HOST_CACHED` Vulkan arenas (`subgroupAdd` `Q2_K`/`Q4_K` MoE and `Q8_0` shaders), zero-copy `qwen4_xe_moe_coop_reduce_ex` (`46%` Iris Xe dense experts overlapped with 12-core `shared_expert` + `8`-column `q2k_mm_dual_vnni_fast`/`q4k_mm_dual_vnni_fast`), and `8×8` VNNI `Q8_0` with per-block rounding (`q8_pack8x8_vnni`).
+- **Attention and GDN (`src/layers.c`):** Dense prefill uses eight-query Flash-GQA. For the CIX checkpoint, sparse attention selects 512 four-token pools and includes the incomplete causal tail. The first sparse row is token 2,052. GDN pairs heads `(kh, kh+16)` for the convolution and WY update. See [Sigma measurements](docs/sigma-xe.md#sparse-attention-review).
 - **Zero-Copy Shared `151.5 MiB` `q2h_mx4_vnni` Head & Async `41 GB` `BF16` `--ple` (`src/quant.c`, `src/engine.c`, `src/speculative.c`):** Shares one `151.5 MiB` `2`-bit coarse + exact-`Q8_0` top-`384` rescored head across trunk and `blk.40` MTP (`head` `4.23 ms` @ `T=1`, `5.90 ms` @ `T=2`, `0 B` extra RAM), splits `blk.40` `eh_proj` (`-37.5%` FLOPs), and overlaps `QD = 12` parallel `--ple` NVMe reads behind `MADV_WILLNEED` (`18.6 GiB` cgroup RAM at `128K` ctx, `0 B` swap).
 - **Pure-C Vision (`--mmproj`) & Landlock `--agent` Sandbox (`src/vision.c`, `src/agent_tools.c`):** 27-layer ViT + `2×2` `qwen3vl_merger` + 3D Interleaved M-RoPE `[11, 11, 10]` (`2.63 s` warm for `1,200` patches -> `300` visual tokens) and built-in `bash`, `read`, `write`, `edit` tools confined by `O_NOFOLLOW` and Linux Landlock LSM (`abi = 11`).
 
@@ -47,7 +49,10 @@ Build outputs, caches, and scratch stay under `<workspace>/tmp/qwen4-zhouyi-engi
 ```bash
 BUILD_CONFIG=sigma-e2e bash ./scripts/project-env.sh make paths validate-paths
 BUILD_CONFIG=sigma-e2e bash ./scripts/project-env.sh make ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include \
-  all check-offline check-webui check-xe-fallback check-shards
+  all check-offline check-repair check-webui
+# On Sigma stop the service first. Never run two full models together.
+BUILD_CONFIG=sigma-e2e bash ./scripts/project-env.sh make -j1 ENABLE_XE=1 VULKAN_INCLUDE=/path/to/include \
+  check-xe-fallback check-shards
 ```
 
 See [the Sigma `xe` runbook](docs/sigma-xe.md) for SPIR-V shader verification (`scripts/build-xe-shader.sh check`), `hw-xe` / `hw-xe-moe` hardware checks, `RCO8` weight repair, and `QWEN4_XE_*` options.

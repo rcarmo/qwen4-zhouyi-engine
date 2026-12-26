@@ -201,7 +201,15 @@ static AVX2_ATTR void q8_prep_avx2(const uint8_t *aq, size_t row_bytes, size_t m
     }
 }
 
-/* Exact non-FMA IEEE accumulation matching scalar `(da * db) * (float)q`. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+/* Each scaled block rounds to FP32 before accumulation. GCC otherwise
+ * contracts even explicit add(mul(...)) intrinsics on FMA-capable targets.
+ * Apply the same rule to the separately defined 4x8 packed kernel below. */
 #define Q8_SINGLE_KERNEL(SUFFIX, ATTR) \
 static ATTR float q8_##SUFFIX(const uint8_t *a, const uint8_t *b, size_t nb) { \
     __m128 acc = _mm_setzero_ps(); \
@@ -702,6 +710,12 @@ static VNNI_ATTR void q8_pack8x4_vnni(const qwen4_q8_pack8_blk *ap, size_t n_m8,
         _mm_storeu_ps(c_col0 + (m0 + 7u) * ldc, _mm256_extractf128_ps(s3, 1));
     }
 }
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 static AVX2_ATTR inline __m256i q2k_scales_8(const uint8_t *ws) {
     uint64_t raw8 = (uint64_t)read32(ws) | ((uint64_t)read32(ws + 4) << 32);
@@ -2158,6 +2172,12 @@ static AVX2_ATTR void q8_pack4_avx2(const uint8_t *aq, size_t rb, size_t valid_m
     }
 }
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
 static VNNI_ATTR void q8_pack4x8_vnni(const qwen4_q8_pack4_blk *p, size_t valid_m,
                                       const uint8_t *w_cols, size_t rb, size_t nb,
                                       float *C, size_t ldc) {
@@ -2212,6 +2232,12 @@ static VNNI_ATTR void q8_pack4x8_vnni(const qwen4_q8_pack4_blk *p, size_t valid_
         dst[6] = r67[m]; dst[7] = r67[m + 4];
     }
 }
+
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT DEFAULT
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 static AVX2_ATTR inline __m128 hsum4_ps_128(__m256 a, __m256 b, __m256 c, __m256 d) {
     __m256 t0 = _mm256_hadd_ps(a, b);
@@ -2604,8 +2630,7 @@ static void select_kernels(void) {
 
 const qwen4_x86_kernels *qwen4_x86_get_kernels(void) {
     pthread_once(&once, select_kernels);
-    const char *chc = getenv("QWEN4_COMPACT_HC");
-    if (chc && (*chc == '1' || *chc == 'y' || *chc == 'Y' || *chc == 't' || *chc == 'T'))
+    if (qwen4_compact_hc_enabled())
         return chosen_fast;
     return chosen;
 }

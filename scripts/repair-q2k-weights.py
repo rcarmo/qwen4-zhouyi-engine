@@ -16,7 +16,10 @@ import argparse
 import concurrent.futures
 import hashlib
 import os
+import re
 import shutil
+import stat
+import tempfile
 import struct
 import sys
 import time
@@ -32,7 +35,6 @@ REMOTE_SHARDS = [
 
 GGML_T_Q2_K = 10
 GGML_T_Q4_K = 12
-Q2K_EXP_BYTES = 256 * 512 * (2048 // 256) * 84   # 88,080,384
 Q4K_EXP_BYTES = 256 * 512 * (2048 // 256) * 144  # 150,994,944
 
 PRESETS = {
@@ -77,6 +79,8 @@ def parse_gguf_header_bytes(buf: bytes):
             pos += n
         elif vt == 9:
             at, al = r("<IQ")
+            if al > len(buf) - pos:
+                raise EOFError("array truncated")
             for _ in range(al):
                 skip_val(at)
         else:
@@ -95,11 +99,17 @@ def parse_gguf_header_bytes(buf: bytes):
         else:
             skip_val(vt)
 
+    if pos > len(buf):
+        raise EOFError("metadata truncated")
+    if alignment < 1 or alignment > 65536 or alignment & (alignment - 1):
+        raise ValueError(f"unsupported alignment {alignment}")
     kv_end = pos
     tensors = []
     for _ in range(n_tensors):
         name = rstr()
         (ndim,) = r("<I")
+        if not 1 <= ndim <= 4:
+            raise ValueError(f"invalid dimensions for {name}")
         dims = [r("<Q")[0] for _ in range(ndim)]
         tt, rel_off = r("<IQ")
         tensors.append({
@@ -125,14 +135,18 @@ def read_local_gguf_header(path: Path):
         buf = f.read(16 * 1024 * 1024)
     hdr = parse_gguf_header_bytes(buf)
     file_size = path.stat().st_size
-    for i, t in enumerate(hdr["tensors"]):
+    ordered = sorted(hdr["tensors"], key=lambda t: t["rel_off"])
+    for i, t in enumerate(ordered):
         abs_off = hdr["data_offset"] + t["rel_off"]
         t["abs_off"] = abs_off
         if i + 1 < len(hdr["tensors"]):
-            next_off = hdr["data_offset"] + hdr["tensors"][i + 1]["rel_off"]
+            next_off = hdr["data_offset"] + ordered[i + 1]["rel_off"]
             t["max_span"] = next_off - abs_off
         else:
             t["max_span"] = file_size - abs_off
+        if (t["rel_off"] % hdr["alignment"] or abs_off + t["max_span"] > file_size or
+                tensor_nbytes(t["dims"], t["type"]) > t["max_span"]):
+            raise ValueError(f"invalid tensor span: {t['name']}")
     return hdr
 
 
@@ -153,6 +167,9 @@ def ggml_row_bytes(tt: int, k: int) -> int:
 
 
 def tensor_nbytes(dims, tt: int) -> int:
+    block = {8: 32, 10: 256, 12: 256, 20: 32}.get(tt, 1)
+    if not dims or min(dims) <= 0 or dims[0] % block:
+        raise ValueError(f"invalid shape {dims} for type {tt}")
     rows = 1
     for d in dims[1:]:
         rows *= d
@@ -171,9 +188,14 @@ def fetch_range(url: str, start: int, length: int, retries: int = 5) -> bytes:
                 },
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
-                data = resp.read()
+                span = resp.headers.get("Content-Range", "")
+                match = re.fullmatch(rf"bytes {start}-{end}/(\d+|\*)", span)
+                if (resp.status != 206 or not match or
+                        (match[1] != "*" and int(match[1]) <= end)):
+                    raise IOError(f"unexpected HTTP range: {resp.status} {span}")
+                data = resp.read(length + 1)
             if len(data) != length:
-                raise IOError(f"short read {len(data)} != {length}")
+                raise IOError(f"wrong response size {len(data)} != {length}")
             return data
         except Exception:
             if attempt + 1 == retries:
@@ -183,17 +205,28 @@ def fetch_range(url: str, start: int, length: int, retries: int = 5) -> bytes:
 
 
 def download_tensor_cached(url: str, abs_off: int, nbytes: int, dst: Path) -> Path:
+    tmp = dst.with_suffix(".part")
+    for path in (dst, tmp):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"unsafe cache file: {path}")
     if dst.exists() and dst.stat().st_size == nbytes:
         return dst
-    tmp = dst.with_suffix(".part")
-    cur = tmp.stat().st_size if tmp.exists() else 0
+    if tmp.exists() and tmp.stat().st_size > nbytes:
+        tmp.unlink()
     chunk = 16 * 1024 * 1024
-    with tmp.open("ab" if cur > 0 else "wb") as f:
+    with tmp.open("ab") as f:
+        cur = f.tell()
         while cur < nbytes:
             take = min(chunk, nbytes - cur)
             buf = fetch_range(url, abs_off + cur, take)
             f.write(buf)
             cur += take
+    if tmp.stat().st_size != nbytes:
+        raise IOError(f"wrong cache size: {tmp}")
     tmp.replace(dst)
     return dst
 
@@ -237,6 +270,13 @@ def main():
 
     layers = PRESETS[args.preset]
     prefix = args.prefix or f"Qwen4-35B-A3B-Q2_K-{args.preset.upper()}"
+    if Path(prefix).name != prefix or "\n" in prefix or "\r" in prefix:
+        ap.error("--prefix must be a filename, not a path")
+    args.src_dir = args.src_dir.resolve()
+    args.dst_dir = args.dst_dir.resolve()
+    args.cache_dir = args.cache_dir.resolve()
+    if len({args.src_dir, args.dst_dir, args.cache_dir}) != 3:
+        ap.error("use separate source, destination and cache directories")
     target_names = {
         f"blk.{b}.{kind}.weight"
         for b in layers
@@ -254,6 +294,21 @@ def main():
     args.cache_dir.mkdir(parents=True, exist_ok=True)
     args.dst_dir.mkdir(parents=True, exist_ok=True)
 
+    # Stage all shards before publishing any file. Replace directory entries
+    # rather than opening existing files (possibly links to a source shard).
+    final = args.dst_dir
+    run = Path(os.environ.get("QWEN4_RUN_DIR", final))
+    if run.stat().st_dev != final.stat().st_dev:
+        ap.error("staging and destination directories must share a filesystem")
+    with tempfile.TemporaryDirectory(dir=run, prefix="repair-") as stage:
+        args.dst_dir = Path(stage)
+        build(args, layers, prefix, target_names, src_shards)
+        for path in sorted(args.dst_dir.iterdir(), key=lambda p: p.name == "SHA256SUMS"):
+            path.replace(final / path.name)
+    print("DONE.", flush=True)
+
+
+def build(args, layers, prefix, target_names, src_shards):
     print(f"[1/4] Indexing remote ggml-org Q4_K_M headers ({HF_COMMIT[:8]})...", flush=True)
     remote_map = {}
     for url in REMOTE_SHARDS:
@@ -261,7 +316,7 @@ def main():
         rh = parse_gguf_header_bytes(hbuf)
         for t in rh["tensors"]:
             if t["name"] in target_names:
-                if t["type"] != GGML_T_Q4_K or t["dims"] != [2048, 512, 256]:
+                if t["name"] in remote_map or t["type"] != GGML_T_Q4_K or t["dims"] != [2048, 512, 256]:
                     sys.exit(f"unexpected remote tensor spec for {t['name']}: {t}")
                 remote_map[t["name"]] = (url, rh["data_offset"] + t["rel_off"], Q4K_EXP_BYTES)
 
@@ -308,7 +363,7 @@ def main():
             name = t["name"]
             dims = t["dims"]
             if name in target_names:
-                if t["type"] != GGML_T_Q2_K or tensor_nbytes(dims, t["type"]) != Q2K_EXP_BYTES:
+                if name in upgraded_done or t["type"] != GGML_T_Q2_K or dims != [2048, 512, 256]:
                     sys.exit(f"unexpected local source tensor {name}: {t}")
                 new_type = GGML_T_Q4_K
                 nbytes = Q4K_EXP_BYTES
@@ -371,7 +426,6 @@ def main():
         f"Generator: scripts/repair-q2k-weights.py\n",
         encoding="utf-8",
     )
-    print("DONE.", flush=True)
 
 
 if __name__ == "__main__":

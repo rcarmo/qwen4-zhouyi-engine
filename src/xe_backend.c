@@ -17,7 +17,7 @@
 #include <vulkan/vulkan.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
-#define XE_HOST_AVX2 __attribute__((target("avx2,f16c")))
+#define XE_HOST_AVX2 __attribute__((target("avx2")))
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -945,7 +945,7 @@ static inline uint16_t xe_f32_to_f16_bits(float f) {
 }
 
 #if defined(__x86_64__)
-static XE_HOST_AVX2 inline void xe_quant_pack_row_avx2(const float *src, uint32_t *dst, size_t npairs) {
+static __attribute__((target("avx2,f16c"))) inline void xe_quant_pack_row_avx2(const float *src, uint32_t *dst, size_t npairs) {
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
     const __m256 half_pred = _mm256_castsi256_ps(_mm256_set1_epi32(0x3effffff));
     for (size_t p = 0; p < npairs; p++) {
@@ -1031,7 +1031,7 @@ static XE_HOST_AVX2 inline int xe_moe_reduce8_avx2(float *y, const float *result
     return _mm256_testz_si256(bad, bad) ? 0 : 1;
 }
 
-static XE_HOST_AVX2 inline int xe_moe_reduce8_split_avx2(float *y, const float *gpu_res, size_t gpu_count,
+static __attribute__((target("avx2,fma"))) inline int xe_moe_reduce8_split_avx2(float *y, const float *gpu_res, size_t gpu_count,
                                                          const float *cpu_parts, const size_t *idx8,
                                                          const float *mix8) {
     const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
