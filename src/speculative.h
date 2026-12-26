@@ -184,6 +184,8 @@ typedef struct {
     int      starts_in_think;   /* 1 when prompt ends inside an open <think> block */
     const int *prior_assistant_tokens;   /* optional rolling tail of prior assistant body/tool tokens */
     size_t     n_prior_assistant_tokens; /* >0 enables cross-turn assistant/tool-call DRY & n-gram guard */
+    const int *same_turn_tokens;         /* assistant prose + succeeded tool calls already emitted in THIS user turn */
+    size_t     n_same_turn_tokens;       /* penalised with allowed=4 DRY + repeat/freq/presence + n-gram block! */
     uint64_t seed;
 
     int      enable_ngram;      /* 1: try ranked/adaptive n-gram drafter first */
