@@ -2,6 +2,8 @@
 
 This directory archives the bounded Iris Xe MoE kernel tuning campaigns (`C17`–`C20`, `C23`–`C24`, `C28`, `C32`, `C36`, `C40`) and the end-to-end CPU and `--xe` agentic inference benchmarks (`C07a`, `C27`–`C40`) on Sigma (Intel Core i5-1340P, 4 P-cores `0,2,4,6` + 8 Gracemont E-cores `8..15`, Iris Xe RPL-P `8086:a7a0`, Mesa 26.2.7 / `i915`).
 
+[C116: 12-core RCO8 MoE dispatch](c116/README.md) compares 64 and 128 as the minimum row count for Xe.
+
 ## Isolated 128-row MoE block progression
 
 | Round | Retained / tested change | Xe at 128 rows | Matched CPU |

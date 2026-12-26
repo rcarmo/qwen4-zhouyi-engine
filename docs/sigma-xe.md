@@ -51,7 +51,9 @@ Switching the image from red to blue and back recomputed 101 tokens each time an
 
 ### MoE dispatch threshold
 
-The next candidate is `QWEN4_XE_MOE_MIN_ROWS`. On the original CIX shards with four OpenMP threads, Xe beat CPU in all 12 paired MoE checks at 32 and 64 rows across blocks 0 and 36. At 64 rows, median CPU and Xe times were 23.00 and 20.46 ms for block 0, and 21.05 and 14.81 ms for block 36. At 16 rows, Xe lost all three pairs on block 0. The fixture uses token embeddings and runs the shared expert on CPU. Test 64 against the current 128-row threshold on the 12-core RCO8 service before changing the default.
+Keep `QWEN4_XE_MOE_MIN_ROWS` at 128. The earlier four-thread result on two CIX blocks did not hold consistently across 40 RCO8 blocks on 12 threads. At 64 rows, the lower threshold took 22.2% longer in alternating pairs and 3.9% less time after warm-up (median paired ratios).
+
+The next candidate is 96. At that size the engine starts sharing routed experts between CPU and Xe. This path won all 120 warmed pairs at 96, 112 and 127 rows. See the [C116 measurements and reproduction steps](benchmarks/sigma-xe/c116/README.md). Compare 96 with 128 on uncached service requests before changing the default. Check actual evaluated token counts and greedy output, with 95 and 128 as controls.
 
 ### Rollback on Sigma
 
