@@ -1171,6 +1171,9 @@ static int test_e2_e3_ngram_and_adaptive(void) {
                     (int64_t) rw * (int64_t) rh <= 524288LL &&
                     (int64_t) rw * (int64_t) rh >= 65536LL,
                     "smart_resize aligns 1920x1080 to 32-pixel spatial-merge grid within pixel cap");
+        qwen4_vision_smart_resize(1, 16384, 32, 65536, 524288, &rw, &rh);
+        ASSERT_TRUE(rw >= 32 && rh >= 32 && (int64_t)rw * rh <= 524288,
+                    "minimum grid width must not exceed the vision pixel budget");
         qwen4_attention_state *ast = (qwen4_attention_state *) qwen4_attention_state_create(128);
         ASSERT_TRUE(ast != NULL, "create 128-slot attention state for IMRoPE check");
         ASSERT_TRUE(qwen4_attention_set_mrope_span(ast, 5, 4, 3) == 0, "set 4x3 IMRoPE span at kv=5");
@@ -1249,8 +1252,8 @@ static int test_e2_e3_ngram_and_adaptive(void) {
         memcpy(churn_seq + 22, anchor, sizeof(anchor));
         memcpy(churn_seq + 47, anchor, sizeof(anchor));
         memcpy(churn_seq + 72, anchor, sizeof(anchor));
-        ASSERT_TRUE(qwen4_detect_token_loop(churn_seq, 80) == 1,
-                    "4x non-contiguous 8-gram tool-intention churn triggers <think> circuit-breaker");
+        ASSERT_TRUE(qwen4_detect_token_loop(churn_seq, 80) == 0,
+                    "four headings with distinct content must not end reasoning");
 
         int wide_cycle[600];
         for (int r = 0; r < 3; r++)
@@ -1464,19 +1467,27 @@ static int test_f1_agent_tools_sandbox(void) {
         .command = "cat <<'EOF' > hello_sh.txt 2>/dev/null\nsandboxed-ok\nEOF\ncat hello_sh.txt",
         .timeout_sec = 10,
     };
-    char *bres_ok = qwen4_agent_exec_bash(&sb, &b_ok, stream_accum_cb, NULL, &streamed, NULL);
-    ASSERT_TRUE(bres_ok && strstr(bres_ok, "sandboxed-ok") && streamed >= 12u,
-                "bash allows in-sandbox writes, here-docs ($TMPDIR), /dev/null, and streaming");
-    free(bres_ok);
+    qwen4_agent_sandbox unavailable = sb;
+    unavailable.landlock_abi = 2;
+    char *blocked = qwen4_agent_exec_bash(&unavailable, &b_ok, NULL, NULL, NULL, NULL);
+    ASSERT_TRUE(blocked && strstr(blocked, "requires Landlock"), "refuse shell without truncate isolation");
+    free(blocked);
+    if (sb.landlock_abi >= 3) {
+        char *bres_ok = qwen4_agent_exec_bash(&sb, &b_ok, stream_accum_cb, NULL, &streamed, NULL);
+        ASSERT_TRUE(bres_ok && strstr(bres_ok, "sandboxed-ok") && streamed >= 12u,
+                    "bash allows in-sandbox writes, here-docs ($TMPDIR), /dev/null, and streaming");
+        free(bres_ok);
 
-    if (sb.landlock_abi > 0) {
-        char cmd_escape[PATH_MAX + 128];
-        snprintf(cmd_escape, sizeof(cmd_escape), "echo PWNED > '%s'", outside_file);
-        qwen4_agent_call b_esc = { .command = cmd_escape, .timeout_sec = 10 };
-        char *bres_esc = qwen4_agent_exec_bash(&sb, &b_esc, NULL, NULL, NULL, NULL);
-        ASSERT_TRUE(bres_esc && strstr(bres_esc, "Command exited with code"),
-                    "Landlock kernel-blocks bash redirection outside sandbox");
-        free(bres_esc);
+        {
+            char cmd_escape[PATH_MAX + 128];
+            snprintf(cmd_escape, sizeof(cmd_escape), "echo PWNED > '%s'", outside_file);
+            qwen4_agent_call b_esc = { .command = cmd_escape, .timeout_sec = 10 };
+            char *bres_esc = qwen4_agent_exec_bash(&sb, &b_esc, NULL, NULL, NULL, NULL);
+            ASSERT_TRUE(bres_esc && strstr(bres_esc, "Command exited with code"),
+                        "Landlock kernel-blocks bash redirection outside sandbox");
+            free(bres_esc);
+        }
+
     }
 
     /* Verify outside_file is still 100% intact ("DO_NOT_TOUCH\n") */
@@ -1491,16 +1502,18 @@ static int test_f1_agent_tools_sandbox(void) {
     }
 
     /* 6. Bash timeout kills runaway process group cleanly */
-    qwen4_agent_call b_to = { .command = "sleep 15", .timeout_sec = 1 };
-    char *bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
-    ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
-                "bash timeout terminates process group cleanly");
-    free(bres_to);
-    b_to.command = "exec 1>&- 2>&-; sleep 3";
-    bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
-    ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
-                "closing stdout and stderr must not disable the timeout");
-    free(bres_to);
+    if (sb.landlock_abi >= 3) {
+        qwen4_agent_call b_to = { .command = "sleep 15", .timeout_sec = 1 };
+        char *bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
+        ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
+                    "bash timeout terminates process group cleanly");
+        free(bres_to);
+        b_to.command = "exec 1>&- 2>&-; sleep 3";
+        bres_to = qwen4_agent_exec_bash(&sb, &b_to, NULL, NULL, NULL, NULL);
+        ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
+                    "closing stdout and stderr must not disable the timeout");
+        free(bres_to);
+    }
 
     /* Clean up scratch directory */
     char rm_cmd[PATH_MAX + 32];
