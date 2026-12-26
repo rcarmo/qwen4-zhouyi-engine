@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B Repetition Loops: Root Causes, Sampling Controls and Weight Repair
 
-`qwen4-zhouyi-engine` eliminates `<think>` and prose repetition loops on `Qwen4-35B-A3B-Q2_K` through two orthogonal fixes: portable C11 sampling controls (`src/speculative.{h,c}`, `tools/engine_server.c`, `tools/engine_main.c`) and targeted GGUF weight repair (`--ple` external `BF16`/`Q8_0` n-gram table override plus `scripts/repair-q2k-weights.py` upgrading the eight highest-sensitivity MoE layers from `Q2_K` to `Q4_K`).
+`qwen4-zhouyi-engine` mitigates `<think>` and prose repetition loops on `Qwen4-35B-A3B-Q2_K` through two orthogonal fixes: portable C11 sampling controls (`src/speculative.{h,c}`, `tools/engine_server.c`, `tools/engine_main.c`) and targeted GGUF weight repair (`--ple` external `BF16`/`Q8_0` n-gram table override plus `scripts/repair-q2k-weights.py` upgrading the eight highest-sensitivity MoE layers from `Q2_K` to `Q4_K`).
 
 ## Three-layer cause of repetition on `Qwen4-35B-A3B-Q2_K`
 
@@ -93,12 +93,7 @@ with default `dry_multiplier` $m_{\text{dry}} = 0.8$ and `dry_base` $b = 1.75$. 
 
 ### Automatic `<think>` loop circuit-breaker (`qwen4_detect_token_loop`)
 
-While `in_think == 1` and `think_loop_break == 1` (enabled by default on `engine_server` chat requests; configurable per request via `"think_loop_break"` or globally via `--no-think-loop-break`), `qwen4_detect_token_loop()` inspects the active `<think>` token span after each committed token and triggers on either condition:
-
-- **Exact periodic tail:** Three consecutive identical periods of length $P \in [8, 96]$ at the tail of `<think>`, or four consecutive periods of length $P \in [2, 7]$ spanning at least `24` tokens.
-- **Paraphrase / intention-anchor churn:** The trailing 8-gram of `<think>` occurs at least four non-overlapping times within the last `256` `<think>` tokens (catching `QwenLM/Qwen4#23` tool-intention churn where intervening filler words vary).
-
-When triggered, the session sets `forced_end_think = 1`, disables drafting for one step (`max_draft = 0`), increments `res.think_loop_breaks`, and emits `think_end_id` (`248069`) on the next step so generation proceeds directly to `<tool_call>` or the final response.
+The current [loop detector](prefix-caching-and-speculation.md#chat-loop-detection-and-token-limits) checks exact cycles and ordered near-repeats rather than counting isolated eight-token anchors. The older anchor test could mistake repeated headings for a reasoning loop. A detected reasoning loop forces `</think>` and lets the model answer. Neither reasoning nor the whole reply has a default token quota.
 
 ---
 
