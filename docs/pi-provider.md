@@ -162,7 +162,7 @@ This exposes the Web UI at `http://192.168.1.70:9932/` (`http://sigma.local:9932
 
 1. **Exact Tool-Call Token-ID Replay (`REPLY_CACHE_SLOTS = 64`):**
    - OpenAI clients trim whitespace-only assistant `content` to `null` and `JSON.stringify()` tool arguments on replay, which would normally alter 1–3 BPE tokens around `<tool_call>` and miss the recurrent GDN output checkpoint.
-   - `engine_server` tags every tool-call response with a deterministic ID (`call_chatcmpl-<seq>_0`) and caches the exact generated token IDs, so subsequent `role: "tool"` turns hit **99.2–99.5% of the prompt (`eval = 14–23` new tokens in `0.65–1.16 s` at `3,000` context)**.
+   - Treat `call_chatcmpl-<seq>-<start_ns_hex>_<index>` as an opaque ID. The server checks the assistant text, retained reasoning and every tool ID, function name and argument string before replaying generated tokens. If any field differs, it encodes the supplied history instead. Preserve the original argument string to avoid a miss caused by reformatting JSON.
 2. **Reasoning-Aware Tool-Loop Pinning (`preserve_thinking: false`):**
    - Within an active tool loop (`read` $\to$ `edit` $\to$ `bash` $\to$ final answer), `<think>` blocks stay intact and resume from each tool-call output state (`12.3–13.8 tok/s` decode).
    - When the next user message arrives (`pi -c`), prior `<think>` blocks are dropped and the session resumes directly from the pinned tool-loop base checkpoint (`91.8%+` cached tokens).

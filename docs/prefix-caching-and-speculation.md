@@ -32,6 +32,18 @@ Adapted from [`vllm-project/vllm#75424`](https://github.com/vllm-project/vllm/pu
 
 ---
 
+## Cross-turn reuse on Sigma
+
+The server has one live history and 24 checkpoint slots. A 1,024-token Xe chunk can export four 256-token boundaries in one pass. Each offset reserves a separate slot until the pass publishes its state. The eviction policy skips reservations, even in a full pool. A common token prefix alone cannot restore the GDN recurrence. An edit before the oldest matching checkpoint can still require a full prefill.
+
+The Web UI sends `n_predict: 0` to prefill a completed conversation. After a chat reply, a matching probe can extend the live prefix or report an existing hit. A probe that changes the prefix or visual identity receives HTTP 409 (`cache_conflict`). The UI skips the probe. An explicit `max_tokens: 0` request or normal generation can still change branches.
+
+If a client disconnects during a chunk, the engine discards unfinished snapshots and restores QSA, GDN and PLE state at the last completed boundary. MTP advances only after the trunk completes the chunk. A late write failure on the old stream cannot cancel the next request.
+
+Run `bash scripts/project-env.sh make check-offline` for the saturation, cancelled append, tool replay and probe tests. For a live check, compare `timings.cache_n` (reused) with `timings.prompt_n` (evaluated). `/slots` reports completed state, not the next request's prefix match. A restart loses the in-memory cache.
+
+---
+
 ## 3. Reasoning-Aware Eviction & Tool-Loop Lineage (`vllm#75697`)
 
 Adapted from [`vllm-project/vllm#75697`](https://github.com/vllm-project/vllm/pull/75697):
