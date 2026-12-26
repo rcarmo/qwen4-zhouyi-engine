@@ -4589,7 +4589,12 @@ int main(int argc, char **argv) {
             agent_enabled = 1;
         }
     }
-    int use_npu = 0, cpu_only = 0;
+    int cpu_only = 0;
+#if defined(QWEN4_REAL_AIPU_UAPI)
+    int use_npu = (!getenv("QWEN4_NO_NPU") && access("/dev/aipu", R_OK | W_OK) == 0) ? 1 : 0;
+#else
+    int use_npu = 0;
+#endif
 #if defined(QWEN4_HAVE_XE)
     int use_xe = getenv("QWEN4_NO_XE") ? 0 : 1;
 #else

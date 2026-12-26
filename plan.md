@@ -213,6 +213,17 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - [x] **H19 — Tool-loop history and prefix reuse.** The server keeps reasoning by default (`preserve_thinking = 1`, `excludeReasoningFromContext: false`). The measured post-tool follow-up took 0.34 s to first token rather than 17.5 s after a history rewrite. Successful tool steps use the stricter four-token DRY threshold. Failed retries use 40 tokens, or 34 after repeated matches.
 - [x] **H20 — Fused HC and GDN, guarded PLE reclaim.** `d904e9a` fused RMSNorm, SmoothQuant and Q8 quantisation in HC, vectorised GDN and gated PLE reclaim on `MemAvailable < 4.5 GiB`. The reported 4.76 s sparse-attention saving was incorrect. The 4.7K HTTP rate fell from 113.68 to 104.46 tok/s on different prompts. The CIX pool layout never enabled Flash2.
 
+### I. Unified Multi-Chipset Source Tree, `xe` -> `main` Integration & CIX P1 SVE2/NPU Upgrade
+
+- [x] **I1 — Mirror `gitea/xe` (`ff0842a`) to GitHub (`origin/xe`) & Fast-Forward Merge into `main` (`26 Dec 2026`).**
+  - Mirrored all 52 `gitea/xe` commits (`1c73523..ff0842a`) to `origin/xe` on GitHub and fast-forwarded `main` to `ff0842a`, integrating all portable anti-loop sampling (`repeat`/`frequency`/`presence` penalties, exponential `DRY`, dual EOS `[248046, 248044]`, `<think>` & changing-paragraph loop guards, reasoning budgets), cross-turn checkpoint aliasing & cancelled-prefill rollback (`check_prefix`), sparse QSA pool bounds (`check_qsa`), `-9.1 GiB` demand-paged `128K` KV caches, shared `151.5 MiB` `output_q2h` head, pure-C `--mmproj` vision, Landlock `--agent` server tools, and Web UI speed + light/dark Tensor Q-Core SVG enhancements.
+- [x] **I2 — Per-Chipset Directory Refactoring (`src/`, `src/cix/`, `src/xe/`) & Multi-Host Build Wrapper (`scripts/project-env.sh`, `Makefile`).**
+  - Refactored chipset-specific backends into `src/cix/` (`zhouyi.*`, `zhouyi_tec.*`, `npu_prefill.*`, `quant_sve.c`) and `src/xe/` (`xe_backend.*`, `xe_moe.comp*`, `xe_q8_0.comp*`, `quant_simd.*`), renamed portable polymorphic dequant/dispatch `src/quant_x86.c` -> `src/quant_generic.c`, updated `Makefile` + `scripts/build-xe-shader.sh`, and made `scripts/project-env.sh` respect both Piclaw workspaces (`<workspace>/tmp/qwen4-zhouyi-engine`) and standard Linux hosts (`/tmp/{llama-cpp,qwen4-zhouyi-engine}`, never creating `tmp/` inside the source checkout).
+- [x] **I3 — CIX P1 Cortex-A720 SVE2/NEON Parity & Throughput Acceleration + Live Service Redeploy (`src/layers.c`, `src/quant.c`, `src/quant_generic.c`, `tools/engine_server.c`).**
+  - Restored `0`-ULP `2`-way `wy_gemm_4x4_neon` (`KK`/`KQ` + single-pass `P_mat`/`U_mat`) and SVE `gdn_scale_dot_cow_128`/`gdn_mad_dot_128` interior-snapshot GDN parity, added SVE2 single-team fused `matmul_multi_q8_0_prequant_cpu`, `matmul_dual_{q2k,q4k}_q8k_prequant`, `matmul_q8k_any_indexed` (`Q4_K`), zero-heap single-team `T = 1..4` SVE2 `hc_mix`, and shared fallback `hc_mix` scratch (`-7.1 GiB` at `T = 1344`), plus automatic `/dev/aipu` `--npu` detection in `engine_server`.
+  - Verified on CIX P1: `make validate-paths all check-offline check-repair check-webui`, ASan+UBSan `make check-offline`, **`make check-shards` (`100%` bit-exact 882-tensor + greedy + `vllm#75424` + `vllm#75697`)**, `make hw-m1` (`M1 PASS`), and `make hw-prefill` (`6.12 ms` warm vs `101.55 ms` CPU, `aipu_refcnt = 0`).
+  - Measured new CIX P1 performance highs: **`13.49 tok/s` (`74.14 ms/tok`)** target-only `T = 1` (**`+76.1%`** vs `llama.cpp`), **`83.2 ms`** cached TTFT, **`16.97–16.98 tok/s`** `MTP2` C-code decode (`23/23` = `100%` MTP accept on `ABS(x)`), **`43.90 tok/s`** cold `1,834`-token `--npu` `MTP2 + N-Gram` prefill, and **`1.9 GiB`** active `128K`-ctx service RSS (`42.4 GiB` `MemAvailable`) on redeployed `qwen4-zhouyi-engine.service` (`:9932`).
+
 ---
 
 ## Prior-Feature Reuse & Architecture Decisions Checklist
@@ -246,23 +257,28 @@ Pinned `q4m` 24x512x2048x4 kernel assets in `assets/q4m_24x512x2048/SHA256SUMS`:
 97cb9275a80779730e314dc706efdc7c492d3e36ac6136769e1e8739594046a2  tcbs_reference.bin
 ```
 
-Engine source & vendored Llama Web UI SHA-256s (22 Dec 2026):
+Engine source & vendored Llama Web UI SHA-256s (26 Dec 2026):
 ```text
-da5b4f2e0161756b4e988eb681ee0bac3a6bd0a85fa56d24d7dcad44f3949fab  src/hw_caps.h
-5d83fae24bafcab8ea2337ac37af38cff4cbe730dd1331a38e7d81eb2167fa5a  src/zhouyi.c
-179eef9824d78f8f293b1b08de45627dea4408d8ea1a29d3386255ae02af9687  src/zhouyi_tec.c
-dc1e0e4dd6ac7d5f9d97e3ce52cfad9aa18f22a52d7d4def7c1bfb8410b91870  src/npu_prefill.c
-1d2cd09b6288efda921f286012004d81bb79553b1666b17a8c011d202a1f88a6  src/gguf.c
-0fc65b3d75f316caf6edb01610ad0641894a44b1c5a93c98ac557c497e2cdddb  src/quant.c
-10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/quant_sve.c
-516193ff973362ddf56d7f990e5d20ac55decf9fe16a686346ef00b4502f02ab  src/tokenizer.c
-3408cc75ea67a06c0a5ef4a07437f02676912a6b12db60ef73e96c2a2a7e503d  src/layers.c
-4f2c59b9601f116a0a850b28317b21ac325cd22a902df8236a0206378eb27cea  src/engine.c
-1ba678682a9a0098f9681af09eea3431beb6c121d85f434850d24fb77a987ad9  src/speculative.c
-b9fea4c3ab293f81bf8e91d25f1d9f6e159197ee5b491e86a1a833331e383410  tools/engine_main.c
-792ccadc07957238cad35f5a5950af2f848703b66490aa7433ec1e0d6e865c5f  tools/engine_server.c
-b6a4f2665f5057f762e5dfefb33783b467819160f7a050bdb7a323e424b35fc5  tools/check_cpu.c
-5ae5981bac04abdc368e5731f17c2b5ddad1aa700a0cdcf87b04ad8e7897f88f  tools/m2_replay.c
+7e8dbf0742f96a54cbf6d23e1bdbb44b0182d71b7f7350175a13fa7e9dffc1e1  src/hw_caps.h
+2e50a9d2702a9081982d3035eb9c96b037f11cfe80120b240606d8a53fe0f8e9  src/gguf.c
+5d85ae0ed572a998be977d6d5c9114ab173297e0fb259dfb2a58e9fe1763d677  src/quant.c
+4f613d79135760cd553664465f5fddb94ec7e0c2499e0f2afbfd87bd72efdd38  src/quant_generic.c
+28f2572c23d35edce8baa15876a632e6d3dfa652a0a1590d7677491722f638ae  src/tokenizer.c
+5c0cb44ca622d47b79a102fa3bc5e1d692be5e01c97c8fa1d04c3feea3adf15e  src/layers.c
+d614e9fdee47c935891b1b2f89583c3ec410fc34d30fc325e6d99079c5d150ec  src/engine.c
+758c8225098dc77621f1e489f8dfb293f0458ce7f802abaac4aa280462433a29  src/speculative.c
+84e0b8527468533fb590cad5e5fc6d7ff12ced17c839795fb4cdbef71d15adef  src/vision.c
+8a3f35b80558ebeca0567a6481865d0709fad8dc67aadbbbe25dda6d51af832d  src/agent_tools.c
+3d3e2ed186118390dff6ca16a6bd11c91ab4e2c0943ab5d32e5229d7d507f2d1  src/cix/zhouyi.c
+179eef9824d78f8f293b1b08de45627dea4408d8ea1a29d3386255ae02af9687  src/cix/zhouyi_tec.c
+403ff122a744dbd96508451e0a281afa3bb81445aa92deb0b1b6c6d3c7550cd5  src/cix/npu_prefill.c
+10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/cix/quant_sve.c
+b894d141db7a2b049fe1abc7dfe500c70123c8b6dd2cad1086f8804c4bd3e170  src/xe/xe_backend.c
+abf915721bd1bb1dbbc3427fc8ccea550163a254a116ac1330d341b2b6ee9b95  src/xe/quant_simd.c
+2374941bffe24fd26586bf09d35d77ea9315293cf280835b8d5fd82c96e3900b  tools/engine_main.c
+a3be6bd39f6eaeb7d26138a243dd413bf9d82c3cb68240852769c941423bc2b3  tools/engine_server.c
+f34c240fc419042c357e1607681bdf2fc8a4e43fd647b80269f73893e2a2fc64  tools/check_cpu.c
+2e1c165c5cdcaf6b126fbc8ef26481c7a314ed61c59b34f749ccff712688bdcb  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
 d241c307c10b742605ed4f7e9e0cb3b1a133b74e41a951c8fde4586e138a94f4  webui/build.json
 ```

@@ -4,6 +4,7 @@ set -euo pipefail
 
 qwen4_resolve_workspace() {
     local source_path="$1" common_root="$1" common_dir candidate scan key value
+    QWEN4_PICLAW_WORKSPACE=0
     if common_dir=$(git -C "$source_path" rev-parse --git-common-dir 2>/dev/null); then
         [[ $common_dir == /* ]] || common_dir="$source_path/$common_dir"
         common_dir=$(realpath -e "$common_dir") || return 1
@@ -14,6 +15,7 @@ qwen4_resolve_workspace() {
         if [[ -n $value && -d $value ]]; then
             candidate=$(realpath -e "$value") || return 1
             if [[ $source_path == "$candidate" || $source_path == "$candidate/"* || $common_root == "$candidate" || $common_root == "$candidate/"* ]]; then
+                QWEN4_PICLAW_WORKSPACE=1
                 printf '%s\n' "$candidate"; return 0
             fi
         fi
@@ -21,6 +23,7 @@ qwen4_resolve_workspace() {
     scan=$source_path
     while [[ $scan != / ]]; do
         if [[ -d $scan/.pi && -d $scan/.piclaw ]]; then
+            QWEN4_PICLAW_WORKSPACE=1
             printf '%s\n' "$scan"; return 0
         fi
         scan=$(dirname "$scan")
@@ -41,6 +44,16 @@ qwen4_init_paths() {
     local script_dir source_path workspace namespace source_ref arch tc_root
     script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     source_path=$(realpath -e "${QWEN4_SOURCE_DIR:-$(dirname "$script_dir")}") || return 1
+    QWEN4_PICLAW_WORKSPACE=0
+    if [[ -n ${WORKSPACE_ROOT:-} || -n ${PICLAW_WORKSPACE:-} ]]; then
+        QWEN4_PICLAW_WORKSPACE=1
+    else
+        local scan="$source_path"
+        while [[ $scan != / ]]; do
+            if [[ -d $scan/.pi && -d $scan/.piclaw ]]; then QWEN4_PICLAW_WORKSPACE=1; break; fi
+            scan=$(dirname "$scan")
+        done
+    fi
     workspace=$(qwen4_resolve_workspace "$source_path") || return 1
     workspace=$(realpath -e "$workspace") || return 1
     [[ -d $workspace && $workspace != / && $workspace != /tmp && $workspace != /var/tmp ]] || {
@@ -48,8 +61,8 @@ qwen4_init_paths() {
     }
 
     case "$source_path" in
-        "$workspace/tmp"|"$workspace/tmp/"*)
-            echo "Use a permanent checkout outside the workspace tmp directory: $source_path" >&2
+        "$workspace/tmp"|"$workspace/tmp/"*|/tmp|/tmp/*|/var/tmp|/var/tmp/*)
+            echo "Use a permanent checkout outside temporary directories: $source_path" >&2
             return 1 ;;
     esac
 
@@ -62,13 +75,25 @@ qwen4_init_paths() {
 
     if [[ -n ${PROJECT_TMP_BASE:-} ]]; then
         PROJECT_TMP_ROOT=$(realpath -m "${PROJECT_TMP_BASE%/}/$PROJECT_SLUG")
+    elif [[ -n ${PROJECT_TMP_ROOT:-} ]]; then
+        PROJECT_TMP_ROOT=$(realpath -m "$PROJECT_TMP_ROOT")
+    elif [[ $QWEN4_PICLAW_WORKSPACE -eq 1 ]]; then
+        PROJECT_TMP_ROOT=$(realpath -m "$workspace/tmp/$PROJECT_SLUG")
+    elif [[ -d /workspace/tmp && -w /workspace/tmp ]]; then
+        PROJECT_TMP_ROOT=$(realpath -m "/workspace/tmp/$PROJECT_SLUG")
     else
-        PROJECT_TMP_ROOT=$(realpath -m "${PROJECT_TMP_ROOT:-$workspace/tmp/$PROJECT_SLUG}")
+        PROJECT_TMP_ROOT=$(realpath -m "/tmp/$PROJECT_SLUG")
     fi
     case "$PROJECT_TMP_ROOT" in
-        /tmp|/tmp/*|/var/tmp|/var/tmp/*)
-            echo "Refusing unsafe PROJECT_TMP_ROOT='$PROJECT_TMP_ROOT' in system temp" >&2; return 1 ;;
+        "$source_path"|"$source_path/"*)
+            echo "Refusing PROJECT_TMP_ROOT='$PROJECT_TMP_ROOT' inside source checkout '$source_path'" >&2; return 1 ;;
     esac
+    if [[ $QWEN4_PICLAW_WORKSPACE -eq 1 ]]; then
+        case "$PROJECT_TMP_ROOT" in
+            /tmp|/tmp/*|/var/tmp|/var/tmp/*)
+                echo "Refusing unsafe PROJECT_TMP_ROOT='$PROJECT_TMP_ROOT' in system temp" >&2; return 1 ;;
+        esac
+    fi
 
     QWEN4_WORKSPACE_ROOT=$workspace
     QWEN4_SOURCE_DIR=$source_path
@@ -147,7 +172,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
             qwen4_prepare_paths
             for d in "$PROJECT_TMP_ROOT" "$QWEN4_BUILD_DIR" "$QWEN4_CACHE_DIR" "$QWEN4_RUN_DIR" "$TMPDIR"; do
                 [[ -d $d && -w $d ]] || { echo "Path check failed: $d" >&2; exit 1; }
-                case "$d" in /tmp|/tmp/*|/var/tmp|/var/tmp/*) echo "Unsafe temp path: $d" >&2; exit 1 ;; esac
+                case "$d" in "$QWEN4_SOURCE_DIR"|"$QWEN4_SOURCE_DIR/"*) echo "Unsafe in-source path: $d" >&2; exit 1 ;; esac
+                if [[ ${QWEN4_PICLAW_WORKSPACE:-0} -eq 1 ]]; then
+                    case "$d" in /tmp|/tmp/*|/var/tmp|/var/tmp/*) echo "Unsafe temp path: $d" >&2; exit 1 ;; esac
+                fi
             done
             echo "PASS: workspace-scoped paths validated under $PROJECT_TMP_ROOT"
             ;;

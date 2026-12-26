@@ -9,7 +9,7 @@ case "${1:-check}" in check|update) ;; *) echo "Usage: $0 [check|update]" >&2; e
 for name in xe_q8_0 xe_moe; do
     shader="$QWEN4_RUN_DIR/$name.comp.spv"
     header="$QWEN4_RUN_DIR/${name}_spv.h"
-    "${GLSLANG:-glslangValidator}" -V --target-env vulkan1.2 -o "$shader" "src/$name.comp"
+    "${GLSLANG:-glslangValidator}" -V --target-env vulkan1.2 -o "$shader" "src/xe/$name.comp"
     "${SPIRV_VAL:-spirv-val}" --target-env vulkan1.2 "$shader"
     python3 -B - "$shader" "$name" > "$header" <<'GEN'
 import struct
@@ -24,10 +24,10 @@ for i in range(0, len(words), 8):
 print('};')
 GEN
     if [[ ${1:-check} == update ]]; then
-        cp "$shader" "src/$name.comp.spv"
-        cp "$header" "src/${name}_spv.h"
+        cp "$shader" "src/xe/$name.comp.spv"
+        cp "$header" "src/xe/${name}_spv.h"
     else
-        cmp "$shader" "src/$name.comp.spv"
-        cmp "$header" "src/${name}_spv.h"
+        cmp "$shader" "src/xe/$name.comp.spv"
+        cmp "$header" "src/xe/${name}_spv.h"
     fi
 done

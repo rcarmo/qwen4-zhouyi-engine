@@ -20,7 +20,7 @@ endif
 AIPU_INC_FLAG := $(shell [ -n "$(AIPU_INCLUDE)" ] && [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
 VULKAN_INC_FLAG = $(shell [ -n "$(VULKAN_INCLUDE)" ] && [ -d "$(VULKAN_INCLUDE)/vulkan" ] && printf '%s' "-I$(VULKAN_INCLUDE)")
 EXTRA_CFLAGS ?=
-CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
+CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -Isrc/cix -Isrc/xe $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
 LDLIBS := -lm -fopenmp -pthread
 ENABLE_XE ?= 0
 ifeq ($(ENABLE_XE),1)
@@ -50,13 +50,14 @@ MMPROJ_MODEL ?= $(if $(wildcard $(MODEL_DIR)/mmproj-Qwen4-35B-A3B-Q8_0.gguf),$(M
 CIX_CPU_PORT ?= 9932
 CIX_CPU_CTX ?= 131072
 
-CORE_SRCS := src/zhouyi.c src/zhouyi_tec.c src/npu_prefill.c src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c src/agent_tools.c
-QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_sve.o $(OBJDIR)/quant_x86.o $(OBJDIR)/quant_simd.o
+CORE_SRCS := src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c src/agent_tools.c
+CIX_SRCS  := src/cix/zhouyi.c src/cix/zhouyi_tec.c src/cix/npu_prefill.c
+QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_generic.o $(OBJDIR)/cix/quant_sve.o $(OBJDIR)/xe/quant_simd.o
 ifeq ($(ENABLE_XE),1)
-XE_OBJS := $(OBJDIR)/xe_backend.o
+XE_OBJS := $(OBJDIR)/xe/xe_backend.o
 QUANT_OBJS += $(XE_OBJS)
 endif
-CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS)) $(QUANT_OBJS)
+CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS) $(CIX_SRCS)) $(QUANT_OBJS)
 
 BINS := \
 	$(BUILD)/check_cpu \
@@ -74,6 +75,7 @@ endif
 all: $(BINS)
 
 $(OBJDIR)/%.o: src/%.c | $(OBJDIR)
+	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 $(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR)
@@ -100,10 +102,10 @@ $(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o $(XE_OBJS)
 $(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/zhouyi.o | $(BUILD)
+$(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/cix/zhouyi.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^
 
-$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/zhouyi.o $(QUANT_OBJS) | $(BUILD)
+$(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/cix/zhouyi.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) | $(BUILD)
@@ -227,7 +229,7 @@ clean:
 		*) echo "Refusing to clean unsafe BUILD='$(BUILD)' outside $(PROJECT_TMP_ROOT)/build/" >&2; exit 1 ;; \
 	esac
 
--include $(OBJDIR)/*.d
+-include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d
 
 .PHONY: all paths validate-paths check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill hw-xe stage-runtime install-service clean
 

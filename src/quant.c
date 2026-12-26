@@ -1341,6 +1341,66 @@ int matmul_multi_q8_0_prequant_cpu(const uint8_t *aq, size_t n_mats,
             return 0;
         }
     }
+#elif defined(__ARM_FEATURE_SVE)
+    if (svcntb() == 16) {
+        size_t p_offs[9] = {0};
+        int all_even = 1;
+        for (size_t i = 0; i < n_mats; i++) {
+            if (!B_list[i] || !C_list[i] || N_list[i] == 0 || (N_list[i] & 1u) != 0) {
+                all_even = 0;
+                break;
+            }
+            p_offs[i + 1u] = p_offs[i] + (N_list[i] / 2u);
+        }
+        const size_t total_pairs = p_offs[n_mats];
+        if (all_even && total_pairs > 0) {
+            const size_t nb = K / 32u;
+            const size_t row_bytes = nb * 34u;
+            int nonfinite = 0;
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(total_pairs * 2u, K))
+#endif
+            {
+#ifdef _OPENMP
+                int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+                int tid = 0, nth = 1;
+#endif
+                size_t p_beg = 0, p_end = total_pairs;
+                qwen4_omp_range(total_pairs, tid, nth, &p_beg, &p_end);
+                size_t mi = 0;
+                for (size_t p = p_beg; p < p_end; p++) {
+                    while (mi + 1u < n_mats && p >= p_offs[mi + 1u]) mi++;
+                    const size_t nn  = 2u * (p - p_offs[mi]);
+                    const size_t ldc = N_list[mi];
+                    const uint8_t *b0 = B_list[mi] + (nn + 0u) * row_bytes;
+                    const uint8_t *b1 = B_list[mi] + (nn + 1u) * row_bytes;
+                    float *C = C_list[mi];
+                    size_t m = 0;
+                    for (; m + 3u < M; m += 4u) {
+                        q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
+                                                 &C[(m + 0u) * ldc + nn], &C[(m + 1u) * ldc + nn],
+                                                 &C[(m + 2u) * ldc + nn], &C[(m + 3u) * ldc + nn], 1u);
+                    }
+                    if (M - m == 3u) {
+                        q8_0_q8_0_dot_3x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
+                                                 &C[(m + 0u) * ldc + nn], &C[(m + 1u) * ldc + nn],
+                                                 &C[(m + 2u) * ldc + nn], 1u);
+                    } else if (M - m == 2u) {
+                        q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
+                                                 &C[(m + 0u) * ldc + nn], &C[(m + 1u) * ldc + nn], 1u);
+                    } else if (M - m == 1u) {
+                        q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb,
+                                                  &C[m * ldc + nn + 0u], &C[m * ldc + nn + 1u]);
+                    }
+                    for (size_t r = 0; r < M; r++) {
+                        if (!isfinite(C[r * ldc + nn]) || !isfinite(C[r * ldc + nn + 1u])) nonfinite = 1;
+                    }
+                }
+            }
+            return nonfinite ? -1 : 0;
+        }
+    }
 #endif
     for (size_t i = 0; i < n_mats; i++) {
         if (matmul_q8_0_prequant_cpu(aq, B_list[i], C_list[i], M, N_list[i], K) != 0)
@@ -1997,6 +2057,63 @@ int matmul_dual_q2k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B0, const 
         }
         return 0;
     }
+#elif defined(__ARM_FEATURE_SVE)
+    if (svcntb() == 16 && M >= 1u && M <= 4u && (N & 1u) == 0u) {
+        const size_t nb  = K / 256u;
+        const size_t np  = N / 2u;
+        const size_t tot = np * 2u;
+        const size_t rb  = nb * 84u;
+        const size_t rba = nb * 292u;
+        int nonfinite = 0;
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(N * 2u, K))
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t g_beg = 0, g_end = tot;
+            qwen4_omp_range(tot, tid, nth, &g_beg, &g_end);
+            for (size_t gp = g_beg; gp < g_end; gp++) {
+                const uint8_t *Bm = (gp < np) ? B0 : B1;
+                float *Cm = (gp < np) ? C0 : C1;
+                const size_t n = 2u * ((gp < np) ? gp : (gp - np));
+                const uint8_t *b0 = Bm + (n + 0u) * rb;
+                const uint8_t *b1 = Bm + (n + 1u) * rb;
+                if (M == 1u) {
+                    q2k_q8k_dot_pair_sve128(b0, b1, A_q8k, nb, &Cm[n + 0u], &Cm[n + 1u]);
+                } else if (M == 2u) {
+                    float o0[2], o1[2];
+                    q2k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
+                    q2k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
+                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
+                } else if (M == 3u) {
+                    float o0[2], o1[2];
+                    q2k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
+                    q2k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
+                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
+                    q2k_q8k_dot_pair_sve128(b0, b1, A_q8k + 2u * rba, nb,
+                                            &Cm[2u * N + n + 0u], &Cm[2u * N + n + 1u]);
+                } else {
+                    float o0[4], o1[4];
+                    q2k_q8k_dot_4x1_sve128(b0, A_q8k, rba, nb, o0);
+                    q2k_q8k_dot_4x1_sve128(b1, A_q8k, rba, nb, o1);
+                    for (size_t r = 0; r < 4u; r++) {
+                        Cm[r * N + n + 0u] = o0[r];
+                        Cm[r * N + n + 1u] = o1[r];
+                    }
+                }
+                for (size_t r = 0; r < M; r++) {
+                    if (!isfinite(Cm[r * N + n + 0u]) || !isfinite(Cm[r * N + n + 1u])) nonfinite = 1;
+                }
+            }
+        }
+        return nonfinite ? -1 : 0;
+    }
 #endif
     if (matmul_q2k_q8k_prequant(A_q8k, B0, C0, M, N, K) != 0) return -1;
     return matmul_q2k_q8k_prequant(A_q8k, B1, C1, M, N, K);
@@ -2040,6 +2157,63 @@ int matmul_dual_q4k_q8k_prequant(const uint8_t *A_q8k, const uint8_t *B0, const 
             }
         }
         return 0;
+    }
+#elif defined(__ARM_FEATURE_SVE)
+    if (svcntb() == 16 && M >= 1u && M <= 4u && (N & 1u) == 0u) {
+        const size_t nb  = K / 256u;
+        const size_t np  = N / 2u;
+        const size_t tot = np * 2u;
+        const size_t rb  = nb * 144u;
+        const size_t rba = nb * 292u;
+        int nonfinite = 0;
+#ifdef _OPENMP
+#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(N * 2u, K))
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num(), nth = omp_get_num_threads();
+#else
+            int tid = 0, nth = 1;
+#endif
+            size_t g_beg = 0, g_end = tot;
+            qwen4_omp_range(tot, tid, nth, &g_beg, &g_end);
+            for (size_t gp = g_beg; gp < g_end; gp++) {
+                const uint8_t *Bm = (gp < np) ? B0 : B1;
+                float *Cm = (gp < np) ? C0 : C1;
+                const size_t n = 2u * ((gp < np) ? gp : (gp - np));
+                const uint8_t *b0 = Bm + (n + 0u) * rb;
+                const uint8_t *b1 = Bm + (n + 1u) * rb;
+                if (M == 1u) {
+                    q4k_q8k_dot_pair_sve128(b0, b1, A_q8k, nb, &Cm[n + 0u], &Cm[n + 1u]);
+                } else if (M == 2u) {
+                    float o0[2], o1[2];
+                    q4k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
+                    q4k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
+                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
+                } else if (M == 3u) {
+                    float o0[2], o1[2];
+                    q4k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
+                    q4k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
+                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
+                    q4k_q8k_dot_pair_sve128(b0, b1, A_q8k + 2u * rba, nb,
+                                            &Cm[2u * N + n + 0u], &Cm[2u * N + n + 1u]);
+                } else {
+                    float o0[4], o1[4];
+                    q4k_q8k_dot_4x1_sve128(b0, A_q8k, rba, nb, o0);
+                    q4k_q8k_dot_4x1_sve128(b1, A_q8k, rba, nb, o1);
+                    for (size_t r = 0; r < 4u; r++) {
+                        Cm[r * N + n + 0u] = o0[r];
+                        Cm[r * N + n + 1u] = o1[r];
+                    }
+                }
+                for (size_t r = 0; r < M; r++) {
+                    if (!isfinite(Cm[r * N + n + 0u]) || !isfinite(Cm[r * N + n + 1u])) nonfinite = 1;
+                }
+            }
+        }
+        return nonfinite ? -1 : 0;
     }
 #endif
     if (matmul_q4k_q8k_prequant(A_q8k, B0, C0, M, N, K) != 0) return -1;

@@ -1,18 +1,15 @@
-# Qwen4 Zhouyi dedicated engine campaign
+# Qwen4 unified dedicated engine (`CIX P1 Zhouyi + SVE2` & `Sigma Iris Xe + AVX-VNNI`)
 
-On Sigma, use the permanent checkout `<workspace>/qwen4-zhouyi-engine` on
-`xe`, tracking `gitea/xe`. Keep all maintained source, scripts, documentation
-and fixtures here. Never put a checkout or development worktree in `tmp/`.
-Commit and push each verified Xe checkpoint, then verify the remote branch.
-Run full-model tests one at a time with the inference service stopped.
+This repository serves both hardware targets from one per-chipset source tree:
+- **Core (`src/`):** portable `qwen4exp` graph, GGUF v3 reader, tokenizer, generic/coarse-head quantizers, CoW prefix/speculation (`MTP2`, `tree2`, bigram/ranked N-Gram, DRY), pure-C `--mmproj` vision, and Landlock `--agent` tools.
+- **CIX P1 (`src/cix/`, `ENABLE_XE=0` default):** Arm China Zhouyi v3 NPU (`/dev/aipu`, `zhouyi*`, `npu_prefill*`) + 8× Cortex-A720 `SVE2`/`NEON` (`quant_sve.c`).
+- **Sigma (`src/xe/`, `ENABLE_XE=1`):** Intel Iris Xe unified-RAM Vulkan arenas & SPIR-V shaders (`xe_*`) + 12-core `4P + 8E` `AVX-VNNI`/`AVX2`/`F16C` (`quant_simd.*`).
 
-The original CIX notes below use `/home/me/llama-cpp` for the upstream
-reference. Paths prefixed with `repo:` or `~/llama-cpp/` refer to that tree.
-
-Goal: a standalone raw-C Qwen4-35B-A3B engine for the CIX P1 (Minisforum MS-R1)
-Arm China Zhouyi NPU, modelled on single-model single-chip engines: bounded
-resident weights, Zhouyi NPU-owned prefill matmul, A720 SVE2 CPU-owned decode,
-with zero runtime Python, tinygrad, or llama.cpp dependencies.
+On CIX P1, this folder lives at `/home/me/projects/qwen4-zhouyi-engine` and
+references `/home/me/llama-cpp` (`repo:` / `~/llama-cpp/`) as the numerical
+oracle. On Sigma, use the permanent `<workspace>/qwen4-zhouyi-engine` checkout
+(never place a checkout or worktree inside `tmp/`). Run full-model tests one at
+a time with the live inference service stopped.
 
 ## Project state & navigation (read in this order)
 
@@ -23,14 +20,15 @@ with zero runtime Python, tinygrad, or llama.cpp dependencies.
    blocker in `plan.md` before starting the next step; never report progress
    from memory or chat alone.
 2. **[`docs/architecture.md`](docs/architecture.md) & [`docs/`](docs/) — Structured technical reference:**
-   Maps all 10 `src/` C modules (`hw_caps`, `zhouyi`, `zhouyi_tec`, `npu_prefill`,
-   `gguf`, `quant`/`quant_sve`, `tokenizer`, `layers`, `engine`, `speculative`),
-   all `tools/` binaries, the 3-shard `ggml-org` Q2_K checkpoint (`882` tensors)
-   + MTP `blk.40` sidecar, the Zhouyi v3 TCB + `q2k`/`q4m`/`q8f` contract
-   ([`docs/npu-kernels.md`](docs/npu-kernels.md)), CoW/`vllm#75424`/`vllm#75697`
-   prefix caching ([`docs/prefix-caching-and-speculation.md`](docs/prefix-caching-and-speculation.md)),
-   benchmarks ([`docs/benchmarks.md`](docs/benchmarks.md)), and local Pi provider
-   setup ([`docs/pi-provider.md`](docs/pi-provider.md)).
+   Maps core `src/`, CIX `src/cix/` (`zhouyi`, `zhouyi_tec`, `npu_prefill`,
+   `quant_sve`), Intel Xe `src/xe/` (`xe_backend`, `xe_{moe,q8_0}.comp`,
+   `quant_simd`), all `tools/` binaries, the 3-shard `ggml-org` Q2_K checkpoint
+   (`882` tensors) + MTP `blk.40` & `--mmproj` sidecars, the Zhouyi v3 TCB +
+   `q2k`/`q4m`/`q8f` contract ([`docs/npu-kernels.md`](docs/npu-kernels.md)),
+   Sigma Iris Xe Vulkan arenas ([`docs/sigma-xe.md`](docs/sigma-xe.md)),
+   CoW/`vllm#75424`/`vllm#75697` prefix caching ([`docs/prefix-caching-and-speculation.md`](docs/prefix-caching-and-speculation.md)),
+   anti-loop sampling & `RCO8` repair ([`docs/qwen4-loop-mitigation-report.md`](docs/qwen4-loop-mitigation-report.md)),
+   and local Pi provider setup ([`docs/pi-provider.md`](docs/pi-provider.md)).
 3. **Code work markers & build entry points:**
    - Locate remaining tasks by ID: `rg -n 'TODO\(|FIXME\(|NOTE\(' src tools Makefile`
    - Offline compile + unit/mock checks (never opens `/dev/aipu`): `make check-offline`
@@ -68,11 +66,12 @@ with zero runtime Python, tinygrad, or llama.cpp dependencies.
 
 ## Constraints
 
-- Run builds and tests through `bash scripts/project-env.sh make` or
-  `bash scripts/project-env.sh exec`. Keep build outputs, caches and scratch
-  under the actual workspace's `tmp/qwen4-zhouyi-engine/{build,cache,runs}/`.
-  Use `paths` and `validate-paths` to inspect and verify this layout. Do not
-  use system temporary directories or change existing runtime state.
+- Run builds and tests through `bash scripts/project-env.sh make` (on CIX P1,
+  sourcing `/home/me/llama-cpp/tools/local/env.sh` is also respected). All
+  build, cache, and test outputs stay outside the source checkout (`$PROJECT_TMP_ROOT`,
+  i.e. `<workspace>/tmp/qwen4-zhouyi-engine/` on Piclaw workspaces or
+  `/tmp/{llama-cpp,qwen4-zhouyi-engine}` on CIX P1). Use `make paths validate-paths`
+  to inspect and verify this layout; never create build trees inside the source repo.
 - Do not unload the `aipu` driver with a job outstanding; do not retry a
   timed-out kernel job; never unmap or `FREE_BUF` memory owned by an unresolved
   job. Quarantine `/dev/aipu` and fall back to CPU on any device error.
