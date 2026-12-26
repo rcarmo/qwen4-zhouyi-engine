@@ -254,7 +254,6 @@ typedef struct {
 
     /* Persistent scratch buffers (zero heap allocations during decode & MTP!) */
     size_t   scratch_seq_cap;
-    size_t   scratch_kv_cap;
     float   *scratch_qfull;
     float   *scratch_knew;
     float   *scratch_vnew;
@@ -262,13 +261,7 @@ typedef struct {
     float   *scratch_ik;
     float   *scratch_attnflat;
     float   *scratch_part_acc;
-    uint8_t *scratch_keep;
-    int     *scratch_sel;
     int      scratch_pnth;
-    size_t   scratch_pkeep_cap;
-    size_t   scratch_psel_cap;
-    uint8_t *scratch_pkeep;
-    int     *scratch_psel;
     float   *scratch_pscores;
 } attention_ctx;
 

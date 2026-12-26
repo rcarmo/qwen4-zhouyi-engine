@@ -1110,6 +1110,22 @@ static int run_routed_tiles_internal(prefill_ctx *ctx, int layer_idx,
         errno = EBUSY;
         return -1;
     }
+    /* Validate the entire batch before touching output or starting a job. */
+    if (n_rows > SIZE_MAX / (2048u * sizeof(float))) { errno = ERANGE; return -1; }
+    for (size_t i = 0; i < n_tiles; i++) {
+        const npu_moe_tile *t = &tiles[i];
+        if (t->count < 1 || t->count > 24 || t->expert_id < 0 || t->expert_id >= 256 ||
+            (t->arena_slot >= 0 && (size_t) t->arena_slot >= ctx->arena_used_bundles)) {
+            errno = EINVAL;
+            return -1;
+        }
+        for (int r = 0; r < t->count; r++) {
+            if (t->rows[r] < 0 || (size_t) t->rows[r] >= n_rows || !isfinite(t->weights[r])) {
+                errno = EINVAL;
+                return -1;
+            }
+        }
+    }
     memset(routed_accum, 0, n_rows * 2048u * sizeof(float));
     if (n_tiles == 0) return 0;
 

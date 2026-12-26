@@ -17,6 +17,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
+
+static inline int qwen4_compact_hc_enabled(void) {
+    const char *v = getenv("QWEN4_COMPACT_HC");
+    return v && (*v == '1' || *v == 'y' || *v == 'Y' || *v == 't' || *v == 'T');
+}
 
 /* IEEE-754 half / bfloat16 conversions (exact subnormals, round-to-nearest-even, NaN preserving) */
 uint16_t q4k_f32_to_f16(float f);

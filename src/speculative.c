@@ -1915,25 +1915,21 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
                                     const int *history, size_t n_history,
                                     const qwen4_generate_params *params) {
     if (!logits || vocab_size <= 0 || !params) return;
-    if ((!history || n_history == 0) &&
-        (!params->same_turn_tokens || params->n_same_turn_tokens == 0)) return;
+    if (!history && n_history) return;
+    if (!n_history && (!params->same_turn_tokens || !params->n_same_turn_tokens)) return;
 
-    /* Combine `same_turn_tokens` (already emitted in earlier tool-call steps of THIS user turn!)
-     * with `history` (`[pen_base .. cur_end)`) so repeat/presence/frequency AND `allowed=4` DRY
-     * immediately suppress both paraphrased re-answering AND duplicate succeeded `edit`/`write` calls! */
-    int comb_stk[3072];
+    /* Keep step boundaries explicit. Only the frequency window is continuous;
+     * DRY must not learn a transition across tool output or truncated history. */
+    int comb_stk[4096];
     const int *eff_hist = history;
-    size_t eff_len = n_history;
-    if (params->same_turn_tokens && params->n_same_turn_tokens > 0) {
-        size_t st_keep = params->n_same_turn_tokens > 1536u ? 1536u : params->n_same_turn_tokens;
-        size_t hi_keep = n_history > 1536u ? 1536u : n_history;
-        memcpy(comb_stk, params->same_turn_tokens + (params->n_same_turn_tokens - st_keep),
-               st_keep * sizeof(int));
-        if (hi_keep > 0 && history) {
-            memcpy(comb_stk + st_keep, history + (n_history - hi_keep), hi_keep * sizeof(int));
-        }
+    size_t eff_len = n_history, prefix = 0;
+    if (params->same_turn_tokens && params->n_same_turn_tokens && n_history < 2048u) {
+        prefix = params->n_same_turn_tokens > 2048u ? 2048u : params->n_same_turn_tokens;
+        memcpy(comb_stk, params->same_turn_tokens + params->n_same_turn_tokens - prefix,
+               prefix * sizeof(int));
+        if (n_history) memcpy(comb_stk + prefix, history, n_history * sizeof(int));
         eff_hist = comb_stk;
-        eff_len  = st_keep + hi_keep;
+        eff_len += prefix;
     }
 
     /* 1. OpenAI + llama.cpp repeat / frequency / presence penalties over recent window */
@@ -1992,18 +1988,18 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
         size_t n_pen = 0;
         const int tail_tok = eff_hist[eff_len - 1u];
         for (size_t pos = eff_len - 1u; pos > w_start; pos--) {
-            if (eff_hist[pos - 1u] != tail_tok) continue;
+            if (pos == prefix || eff_hist[pos - 1u] != tail_tok) continue;
             int next_tok = eff_hist[pos];
             if (next_tok < 0 || next_tok >= vocab_size || is_protected_exit_tok(params, next_tok))
                 continue;
             int len = 1;
-            int max_l = 64;
-            while (len < max_l && pos - 1u >= w_start + (size_t) len &&
+            const int in_same_turn_prefix = pos < prefix;
+            size_t start = !in_same_turn_prefix && prefix > w_start ? prefix : w_start;
+            while (len < 64 && (size_t) len < n_history && pos - 1u >= start + (size_t) len &&
                    eff_hist[pos - 1u - (size_t) len] == eff_hist[eff_len - 1u - (size_t) len]) {
                 len++;
             }
             /* Require >=4 tokens when matching across `same_turn_tokens` so 2-token `<tool_call>\n` stays free */
-            const int in_same_turn_prefix = (pos < eff_len - n_history);
             const int req_len = (in_same_turn_prefix && allowed < 4) ? 4 : allowed;
             if (len < req_len) continue;
             size_t found = n_pen;
@@ -2028,12 +2024,12 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
 
     /* 3. Cross-turn assistant & tool-call DRY: penalise verbatim repetition of prior assistant
      *    replies and failed `<tool_call>` invocations across multi-turn chat without penalising
-     *    quotes from `user` or `<tool_response>` (`read` output). Allows a single `<22`-token
-     *    tool-schema header retry (`edit` with corrected `oldText`), then tightens to `>=6` tokens
+     *    quotes from `user` or `<tool_response>` (`read` output). Allows a single `<40`-token
+     *    tool-schema header retry (`edit` with corrected `oldText`), then tightens to `>=34` tokens
      *    if the same header already appeared `>=2` times in prior assistant turns. */
     if (params->dry_multiplier > 1e-6f &&
-        params->prior_assistant_tokens && params->n_prior_assistant_tokens >= 6u &&
-        n_history >= 6u) {
+        params->prior_assistant_tokens && params->n_prior_assistant_tokens >= 35u &&
+        n_history >= 34u) {
         const int *pa = params->prior_assistant_tokens;
         const size_t n_pa = params->n_prior_assistant_tokens;
         const float base = params->dry_base > 1.0f ? params->dry_base : 1.75f;
@@ -2688,7 +2684,7 @@ static int session_find_exact_ckpt(const qwen4_session *sess, const int *tokens,
 static int session_save_checkpoint_ex(qwen4_session *sess, int role, int priority) {
     if (!sess || !sess->engine) return -1;
     const int use_mtp = (sess->mtp && sess->mtp->ready);
-    if (use_mtp) (void) mtp_flush_deferred(sess->mtp);
+    if (use_mtp && mtp_flush_deferred(sess->mtp) != 0) return -1;
     const int cur_pos = sess->engine->pos;
     int existing = session_find_exact_ckpt(sess, sess->tokens, cur_pos);
     if (existing >= 0) {
@@ -2824,10 +2820,19 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                       qwen4_generate_result *result) {
     if (!sess || !sess->engine || !prompt_tokens || n_prompt == 0 || !params) return -1;
     const int prefill_only = (params->max_tokens == 0);
-    if (params->max_tokens < 0 || n_prompt + (size_t) params->max_tokens > sess->capacity ||
-        (prefill_only && n_prompt > sess->capacity))
+    if (params->max_tokens < 0 || n_prompt > sess->capacity ||
+        (size_t) params->max_tokens > sess->capacity - n_prompt)
         return -1;
     if (n_vis_spans < 0 || (n_vis_spans > 0 && !vis_spans)) return -1;
+    int rc = -1;
+    size_t vis_end = 0;
+    for (int i = 0; i < n_vis_spans; i++) {
+        const qwen4_vis_span_t *v = &vis_spans[i];
+        if (!v->embd || v->nx <= 0 || v->ny <= 0 || v->kv_start < 0 ||
+            (size_t) v->kv_start < vis_end || (size_t) v->kv_start > n_prompt ||
+            (size_t) v->nx > (n_prompt - (size_t) v->kv_start) / (size_t) v->ny) return -1;
+        vis_end = (size_t) v->kv_start + (size_t) v->nx * (size_t) v->ny;
+    }
 
     qwen4_generate_result res;
     memset(&res, 0, sizeof(res));
@@ -2846,15 +2851,14 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     if (use_mtp) {
         sess->mtp->hc_attn.npu = sess->engine->npu_prefill;
         sess->mtp->qsa.npu = sess->engine->npu_prefill;
-        (void) mtp_flush_deferred(sess->mtp);
+        if (mtp_flush_deferred(sess->mtp) != 0) goto cleanup;
     }
     const int use_ngram = params->enable_ngram && params->ngram.size_ngram >= 1 &&
                           params->ngram.size_mgram >= params->ngram.size_ngram;
     const int use_spec = use_mtp || use_ngram;
     const int max_draft_cap = use_spec ? QWEN4_SPEC_MAX_DRAFT : 0;
 
-    /* Guard prefix cache across distinct images: same vis_hash reuses full multi-turn prefix;
-     * different vis_hash reuses only the shared text/system prefix strictly before vis_spans[0]! */
+    /* Only identical visual input can reuse an image-bearing session. */
     const int same_vis = (n_vis_spans == 0 && sess->last_vis_hash == 0) ||
                          (n_vis_spans > 0 && vis_hash != 0 && vis_hash == sess->last_vis_hash);
 
@@ -2866,14 +2870,12 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                  memcmp(prompt_tokens, sess->lineage_full_tokens,
                                         sess->lineage_full_len * sizeof(int)) == 0);
     size_t reuse_pos = 0;
-    if (!params->use_prefix_cache || (!same_vis && n_vis_spans == 0 && sess->last_vis_hash != 0)) {
+    /* Sibling checkpoints are keyed by token IDs, not image contents. Never
+     * leave old image checkpoints available after switching visual input. */
+    if (!params->use_prefix_cache || !same_vis) {
         qwen4_session_reset(sess);
     } else {
         size_t max_reuse = prefill_only ? n_prompt : (n_prompt - 1u);
-        if (!same_vis && n_vis_spans > 0) {
-            size_t vis0 = vis_spans[0].kv_start > 0 ? (size_t) vis_spans[0].kv_start : 0u;
-            if (vis0 < max_reuse) max_reuse = vis0;
-        }
         size_t live_lcp = 0;
         while (live_lcp < sess->n_cached && live_lcp < max_reuse &&
                sess->tokens[live_lcp] == prompt_tokens[live_lcp]) {
@@ -2915,7 +2917,8 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         }
     }
 
-    /* Configure 3D IMRoPE spans & Layer-0 visual embedding overrides for any uncached image spans */
+    /* A restored prefix can end inside an image. Rebuild coordinates from the
+     * complete span list, without re-evaluating the cached embeddings. */
     sess->engine->vis_spans   = vis_spans;
     sess->engine->n_vis_spans = n_vis_spans;
     if (sess->mtp) {
@@ -2925,23 +2928,17 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     if (n_vis_spans > 0) {
         for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
             if (!sess->engine->blocks[b].is_qsa) continue;
-            qwen4_attention_clear_mrope_from(sess->engine->kv_cache[b], reuse_pos);
+            qwen4_attention_clear_mrope_from(sess->engine->kv_cache[b], 0);
             for (int v = 0; v < n_vis_spans; v++) {
-                if ((size_t) vis_spans[v].kv_start >= reuse_pos) {
-                    (void) qwen4_attention_set_mrope_span(sess->engine->kv_cache[b],
-                                                          vis_spans[v].kv_start,
-                                                          vis_spans[v].nx, vis_spans[v].ny);
-                }
+                if (qwen4_attention_set_mrope_span(sess->engine->kv_cache[b], vis_spans[v].kv_start,
+                                                   vis_spans[v].nx, vis_spans[v].ny) != 0) goto cleanup;
             }
         }
         if (sess->mtp && sess->mtp->ready) {
-            qwen4_attention_clear_mrope_from(sess->mtp->kv_cache, reuse_pos);
+            qwen4_attention_clear_mrope_from(sess->mtp->kv_cache, 0);
             for (int v = 0; v < n_vis_spans; v++) {
-                if ((size_t) vis_spans[v].kv_start >= reuse_pos) {
-                    (void) qwen4_attention_set_mrope_span(sess->mtp->kv_cache,
-                                                          vis_spans[v].kv_start,
-                                                          vis_spans[v].nx, vis_spans[v].ny);
-                }
+                if (qwen4_attention_set_mrope_span(sess->mtp->kv_cache, vis_spans[v].kv_start,
+                                                   vis_spans[v].nx, vis_spans[v].ny) != 0) goto cleanup;
             }
         }
         sess->last_vis_hash = vis_hash;
@@ -2957,7 +2954,6 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     const size_t max_verify_rows = (size_t) (1 + max_draft_cap);
     float *logits_buf = (fast_greedy || prefill_only) ? NULL : session_ensure_logits(sess, 1u);
     float *h_buf = use_mtp ? session_ensure_h(sess, max_verify_rows < 64u ? 64u : max_verify_rows) : NULL;
-    int rc = -1;
     if ((!fast_greedy && !prefill_only && !logits_buf) || (use_mtp && !h_buf)) goto cleanup;
 
     /* 2. Prefill `prompt_tokens[reuse_pos .. n_prompt - 1]` in wide unsplit 1,344-token chunks,
@@ -2977,6 +2973,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     while (cursor < n_prompt) {
         if (__atomic_load_n(&sess->cancel_requested, __ATOMIC_SEQ_CST)) {
             res.stopped_callback = 1;
+            if (result) *result = res;
             rc = 0;
             goto cleanup;
         }
@@ -3111,6 +3108,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             forward_pass_reset(sess->engine);
             if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
             res.stopped_callback = 1;
+            if (result) *result = res;
             rc = 0;
             goto cleanup;
         }
@@ -3298,7 +3296,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
          * (preserves fast prompt-context 6-gram copies from `user`/`<tool_response>` on code edits
          * while preventing N-Gram from amplifying cross-turn failed tool calls or self-loops!). */
         int allow_step_ngram = use_ngram;
-        if (allow_step_ngram && params->dry_multiplier > 1e-6f && sess->n_cached >= pen_base + 6u) {
+        if (allow_step_ngram && params->dry_multiplier > 1e-6f && sess->n_cached >= pen_base + 4u) {
             size_t dw0 = (params->dry_penalty_last_n > 0 &&
                           (size_t) params->dry_penalty_last_n < (sess->n_cached - pen_base))
                        ? (sess->n_cached - (size_t) params->dry_penalty_last_n) : pen_base;
@@ -3813,5 +3811,6 @@ cleanup:
         sess->mtp->vis_spans   = NULL;
         sess->mtp->n_vis_spans = 0;
     }
+    if (rc != 0 || (n_vis_spans && !vis_hash)) qwen4_session_reset(sess);
     return rc;
 }

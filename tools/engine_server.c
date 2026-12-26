@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -65,7 +66,9 @@
 #define MAX_TOOL_CALLS        16
 #define REPLY_CACHE_SLOTS     64
 #define MAX_REQ_IMAGES        16
-#define VIS_CACHE_SLOTS       8
+/* Each span borrows its embedding until generation finishes. infer_lock
+ * serialises requests and every hit refreshes LRU, so a request must fit. */
+#define VIS_CACHE_SLOTS       MAX_REQ_IMAGES
 
 typedef struct server_ctx server_ctx;
 static int server_encode_image_cached(server_ctx *srv, const uint8_t *raw, size_t raw_len,
@@ -550,7 +553,18 @@ static int jobj_bool(const jval *obj, const char *key, int def) {
 
 static double jobj_num(const jval *obj, const char *key, double def) {
     const jval *v = jobj_get(obj, key);
-    return (v && v->type == J_NUM) ? v->nval : def;
+    return (v && v->type == J_NUM && fabs(v->nval) <= FLT_MAX) ? v->nval : def;
+}
+
+static int jobj_int(const jval *obj, const char *key, int def) {
+    double n = jobj_num(obj, key, def);
+    return n >= INT_MIN && n <= INT_MAX ? (int) n : def;
+}
+
+static int json_token_id(const jval *v, size_t count) {
+    if (!v || v->type != J_NUM || v->nval < 0 || v->nval > INT_MAX ||
+        v->nval >= (double) count || v->nval != trunc(v->nval)) return -1;
+    return (int) v->nval;
 }
 
 /* ============================================================================
@@ -1455,10 +1469,12 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                 int in_active_turn = ((ssize_t) i > last_user_idx);
                 int tool_failed = 0;
                 if (in_active_turn && has_tcalls) {
+                    size_t results = 0;
                     for (size_t ti = i + 1u; ti < messages->count; ti++) {
                         const jval *tm = messages->items[ti];
                         const char *tr_role = (tm && tm->type == J_OBJ) ? jobj_str(tm, "role") : NULL;
                         if (!tr_role || strcmp(tr_role, "tool") != 0) break;
+                        results++;
                         jbuf tb;
                         jbuf_init(&tb);
                         extract_content_text(jobj_get(tm, "content"), &tb);
@@ -1469,8 +1485,10 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                                         strncmp(tb.data, "bash:", 5) == 0)) {
                             tool_failed = 1;
                         }
+                        if (tb.oom || jobj_bool(tm, "isError", 0)) tool_failed = 1;
                         jbuf_free(&tb);
                     }
+                    if (results != tcalls->count) tool_failed = 1;
                 }
                 tok_vec *dst_tv = (in_active_turn && !tool_failed && out_same_turn)
                                 ? out_same_turn : out_prior_asst;
@@ -1984,7 +2002,7 @@ static int try_emit_text_tool_calls(stream_gen_state *st, size_t tag_off, int al
 
 static int on_server_content(stream_gen_state *st, const char *piece, size_t piece_n) {
     jbuf_append_mem(&st->content_buf, piece, piece_n);
-    if (st->content_buf.oom) { st->send_failed = 1; return 1; }
+    if (st->content_buf.oom) { __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE); return 1; }
     if (check_and_trim_stops(st)) {
         (void) flush_safe_content(st, 1);
         return 1;
@@ -2137,7 +2155,19 @@ enum {
     EXEC_OP_VISION   = 2
 };
 
+/* Published between requests: HTTP status readers must not dereference
+ * checkpoints or read counters while the engine is mutating them. */
+typedef struct {
+    size_t cached;
+    int checkpoints;
+    uint64_t engram_hits, engram_misses, expert_hits, expert_misses;
+    uint64_t dense_jobs, moe_jobs, routed_rows;
+    uint64_t requests, prompt, reused, generated;
+    uint64_t ngram_offered, ngram_accepted, mtp_offered, mtp_accepted;
+} server_stats;
+
 struct server_ctx {
+    server_stats       stats; /* guarded by exec_mu, as is active_req_id */
     gguf_model_set     set;
     qwen_tokenizer     tokenizer;
     qwen4_special_ids  sp;
@@ -2189,7 +2219,7 @@ struct server_ctx {
     vis_cache_entry    vis_cache[VIS_CACHE_SLOTS];
     uint64_t           vis_cache_clock;
 
-    volatile int       is_processing;
+    _Atomic int        is_processing;
     volatile int       active_workers;
 
     const char        *model_id;
@@ -2212,11 +2242,42 @@ struct server_ctx {
     float              default_dry_mult;      /* default 0.8 (0 disables default DRY) */
     int                think_loop_break;      /* default 1 */
     qwen4_ngram_config ngram_cfg;
-    uint64_t           req_seq;
+    _Atomic uint64_t   req_seq;
     char               active_req_id[64];
     assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS];
     int                reply_cache_next;
 };
+
+static void publish_stats(server_ctx *srv) {
+    const qwen4_session *s = &srv->session;
+    server_stats m = {
+        .cached = s->n_cached, .requests = s->total_requests,
+        .prompt = s->total_prompt_tokens, .reused = s->total_cached_tokens,
+        .generated = s->total_generated_tokens, .ngram_offered = s->total_ngram_offered,
+        .ngram_accepted = s->total_ngram_accepted, .mtp_offered = s->total_mtp_offered,
+        .mtp_accepted = s->total_mtp_accepted, .expert_hits = srv->engine.expert_cache.cache_hits,
+        .expert_misses = srv->engine.expert_cache.cache_misses
+    };
+    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++)
+        if (s->ckpts[i] && s->ckpts[i]->valid) m.checkpoints++;
+    forward_pass_engram_stats(&srv->engine, &m.engram_hits, &m.engram_misses);
+    if (srv->npu_ready) {
+        const prefill_ctx *n = &srv->npu_prefill;
+        m.dense_jobs = n->completed_dense_jobs;
+        m.moe_jobs = n->completed_gate_jobs + n->completed_up_jobs + n->completed_down_jobs;
+        m.routed_rows = n->routed_npu_rows;
+    }
+    pthread_mutex_lock(&srv->exec_mu);
+    srv->stats = m;
+    pthread_mutex_unlock(&srv->exec_mu);
+}
+
+static server_stats read_stats(server_ctx *srv) {
+    pthread_mutex_lock(&srv->exec_mu);
+    server_stats m = srv->stats;
+    pthread_mutex_unlock(&srv->exec_mu);
+    return m;
+}
 
 static int server_vision_enabled(const server_ctx *srv) {
     return srv && srv->vision_ready && srv->vision.loaded;
@@ -2515,7 +2576,7 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     double raw_max = jobj_num(req, "max_completion_tokens",
                               jobj_num(req, "max_tokens",
                                        jobj_num(req, "n_predict", -1.0)));
-    int max_toks = (int) raw_max;
+    int max_toks = raw_max > 0 && raw_max <= INT_MAX ? (int) raw_max : -1;
     /* Unbounded by default (`max_tokens <= 0` or `-1` from Llama Chat Web UI / omitted OpenAI field):
      * allow generating all the way up to EOS or the remaining context window (never cap at 2048/8192!). */
     int room = 0;
@@ -2544,19 +2605,19 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
 
     gp->max_tokens         = max_toks;
     gp->temperature        = (float) jobj_num(req, "temperature", (double) mode_temp);
-    gp->top_k              = (int) jobj_num(req, "top_k", 20.0);
+    gp->top_k              = jobj_int(req, "top_k", 20);
     gp->top_p              = (float) jobj_num(req, "top_p", (double) mode_top_p);
     gp->min_p              = (float) jobj_num(req, "min_p", 0.0);
     gp->repeat_penalty     = (float) jobj_num(req, "repeat_penalty",
                                               jobj_num(req, "repetition_penalty", (double) mode_rep));
     gp->frequency_penalty  = (float) jobj_num(req, "frequency_penalty", 0.0);
     gp->presence_penalty   = (float) jobj_num(req, "presence_penalty", (double) mode_pres);
-    gp->penalty_last_n     = (int) jobj_num(req, "repeat_last_n",
-                                            jobj_num(req, "penalty_last_n", 256.0));
+    gp->penalty_last_n     = jobj_int(req, "repeat_last_n",
+                                            jobj_int(req, "penalty_last_n", 256));
     gp->dry_multiplier     = (float) jobj_num(req, "dry_multiplier", (double) mode_dry);
     gp->dry_base           = (float) jobj_num(req, "dry_base", 1.75);
-    gp->dry_allowed_length = (int) jobj_num(req, "dry_allowed_length", 2.0);
-    gp->dry_penalty_last_n = (int) jobj_num(req, "dry_penalty_last_n", 2048.0);
+    gp->dry_allowed_length = jobj_int(req, "dry_allowed_length", 2);
+    gp->dry_penalty_last_n = jobj_int(req, "dry_penalty_last_n", 2048);
     gp->penalize_prompt    = jobj_bool(req, "penalize_prompt", is_chat ? 0 : 1);
     gp->think_loop_break   = jobj_bool(req, "think_loop_break", is_chat ? srv->think_loop_break : 0);
     gp->output_loop_break  = jobj_bool(req, "output_loop_break",
@@ -2574,7 +2635,8 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->think_start_id     = srv->sp.id_think_start;
     gp->think_end_id       = srv->sp.id_think_end;
     gp->starts_in_think    = is_chat ? starts_in_think : 0;
-    gp->seed               = (uint64_t) jobj_num(req, "seed", (double) (1000003ULL + srv->req_seq));
+    const double seed = jobj_num(req, "seed", -1.0);
+    gp->seed = seed >= 0 && seed < 0x1p64 ? (uint64_t) seed : 1000003ULL + srv->req_seq;
     gp->enable_ngram       = srv->enable_ngram;
     gp->enable_mtp         = srv->enable_mtp && srv->mtp_ready;
     gp->mtp_draft_max      = srv->mtp_draft_max;
@@ -2598,9 +2660,8 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
         } else if (tc_end->type == J_ARR) {
             int n = 0;
             for (size_t i = 0; i < tc_end->count && n < 4; i++) {
-                if (tc_end->items[i] && tc_end->items[i]->type == J_NUM) {
-                    gp->tool_call_end_ids[n++] = (int) tc_end->items[i]->nval;
-                }
+                int id = json_token_id(tc_end->items[i], srv->tokenizer.count);
+                if (id >= 0) gp->tool_call_end_ids[n++] = id;
             }
             gp->n_tool_call_end_ids = n;
         }
@@ -2617,6 +2678,11 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     }
 }
 
+static int preencode_hit(const qwen4_session *s, const int *ids, size_t len, uint64_t vis_hash) {
+    return s->last_vis_hash == vis_hash && s->n_cached >= len &&
+           memcmp(s->tokens, ids, len * sizeof(int)) == 0;
+}
+
 static void handle_inference_request(server_ctx *srv, int client_fd,
                                      const char *body, size_t body_len, int is_chat) {
     jval *req = json_parse(body, body_len);
@@ -2631,7 +2697,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     const int timings_per_token = jobj_bool(req, "timings_per_token", 0);
     const char *rformat = jobj_str(req, "reasoning_format");
     const int raw_reasoning_inline = (rformat && strcmp(rformat, "none") == 0) ? 1 : 0;
-    const int thinking_budget = (int) jobj_num(req, "thinking_budget_tokens", -1.0);
+    const int thinking_budget = jobj_int(req, "thinking_budget_tokens", -1);
     const jval *stream_opts = jobj_get(req, "stream_options");
     const int include_usage = (stream_opts && stream_opts->type == J_OBJ)
                             ? jobj_bool(stream_opts, "include_usage", 1) : 1;
@@ -2703,12 +2769,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
         qwen4_generate_result zres;
         memset(&zres, 0, sizeof(zres));
-        size_t cache_n = qwen4_session_longest_prefix_hit(&srv->session, prompt_tv.ids, prompt_tv.len);
-        if (srv->session.n_cached >= prompt_tv.len &&
-            memcmp(srv->session.tokens, prompt_tv.ids, prompt_tv.len * sizeof(int)) == 0) {
-            cache_n = prompt_tv.len;
-        }
-        if (cache_n < prompt_tv.len) {
+        if (!preencode_hit(&srv->session, prompt_tv.ids, prompt_tv.len, req_vis_hash)) {
             qwen4_generate_params zgp;
             qwen4_generate_params_default(&zgp, srv->tokenizer.eos_id);
             zgp.max_tokens = 0;
@@ -2722,15 +2783,19 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             int zrc = server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
                                                   req_vis_spans, req_n_vis, req_vis_hash,
                                                   &zgp, NULL, 0, NULL, &cfd_watch, &zres);
+            publish_stats(srv);
             srv->is_processing = 0;
-            if (zrc != 0) {
-                zres.prompt_tokens = prompt_tv.len;
-                zres.cached_tokens = cache_n;
-                zres.evaluated_prompt_tokens = prompt_tv.len - cache_n;
+            if (zrc != 0 || zres.stopped_callback) {
+                pthread_mutex_unlock(&srv->infer_lock);
+                free(prompt_tv.ids);
+                jval_free(req);
+                send_openai_error(client_fd, 500, "Internal Server Error", "server_error",
+                                  zrc != 0 ? "Prompt prefill failed" : "Prompt prefill cancelled");
+                return;
             }
         } else {
             zres.prompt_tokens = prompt_tv.len;
-            zres.cached_tokens = cache_n;
+            zres.cached_tokens = prompt_tv.len;
             zres.evaluated_prompt_tokens = 0u;
         }
         uint64_t rseq = ++srv->req_seq;
@@ -2849,12 +2914,6 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     st.in_think             = starts_in_think;
     parse_stop_sequences(req, &st);
 
-    snprintf(srv->active_req_id, sizeof(srv->active_req_id), "%s", req_id);
-    srv->session.end_think_id       = srv->sp.id_think_end;
-    srv->session.force_end_think    = 0;
-    srv->session.on_prefill_progress = stream ? on_server_prefill_progress : NULL;
-    srv->session.prefill_cb_user     = stream ? &st : NULL;
-
     if (stream) {
         const char *sse_hdr =
             "HTTP/1.1 200 OK\r\n"
@@ -2880,7 +2939,14 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
     }
 
-    qwen4_generate_result gres;
+    srv->session.end_think_id = srv->sp.id_think_end;
+    srv->session.on_prefill_progress = stream ? on_server_prefill_progress : NULL;
+    srv->session.prefill_cb_user = stream ? &st : NULL;
+    pthread_mutex_lock(&srv->exec_mu);
+    __atomic_store_n(&srv->session.force_end_think, 0, __ATOMIC_SEQ_CST);
+    snprintf(srv->active_req_id, sizeof(srv->active_req_id), "%s", req_id);
+    pthread_mutex_unlock(&srv->exec_mu);
+    qwen4_generate_result gres = {0};
     int *gen_ids = malloc((size_t) gp.max_tokens * sizeof(int));
     int gen_rc = gen_ids ? server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
                                                        req_vis_spans, req_n_vis, req_vis_hash,
@@ -2914,11 +2980,14 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     free(gen_ids);
     srv->session.on_prefill_progress = NULL;
     srv->session.prefill_cb_user     = NULL;
-    srv->active_req_id[0]            = '\0';
+    pthread_mutex_lock(&srv->exec_mu);
+    srv->active_req_id[0] = '\0';
+    pthread_mutex_unlock(&srv->exec_mu);
+    publish_stats(srv);
     st.in_generation                 = 0;
     srv->is_processing               = 0;
     pthread_mutex_unlock(&srv->infer_lock);
-    if (gen_rc != 0 && !st.send_failed) {
+    if (gen_rc != 0) {
         if (!stream) {
             send_openai_error(client_fd, 500, "Internal Server Error", "server_error",
                               "Engine forward pass failed");
@@ -3170,15 +3239,15 @@ static void handle_detokenize(const server_ctx *srv, int client_fd, const char *
         return;
     }
     int *ids = arr->count > 0 ? malloc(arr->count * sizeof(int)) : NULL;
+    if (arr->count && !ids) {
+        jval_free(req);
+        send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "Detokenize failed");
+        return;
+    }
     size_t out_cap = 1;
     for (size_t i = 0; i < arr->count; i++) {
-        if (!arr->items[i] || arr->items[i]->type != J_NUM) {
-            free(ids); jval_free(req);
-            send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error", "Invalid token ID");
-            return;
-        }
-        int id = (int) arr->items[i]->nval;
-        if (id < 0 || (size_t) id >= srv->tokenizer.count) {
+        int id = json_token_id(arr->items[i], srv->tokenizer.count);
+        if (id < 0 || srv->tokenizer.lengths[id] > SIZE_MAX - out_cap) {
             free(ids); jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error", "Token ID out of range");
             return;
@@ -3206,9 +3275,8 @@ static void handle_detokenize(const server_ctx *srv, int client_fd, const char *
     jval_free(req);
 }
 
-static void handle_health(const server_ctx *srv, int client_fd) {
-    uint64_t eh = 0, em = 0;
-    forward_pass_engram_stats(&srv->engine, &eh, &em);
+static void handle_health(server_ctx *srv, int client_fd) {
+    const server_stats m = read_stats(srv);
     jbuf b;
     jbuf_init(&b);
     jbuf_append_str(&b, "{\"status\":\"ok\",\"model\":");
@@ -3224,23 +3292,14 @@ static void handle_health(const server_ctx *srv, int client_fd) {
                 srv->ngram_cfg.rank ? "true" : "false",
                 srv->ngram_cfg.adaptive ? "true" : "false",
                 srv->npu_ready ? "true" : "false",
-                srv->npu_ready ? srv->npu_prefill.completed_dense_jobs : (uint64_t) 0,
-                srv->npu_ready ? (srv->npu_prefill.completed_gate_jobs +
-                                  srv->npu_prefill.completed_up_jobs +
-                                  srv->npu_prefill.completed_down_jobs) : (uint64_t) 0,
-                srv->npu_ready ? srv->npu_prefill.routed_npu_rows : (uint64_t) 0,
-                srv->session.n_cached, eh, em);
+                m.dense_jobs, m.moe_jobs, m.routed_rows,
+                m.cached, m.engram_hits, m.engram_misses);
     if (b.data) send_json_response(client_fd, 200, "OK", b.data, b.len);
     jbuf_free(&b);
 }
 
-static void handle_slots(const server_ctx *srv, int client_fd) {
-    uint64_t eh = 0, em = 0;
-    forward_pass_engram_stats(&srv->engine, &eh, &em);
-    int n_valid_ckpts = 0;
-    for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-        if (srv->session.ckpts[i] && srv->session.ckpts[i]->valid) n_valid_ckpts++;
-    }
+static void handle_slots(server_ctx *srv, int client_fd) {
+    const server_stats m = read_stats(srv);
     const int spec_on = srv->enable_ngram || (srv->enable_mtp && srv->mtp_ready);
     const int spec_max = srv->enable_ngram ? (int) srv->ngram_cfg.size_mgram : srv->mtp_draft_max;
     jbuf b;
@@ -3276,24 +3335,18 @@ static void handle_slots(const server_ctx *srv, int client_fd) {
                 srv->is_processing ? "true" : "false",
                 spec_on ? "true" : "false",
                 spec_max,
-                srv->session.n_cached, n_valid_ckpts,
+                m.cached, m.checkpoints,
                 srv->enable_ngram ? "true" : "false",
                 srv->ngram_cfg.size_ngram, srv->ngram_cfg.size_mgram,
                 srv->ngram_cfg.adaptive ? "true" : "false",
                 srv->ngram_cfg.rank ? "true" : "false",
                 (srv->enable_mtp && srv->mtp_ready) ? "true" : "false",
                 srv->mtp_draft_max,
-                srv->session.total_requests, srv->session.total_prompt_tokens,
-                srv->session.total_cached_tokens, srv->session.total_generated_tokens,
-                srv->session.total_ngram_offered, srv->session.total_ngram_accepted,
-                srv->session.total_mtp_offered, srv->session.total_mtp_accepted,
-                eh, em,
-                srv->npu_ready ? srv->npu_prefill.completed_dense_jobs : (uint64_t) 0,
-                srv->npu_ready ? (srv->npu_prefill.completed_gate_jobs +
-                                  srv->npu_prefill.completed_up_jobs +
-                                  srv->npu_prefill.completed_down_jobs) : (uint64_t) 0,
-                srv->npu_ready ? srv->npu_prefill.routed_npu_rows : (uint64_t) 0,
-                srv->engine.expert_cache.cache_hits, srv->engine.expert_cache.cache_misses);
+                m.requests, m.prompt, m.reused, m.generated,
+                m.ngram_offered, m.ngram_accepted, m.mtp_offered, m.mtp_accepted,
+                m.engram_hits, m.engram_misses,
+                m.dense_jobs, m.moe_jobs, m.routed_rows,
+                m.expert_hits, m.expert_misses);
     if (b.data) send_json_response(client_fd, 200, "OK", b.data, b.len);
     jbuf_free(&b);
 }
@@ -3853,10 +3906,10 @@ static void handle_tools_post(const server_ctx *srv, int client_fd,
         call.path    = jobj_str(params, "path");
         call.content = jobj_str(params, "content");
         call.command = jobj_str(params, "command");
-        call.timeout_sec = (int) jobj_num(params, "timeout", 0.0);
-        int off = (int) jobj_num(params, "offset", jobj_num(params, "start_line", 1.0));
-        int lim = (int) jobj_num(params, "limit", 0.0);
-        int end_line = (int) jobj_num(params, "end_line", -1.0);
+        call.timeout_sec = jobj_int(params, "timeout", 0);
+        int off = jobj_int(params, "offset", jobj_int(params, "start_line", 1));
+        int lim = jobj_int(params, "limit", 0);
+        int end_line = jobj_int(params, "end_line", -1);
         if (lim <= 0 && end_line >= off && off > 0) {
             lim = end_line - off + 1;
         }
@@ -4131,11 +4184,13 @@ static void handle_client(server_ctx *srv, int client_fd) {
         const char *cact = creq ? jobj_str(creq, "action") : NULL;
         const char *cid  = creq ? jobj_str(creq, "id") : NULL;
         int matched = 0;
+        pthread_mutex_lock(&srv->exec_mu);
         if (cact && strcmp(cact, "reasoning_end") == 0 && cid && cid[0] &&
             srv->is_processing && strcmp(srv->active_req_id, cid) == 0) {
             __atomic_store_n(&srv->session.force_end_think, 1, __ATOMIC_SEQ_CST);
             matched = 1;
         }
+        pthread_mutex_unlock(&srv->exec_mu);
         jval_free(creq);
         const char *cresp = matched ? "{\"success\":true}" : "{\"success\":false}";
         send_json_response(client_fd, 200, "OK", cresp, strlen(cresp));
@@ -4392,6 +4447,19 @@ static int run_tool_xml_self_tests(void) {
         fprintf(stderr, "[self-test] FAIL case 6 (is_explicit_zero_predict)\n");
         return 1;
     }
+    jval id = { .type = J_NUM, .nval = 1e100 };
+    if (json_token_id(&id, 10) != -1) return 1;
+    id.nval = 1.5;
+    if (json_token_id(&id, 10) != -1) return 1;
+    id.nval = 9;
+    if (json_token_id(&id, 10) != 9 || json_token_id(&id, 9) != -1) return 1;
+    int ids[] = {7, 9};
+    qwen4_session cached = { .tokens = ids, .n_cached = 2, .last_vis_hash = 42 };
+    if (!preencode_hit(&cached, ids, 2, 42) || preencode_hit(&cached, ids, 2, 43) ||
+        preencode_hit(&cached, ids, 2, 0) || preencode_hit(&cached, ids, 3, 42)) {
+        fprintf(stderr, "[self-test] FAIL preencode visual identity\n");
+        return 1;
+    }
     return 0;
 }
 
@@ -4625,6 +4693,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
     server_ctx *srv = calloc(1, sizeof(*srv));
     if (!srv) return 1;
+    srv->req_seq = 0;
+    srv->is_processing = 0;
     pthread_mutex_init(&srv->infer_lock, NULL);
     srv->model_id           = model_id;
     srv->model_path_primary = paths[0];
@@ -4871,6 +4941,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    publish_stats(srv);
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         perror("socket");

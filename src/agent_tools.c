@@ -1354,12 +1354,18 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
     resolve_base_cwd(sb, call->cwd, run_cwd);
 
     int pipefd[2];
+#if defined(__linux__)
+    if (pipe2(pipefd, O_CLOEXEC) != 0) {
+#else
     if (pipe(pipefd) != 0) {
+#endif
         if (out_err_msg) *out_err_msg = strdup("bash: pipe() failed");
         return json_error_fmt("bash: pipe() failed: %s", strerror(errno));
     }
+#if !defined(__linux__)
     (void) fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
     (void) fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+#endif
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -1384,7 +1390,7 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
         (void) dup2(pipefd[1], STDERR_FILENO);
         if (pipefd[1] > STDERR_FILENO) close(pipefd[1]);
 
-        (void) chdir(run_cwd);
+        if (chdir(run_cwd) != 0) _exit(126);
         setenv("TMPDIR", sb->tmp_dir, 1);
         setenv("TMP",    sb->tmp_dir, 1);
         setenv("TEMP",   sb->tmp_dir, 1);
@@ -1471,13 +1477,27 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
     }
 
     close(pipefd[0]);
+    /* EOF only means that stdout/stderr closed. A silent command can still
+     * be running. Keep the same deadline and cancellation checks until exit. */
+    int status = 0;
+    while (!timed_out && !aborted) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) break;
+        if (done < 0 && errno != EINTR) {
+            sb_free(&out);
+            if (out_err_msg) *out_err_msg = strdup("bash: waitpid failed");
+            return json_error_fmt("bash: waitpid failed");
+        }
+        int64_t left = deadline_ms - monotonic_ms();
+        if (left <= 0) timed_out = 1;
+        else if (stop_cb && stop_cb(cb_user)) aborted = 1;
+        else (void) poll(NULL, 0, left < 10 ? (int) left : 10);
+    }
     if (timed_out || aborted) {
         (void) kill(-pid, SIGKILL);
         (void) kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 
     if (truncated) {
         const char *tmsg = "\n[Output truncated at 2000 lines / 50 KB]";
