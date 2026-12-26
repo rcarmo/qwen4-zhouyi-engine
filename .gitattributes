@@ -1,6 +1,11 @@
 # GitHub Linguist metadata: classify C headers as C and mark vendored UI/assets/docs
 *.c linguist-language=C
 *.h linguist-language=C
+src/stb_image.h linguist-vendored=true
+src/quant_iq_tables.h linguist-generated=true
+src/xe/*_spv.h linguist-generated=true
+*.comp linguist-language=GLSL
+*.spv binary
 Makefile linguist-language=Makefile
 *.md linguist-documentation=true
 docs/* linguist-documentation=true
