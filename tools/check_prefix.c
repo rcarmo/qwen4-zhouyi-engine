@@ -1,6 +1,10 @@
 /* Exercise the production checkpoint allocator without loading weights or a device. */
 #define forward_pass_run_multi_ex cancelled_trunk
+#define forward_pass_run_greedy_multi_ex fixture_prompt
+#define forward_pass_run_greedy_ex fixture_decode
 #include "speculative.c"
+#undef forward_pass_run_greedy_multi_ex
+#undef forward_pass_run_greedy_ex
 #undef forward_pass_run_multi_ex
 
 /* Simulate a disconnect after some layers have mutated, before MTP catch-up.
@@ -77,8 +81,80 @@ static int check_cancel(void) {
     return 0;
 }
 
+/* Deterministic target: repeat a 541-token paragraph with a changed counter.
+ * No repeated 8-gram in any 512-token window and no short exact period. */
+static int fixture_token(int i) { return i % 541 ? i % 541 : 1000 + i / 541; }
+
+int fixture_prompt(forward_pass_ctx *ctx, const int *ids, int n, int all, int *out,
+                   float *h, int count, const int *indices, qwen4_state_checkpoint *const *snaps) {
+    (void)ids; (void)all; (void)h; (void)count; (void)indices; (void)snaps;
+    ctx->pos += n;
+    *out = fixture_token(0);
+    return 0;
+}
+
+int fixture_decode(forward_pass_ctx *ctx, const int *ids, int n, int all, int *out,
+                   float *h, int idx, qwen4_state_checkpoint *snap) {
+    (void)ids; (void)all; (void)h; (void)idx; (void)snap;
+    for (int i = 0; i < n; i++) out[i] = fixture_token(ctx->pos++);
+    return 0;
+}
+
+static int check_loop(void) {
+    forward_pass_ctx *f = calloc(1, sizeof(*f));
+    qwen4_session s;
+    CHECK(f);
+    f->context_len = 4096;
+    CHECK(qwen4_session_init(&s, f, NULL) == 0);
+    qwen4_generate_params gp;
+    qwen4_generate_params_default(&gp, 248046);
+    gp.max_tokens = 3000;
+    gp.enable_ngram = gp.use_prefix_cache = 0;
+    gp.output_loop_break = 1;
+    int prompt = 7, out[3000];
+    qwen4_generate_result r;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 3000, NULL, NULL, &r) == 0);
+    CHECK(r.generated_tokens > 1082 && r.generated_tokens < 1500 && r.stopped_loop && !r.stopped_eos);
+    printf("PASS: changing paragraph stopped at %d tokens\n", r.generated_tokens);
+    gp.output_loop_break = 0;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 3000, NULL, NULL, &r) == 0);
+    CHECK(!r.stopped_loop && r.generated_tokens == 3000);
+    gp.output_loop_break = gp.think_loop_break = gp.starts_in_think = 1;
+    gp.think_end_id = 248069;
+    gp.max_tokens = 1400;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 3000, NULL, NULL, &r) == 0);
+    CHECK(r.think_loop_breaks == 1 && !r.stopped_loop && r.generated_tokens == 1400);
+    gp.enable_ngram = 1;
+    gp.think_loop_break = 0;
+    const int budgets[] = {0, 1, 7, 623};
+    for (size_t i = 0; i < sizeof(budgets)/sizeof(*budgets); i++) {
+        int budget = budgets[i];
+        gp.thinking_budget = budget;
+        gp.max_tokens = budget + 4;
+        CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 3000, NULL, NULL, &r) == 0);
+        CHECK(r.generated_tokens == gp.max_tokens && out[budget] == gp.think_end_id);
+        for (int j = 0; j < budget; j++) CHECK(out[j] == fixture_token(j));
+        CHECK(out[budget+1] == fixture_token(budget+1));
+        if (budget == 623) CHECK(r.ngram_accepted > 0);
+    }
+    /* Repeated headings followed by distinct text must not stop a reply. */
+    for (int i = 0; i < 3000; i++) out[i] = i % 32 < 12 ? i % 32 : 1000 + i;
+    for (int n = 96; n <= 3000; n += 16) {
+        CHECK(!repeated_passage(out, n));
+        CHECK(!detect_exact_periodic_tail(out, n));
+    }
+    for (int i = 0; i < 3000; i++) out[i] = i % 1000;
+    CHECK(detect_exact_periodic_tail(out, 3000));
+    CHECK(!repeated_passage(out, 2000));
+    qwen4_session_cleanup(&s);
+    free(f);
+    puts("PASS: reasoning exit, speculative budgets, exact loops and non-looping controls");
+    return 0;
+}
+
 int main(void) {
     CHECK(check_cancel() == 0);
+    CHECK(check_loop() == 0);
     enum { length = 27288 };
     int *ids = calloc(length, sizeof(int));
     qwen4_session s = { .lineage_base_slot = -1, .lineage_prev_out_slot = -1 };

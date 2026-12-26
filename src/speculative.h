@@ -178,7 +178,8 @@ typedef struct {
     int      dry_penalty_last_n;/* default 2048 */
     int      penalize_prompt;   /* 1: include prompt in penalty/DRY window; 0: generated output only */
     int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
-    int      output_loop_break; /* 1: stop cleanly if post-</think> visible output enters 3x verbatim cycle */
+    int      output_loop_break; /* stop repeated visible output, including greedy replies */
+    int      thinking_budget;   /* reasoning tokens per reply, negative disables */
     int      think_start_id;    /* <think> token ID (248068) or -1 */
     int      think_end_id;      /* </think> token ID (248069) or -1 */
     int      starts_in_think;   /* 1 when prompt ends inside an open <think> block */
@@ -205,6 +206,7 @@ typedef struct {
     size_t   evaluated_prompt_tokens;
     int      generated_tokens;
     int      stopped_eos;
+    int      stopped_loop;
     int      stopped_callback;
     double   prefill_ms;
     double   prefill_cpu_ms;   /* host process CPU time spent during prefill */

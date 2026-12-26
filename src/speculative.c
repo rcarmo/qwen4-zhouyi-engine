@@ -2074,17 +2074,18 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
     }
 }
 
-/* Detect verbatim periodic loops (`3x` period `8..384` or `4x` period `2..7`) OR `>= 4x` repeated
+/* Detect verbatim periodic loops (`3x` period `8..2048` or `4x` period `2..7`) OR `>= 4x` repeated
  * 8-gram churn inside a `<think>...</think>` or visible output span (`QwenLM/Qwen4#23`). */
 static int detect_exact_periodic_tail(const int *tokens, size_t n_tokens) {
     if (!tokens || n_tokens < 24u) return 0;
     size_t max_p = n_tokens / 3u;
-    if (max_p > 384u) max_p = 384u;
+    if (max_p > 2048u) max_p = 2048u;
     for (size_t p = 2u; p <= max_p; p++) {
         size_t reps = (p < 8u) ? 4u : 3u;
         if (p * reps < 24u) reps = (24u + p - 1u) / p;
         if (n_tokens < p * reps) continue;
         const int *tail = tokens + (n_tokens - p);
+        if (tail[-1] != tokens[n_tokens - 1u]) continue;
         int all_match = 1;
         for (size_t r = 2u; r <= reps; r++) {
             if (memcmp(tokens + (n_tokens - r * p), tail, p * sizeof(int)) != 0) {
@@ -2095,6 +2096,27 @@ static int detect_exact_periodic_tail(const int *tokens, size_t n_tokens) {
         if (all_match) return 1;
     }
     return 0;
+}
+
+/* A counter, punctuation change or insertion defeats an exact cycle. Require
+ * most of a 96-token tail to occur twice in earlier, disjoint passages.
+ * Only inspect generated tokens; repeated headings alone are insufficient. */
+static int repeated_passage(const int *ids, size_t n) {
+    enum { span = 96, tile = 8, window = 4096 };
+    if (n < 3u * span) return 0;
+    size_t tail = n - span;
+    size_t start = tail > window ? tail - window : 0;
+    int missed = 0;
+    for (size_t t = tail; t < n; t += tile) {
+        int hits = 0;
+        for (size_t j = start; j + tile <= tail; j++) {
+            if (ids[j] != ids[t] || memcmp(ids + j, ids + t, tile * sizeof(int))) continue;
+            if (++hits == 2) break;
+            j += span - 1u;
+        }
+        if (hits < 2 && ++missed > 2) return 0;
+    }
+    return 1;
 }
 
 int qwen4_detect_token_loop(const int *tokens, size_t n_tokens) {
@@ -2138,6 +2160,7 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     params->dry_allowed_length = 2;
     params->dry_penalty_last_n = 2048;
     params->penalize_prompt    = 1;
+    params->thinking_budget    = -1;
     params->think_loop_break   = 0;
     params->output_loop_break  = 0;
     params->think_start_id     = -1;
@@ -3224,23 +3247,24 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                        sess->n_cached > pen_base ? (sess->n_cached - pen_base) : 0u,
                                        params);
     }
-    int id_last = fast_greedy ? prefill_argmax
-                              : sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
-    int ngenerated = 0;
-    if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = id_last;
-    ngenerated++;
-
     const int end_think_tok = (params->think_end_id >= 0) ? params->think_end_id : sess->end_think_id;
     int in_think = params->starts_in_think;
+    int think_left = params->thinking_budget;
+    size_t next_passage_check = 288;
     size_t think_start_pos = n_prompt;
     size_t body_start_pos  = n_prompt;
+    int id_last = (in_think && think_left == 0 && end_think_tok >= 0) ? end_think_tok
+                : fast_greedy ? prefill_argmax
+                : sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
+    int ngenerated = 1;
+    if (out_tokens && out_cap > 0) out_tokens[0] = id_last;
     if (params->think_start_id >= 0 && id_last == params->think_start_id) {
         in_think = 1;
         think_start_pos = n_prompt + 1u;
     } else if (end_think_tok >= 0 && id_last == end_think_tok) {
         in_think = 0;
         body_start_pos = n_prompt + 1u;
-    }
+    } else if (in_think && think_left > 0) think_left--;
 
     if (params->stop_on_eos && is_eos_tok(params, id_last)) {
         res.stopped_eos = 1;
@@ -3278,24 +3302,32 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             __atomic_exchange_n(&sess->force_end_think, 0, __ATOMIC_SEQ_CST) != 0) {
             forced_end_think = 1;
         }
-        /* Automatic `<think>` repetition circuit-breaker (`QwenLM/Qwen4#23`) */
-        if (!forced_end_think && params->think_loop_break && in_think &&
-            end_think_tok >= 0 && sess->n_cached + 1u > think_start_pos) {
+        if (in_think && think_left >= 0 && end_think_tok >= 0) {
+            if (!think_left) forced_end_think = 1;
+            /* Leave room for the sampled token after the accepted draft. */
+            else if (max_draft >= think_left) max_draft = think_left - 1;
+        }
+        if (!forced_end_think && ((in_think && params->think_loop_break && end_think_tok >= 0) ||
+                                  (!in_think && params->output_loop_break))) {
             sess->tokens[sess->n_cached] = id_last;
-            if (qwen4_detect_token_loop(sess->tokens + think_start_pos,
-                                        (sess->n_cached + 1u) - think_start_pos)) {
+            const size_t start = in_think ? think_start_pos : body_start_pos;
+            const int *span = sess->tokens + start;
+            size_t len = sess->n_cached + 1u - start;
+            int loop = in_think ? qwen4_detect_token_loop(span, len)
+                                : detect_exact_periodic_tail(span, len);
+            /* Batch lengths vary under MTP and n-gram speculation. Never
+             * depend on landing on an exact multiple of the check interval. */
+            if ((size_t)ngenerated >= next_passage_check) {
+                next_passage_check = (size_t)ngenerated + 16u;
+                loop |= repeated_passage(span, len);
+            }
+            if (loop && !in_think) {
+                res.stopped_loop = 1;
+                break;
+            }
+            if (loop) {
                 forced_end_think = 1;
                 res.think_loop_breaks++;
-            }
-        }
-        /* Post-`</think>` visible output / tool-call 3x periodic loop circuit-breaker */
-        if (!in_think && params->output_loop_break &&
-            sess->n_cached + 1u >= body_start_pos + 36u) {
-            sess->tokens[sess->n_cached] = id_last;
-            if (detect_exact_periodic_tail(sess->tokens + body_start_pos,
-                                           (sess->n_cached + 1u) - body_start_pos)) {
-                res.stopped_eos = 1;
-                break;
             }
         }
         if (forced_end_think) max_draft = 0;
@@ -3356,11 +3388,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         if (!forced_end_think && max_draft > 0 && allow_step_ngram) {
             n_draft = (int) session_ngram_propose_indexed(sess, &params->ngram, &ngram_st,
                                                           id_last, max_draft, draft);
-            if (n_draft > 0) {
-                used_ngram = 1;
-                res.ngram_drafts++;
-                res.ngram_offered += (uint64_t) n_draft;
-            }
+            used_ngram = n_draft > 0;
         }
         int alt_tok0 = -1;
         float mtp_p1 = 0.0f, mtp_p2 = 0.0f;
@@ -3387,11 +3415,28 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     }
                 }
                 used_mtp = 1;
-                res.mtp_drafts++;
-                res.mtp_offered += (uint64_t) n_draft;
             }
         }
 
+        /* A draft that reopens reasoning must end the batch at that marker.
+         * Otherwise tokens beyond a zero/small budget could already be committed. */
+        if (think_left >= 0 && params->think_start_id >= 0) {
+            for (int i = 0; i < n_draft; i++) {
+                if (draft[i] == params->think_start_id) {
+                    n_draft = i;
+                    if (n_mtp_ext > 0) n_mtp_ext = i > 0 ? i - 1 : 0;
+                    break;
+                }
+            }
+            if (alt_tok0 == params->think_start_id) alt_tok0 = -1;
+        }
+        if (n_draft && used_ngram) {
+            res.ngram_drafts++;
+            res.ngram_offered += (uint64_t) n_draft;
+        } else if (n_draft && used_mtp) {
+            res.mtp_drafts++;
+            res.mtp_offered += (uint64_t) n_draft;
+        }
         const float tree2_p1_max = fast_greedy ? 0.55f : 0.65f;
         const float tree2_p2_min = fast_greedy ? 0.25f : 0.18f;
         const int use_tree2 = (used_mtp && n_draft == 1 && !forced_end_think &&
@@ -3595,12 +3640,12 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         }
 
         const int64_t verify_elapsed_us = spec_now_us() - verify_t0_us;
-        if (used_ngram) {
+        if (n_draft && used_ngram) {
             res.ngram_accepted += (uint64_t) (hit_stop ? (accepted + 1) : accepted);
             qwen4_ngram_observe(&params->ngram, &ngram_st,
                                 n_draft, hit_stop ? (accepted + 1) : accepted,
                                 verify_elapsed_us);
-        } else if (used_mtp) {
+        } else if (n_draft && used_mtp) {
             res.mtp_accepted += (uint64_t) (hit_stop ? (accepted + 1) : accepted);
             if (n_mtp_ext > 0) {
                 if (accepted >= 2) {
@@ -3653,7 +3698,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             } else if (end_think_tok >= 0 && tok == end_think_tok) {
                 in_think = 0;
                 body_start_pos = base_pos + 2u + (size_t) a;
-            }
+            } else if (in_think && think_left > 0) think_left--;
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = tok;
             int idx = ngenerated++;
             committed_out++;
@@ -3674,7 +3719,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             } else if (end_think_tok >= 0 && id_last == end_think_tok) {
                 in_think = 0;
                 body_start_pos = sess->n_cached + 1u;
-            }
+            } else if (in_think && think_left > 0) think_left--;
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = id_last;
             int idx = ngenerated++;
             committed_out++;
