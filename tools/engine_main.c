@@ -228,7 +228,9 @@ static int generate_speculative(const char *prompt, int max_tokens,
         qwen4_vision_ctx vis;
         int nx = 0, ny = 0;
         double tv0 = now_ms();
-        if (qwen4_vision_load(&vis, sopts->mmproj_model, sopts->compact_mmproj) != 0 ||
+        int vrc = qwen4_vision_load(&vis, sopts->mmproj_model, sopts->compact_mmproj);
+        if (vrc == 0 && npu_ready) vis.npu = &npu_prefill;
+        if (vrc != 0 ||
             qwen4_vision_encode_file(&vis, sopts->image_path,
                                      QWEN4_VIS_DEFAULT_MIN_PIXELS, 524288LL,
                                      &vis_embd, &nx, &ny) != 0) {

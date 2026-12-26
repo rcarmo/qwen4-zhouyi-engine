@@ -223,6 +223,17 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
   - Restored `0`-ULP `2`-way `wy_gemm_4x4_neon` (`KK`/`KQ` + single-pass `P_mat`/`U_mat`) and SVE `gdn_scale_dot_cow_128`/`gdn_mad_dot_128` interior-snapshot GDN parity, added SVE2 single-team fused `matmul_multi_q8_0_prequant_cpu`, `matmul_dual_{q2k,q4k}_q8k_prequant`, `matmul_q8k_any_indexed` (`Q4_K`), zero-heap single-team `T = 1..4` SVE2 `hc_mix`, and shared fallback `hc_mix` scratch (`-7.1 GiB` at `T = 1344`), plus automatic `/dev/aipu` `--npu` detection in `engine_server`.
   - Verified on CIX P1: `make validate-paths all check-offline check-repair check-webui`, ASan+UBSan `make check-offline`, **`make check-shards` (`100%` bit-exact 882-tensor + greedy + `vllm#75424` + `vllm#75697`)**, `make hw-m1` (`M1 PASS`), and `make hw-prefill` (`6.12 ms` warm vs `101.55 ms` CPU, `aipu_refcnt = 0`).
   - Measured new CIX P1 performance highs: **`13.49 tok/s` (`74.14 ms/tok`)** target-only `T = 1` (**`+76.1%`** vs `llama.cpp`), **`83.2 ms`** cached TTFT, **`16.97–16.98 tok/s`** `MTP2` C-code decode (`23/23` = `100%` MTP accept on `ABS(x)`), **`43.90 tok/s`** cold `1,834`-token `--npu` `MTP2 + N-Gram` prefill, and **`1.9 GiB`** active `128K`-ctx service RSS (`42.4 GiB` `MemAvailable`) on redeployed `qwen4-zhouyi-engine.service` (`:9932`).
+- [x] **I4 — Complete `xe` -> `cix` Kernel Parity (`I8MM` `vmmlaq`/`vusmmlaq`, `vbfmmlaq_f32`, `q2h_mx4_sve128`, `qsa_flash8_gqa_neon`, Fused MoE, NEON Conv1D/Exp/Sampler, & NPU+NEON `--mmproj` Vision).**
+  - Implemented all eight remaining `xe` kernel & vision techniques in `src/cix/quant_sve.{h,c}`, `src/{quant,layers,engine,speculative,vision}.c`, and `docs/prefill-and-quantization-pipelines.md`:
+    1. `q2h_mx4_sve128` (`M = 2..8`) + `q2h_quad_sve128` (`M = 1`) multi-row `151.5 MiB` `output_q2h` head;
+    2. Single-team fused `shared_expert` + 32-subtile routed MoE (`nth >= 8`) on `T = 1..4` decode;
+    3. Armv8.6 `I8MM` (`vmmlaq_s32` `cix_q8_pack_mx4_i8mm` + `vusmmlaq_s32` pre-scaled `cix_q2k_mm_i8mm` & `cix_q4k_mm_i8mm`, 32 MACs/insn, zero horizontal reductions);
+    4. `qsa_flash8_gqa_neon` (`8`-query × `16`-key `16 KiB` L1d online-softmax Flash-GQA, verified in `check_qsa`);
+    5. Cephes `cix_exp_ps_neon` (`silu`/`sigmoid`) + pre-transposed `cix_ple_conv1d_8192_neon` & `cix_ssm_conv1d_128_neon`;
+    6. Hardware `+bf16` `vbfmmlaq_f32` single-team 2D `cix_bf16_mm_2d`;
+    7. NEON fast-skip `spec_argmax_neon` & `spec_topk_scan_neon` (`vcgeq_f32` + `vmaxvq_u32`);
+    8. Installed official `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`SHA-256 a9a7a9f7...`) and added NEON `dot72_4q` ViT FlashAttention + `ZHOUYI_KERN_Q8F` (`slots 256..309`) `/dev/aipu` vision offload.
+  - Verified all offline, ASan+UBSan, `check-shards` (`100%` bit-exact), `hw-m1`, and `hw-prefill` (`5.958 ms` warm vs `131.7 ms` CPU) gates; CIX P1 C-code decode jumped to **`18.23–18.94 tok/s` (`52.81 ms/tok`)**, cold `1,834`-tok `--npu` prefill jumped to **`47.33 tok/s` (`-46.9 s` CPU time)**, and live `:9932` Apollo 11 NYT (`test-1.jpeg`) multimodal OCR passed exact fine-print (`JULY 21, 1969`, `MEN WALK ON MOON`, `10 CENTS`) at **`37.24 tok/s` prefill, `75.7 ms` cached TTFT, and `17.79 tok/s` decode** (`npu_dense_jobs = 301`, `1.0 GiB` startup RSS).
 
 ---
 
@@ -261,23 +272,24 @@ Engine source & vendored Llama Web UI SHA-256s (26 Dec 2026):
 ```text
 7e8dbf0742f96a54cbf6d23e1bdbb44b0182d71b7f7350175a13fa7e9dffc1e1  src/hw_caps.h
 2e50a9d2702a9081982d3035eb9c96b037f11cfe80120b240606d8a53fe0f8e9  src/gguf.c
-5d85ae0ed572a998be977d6d5c9114ab173297e0fb259dfb2a58e9fe1763d677  src/quant.c
+2978eed52d4edabb37ca4708407ff713e13a4d31ab671e041781e18d4745e353  src/quant.c
 4f613d79135760cd553664465f5fddb94ec7e0c2499e0f2afbfd87bd72efdd38  src/quant_generic.c
 28f2572c23d35edce8baa15876a632e6d3dfa652a0a1590d7677491722f638ae  src/tokenizer.c
-5c0cb44ca622d47b79a102fa3bc5e1d692be5e01c97c8fa1d04c3feea3adf15e  src/layers.c
-d614e9fdee47c935891b1b2f89583c3ec410fc34d30fc325e6d99079c5d150ec  src/engine.c
-758c8225098dc77621f1e489f8dfb293f0458ce7f802abaac4aa280462433a29  src/speculative.c
-84e0b8527468533fb590cad5e5fc6d7ff12ced17c839795fb4cdbef71d15adef  src/vision.c
-8a3f35b80558ebeca0567a6481865d0709fad8dc67aadbbbe25dda6d51af832d  src/agent_tools.c
+51366b5577ae12353c479874aff23fcd6c8ac15f6d74d1b84e2fba91b3968cff  src/layers.c
+e4d38e5dabb5d220a1cce8529ac05046b0e296d4abf54d170db370b82c9cf3e8  src/engine.c
+81341a52d786560285718320ac925a7915ebd81070493e0a1595baa3e2f69428  src/speculative.c
+a2c0ba4f70051a6e979c7b06184f90a6fd55ee805d64196ec832017af3af7b80  src/vision.c
+7a67e7f6d48d1239012122d0bc9f027fd113ad22fe046cdb6e79eb15019447bd  src/agent_tools.c
 3d3e2ed186118390dff6ca16a6bd11c91ab4e2c0943ab5d32e5229d7d507f2d1  src/cix/zhouyi.c
 179eef9824d78f8f293b1b08de45627dea4408d8ea1a29d3386255ae02af9687  src/cix/zhouyi_tec.c
 403ff122a744dbd96508451e0a281afa3bb81445aa92deb0b1b6c6d3c7550cd5  src/cix/npu_prefill.c
-10fef6472df570886573356b12490fc62878341aa17c2a1802e90ed393087248  src/cix/quant_sve.c
+b4e316ec1f76ababbab5fa29dd0b4c3729055a80f6ed6407a94e5782dedf3ded  src/cix/quant_sve.c
+6987e2bee8aa2ba971caccf3bda0d0f7f198e578adb1172b6e8579ffe65b11be  src/cix/quant_sve.h
 b894d141db7a2b049fe1abc7dfe500c70123c8b6dd2cad1086f8804c4bd3e170  src/xe/xe_backend.c
 abf915721bd1bb1dbbc3427fc8ccea550163a254a116ac1330d341b2b6ee9b95  src/xe/quant_simd.c
-2374941bffe24fd26586bf09d35d77ea9315293cf280835b8d5fd82c96e3900b  tools/engine_main.c
-a3be6bd39f6eaeb7d26138a243dd413bf9d82c3cb68240852769c941423bc2b3  tools/engine_server.c
-f34c240fc419042c357e1607681bdf2fc8a4e43fd647b80269f73893e2a2fc64  tools/check_cpu.c
+d0960db6ca3a3e2c4e7a1910a8b6d55a4642c08400e85c4b8b6bff80ad231e99  tools/engine_main.c
+16ad565023857544b8a3ef7f2f14dfe192795d9ed6cefb23dfee0707b0d02193  tools/engine_server.c
+4ec823b0aa8371199e9fcdc27c35a82afc406e8fabb644557b5aec6202c9a07c  tools/check_cpu.c
 2e1c165c5cdcaf6b126fbc8ef26481c7a314ed61c59b34f749ccff712688bdcb  tools/m2_replay.c
 f0b241870084a75749258313898f847b7d48e439ec09b61d7f94822bceeee41f  webui/index.html
 d241c307c10b742605ed4f7e9e0cb3b1a133b74e41a951c8fde4586e138a94f4  webui/build.json

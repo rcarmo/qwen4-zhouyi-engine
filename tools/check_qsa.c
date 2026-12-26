@@ -79,11 +79,17 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--bench")) {
         return fixture(4096, 96, 1) || fixture(16384, 96, 1);
     }
-    CHECK(!fixture(61, 7, 0));
-    CHECK(!fixture(253, 7, 0));
-    CHECK(!fixture(2043, 8, 0));
-    CHECK(!fixture(2044, 8, 0));
-    CHECK(!fixture(8191, 9, 0));
-    puts("  PASS [QSA] projected attention vs scalar reference: 64/256 boundaries, sparse pools, ties and tails");
+    for (int compact = 0; compact <= 1; compact++) {
+        if (compact) setenv("QWEN4_COMPACT_HC", "1", 1);
+        else unsetenv("QWEN4_COMPACT_HC");
+        CHECK(!fixture(61, 7, 0));
+        CHECK(!fixture(253, 7, 0));
+        CHECK(!fixture(512, 12, 0)); /* exercises 8-query Flash-GQA (`pos < 2048, rows >= 8`) */
+        CHECK(!fixture(2043, 8, 0));
+        CHECK(!fixture(2044, 8, 0));
+        CHECK(!fixture(8191, 9, 0));
+    }
+    unsetenv("QWEN4_COMPACT_HC");
+    puts("  PASS [QSA] projected attention vs scalar reference: 64/256 boundaries, Flash8, sparse pools, ties and tails");
     return 0;
 }

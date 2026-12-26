@@ -19,6 +19,27 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#ifdef __ARM_FEATURE_SVE
+#include <arm_sve.h>
+#endif
+#include "quant_sve.h"
+static inline int moe_madd_check_2048_neon(float *dst, const float *eo, float w) {
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
+    uint32x4_t bad = vdupq_n_u32(0u);
+    float32x4_t vw = vdupq_n_f32(w);
+    for (int d = 0; d < QWEN4_N_EMBD; d += 8) {
+        float32x4_t v0 = vfmaq_f32(vld1q_f32(dst + d + 0), vld1q_f32(eo + d + 0), vw);
+        float32x4_t v1 = vfmaq_f32(vld1q_f32(dst + d + 4), vld1q_f32(eo + d + 4), vw);
+        vst1q_f32(dst + d + 0, v0);
+        vst1q_f32(dst + d + 4, v1);
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask));
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask));
+    }
+    return vmaxvq_u32(bad) != 0u ? -1 : 0;
+}
+#endif
 #if defined(__x86_64__)
 #include <immintrin.h>
 #include "quant_simd.h"
@@ -85,6 +106,16 @@ static inline void moe_swiglu_apply(float *dst, const float *gs, const float *us
         for (size_t i = 0; i < n; i++) dst[i] *= us[i];
         return;
     }
+#elif defined(__aarch64__)
+    if (qwen4_compact_hc_enabled()) {
+        cix_silu_vec_neon(dst, gs, n);
+        size_t i = 0;
+        for (; i + 4u <= n; i += 4u) {
+            vst1q_f32(dst + i, vmulq_f32(vld1q_f32(dst + i), vld1q_f32(us + i)));
+        }
+        for (; i < n; i++) dst[i] *= us[i];
+        return;
+    }
 #endif
     for (size_t i = 0; i < n; i++) {
         float g = gs[i];
@@ -96,6 +127,8 @@ static inline void moe_swiglu_apply(float *dst, const float *gs, const float *us
 static inline int moe_madd_check_2048(float *dst, const float *eo, float w) {
 #if defined(__x86_64__)
     if (qwen4_x86_get_kernels()->has_avx2) return moe_madd_check_2048_x86(dst, eo, w);
+#elif defined(__aarch64__)
+    return moe_madd_check_2048_neon(dst, eo, w);
 #endif
     for (int d = 0; d < QWEN4_N_EMBD; d++) {
         dst[d] += w * eo[d];
@@ -1050,8 +1083,12 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         int fused_sh = 0;
 #if defined(__x86_64__)
         const qwen4_x86_kernels *xk_m = qwen4_x86_get_kernels();
-        if (nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type) &&
+        if (nth_moe >= 8 && ggml_is_q8k_type(blk->down_exp_type) &&
             xk_m->has_avx2 && xk_m->q8_mx4 && xk_m->q8_prep && xk_m->silu_vec) {
+            fused_sh = 1;
+        }
+#elif defined(__ARM_FEATURE_SVE)
+        if (nth_moe >= 8 && ggml_is_q8k_type(blk->down_exp_type) && svcntb() == 16) {
             fused_sh = 1;
         }
 #endif
@@ -1060,7 +1097,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             else memcpy(ffn_out, sh_out, QWEN4_N_EMBD * sizeof(float));
         }
 
-        if (!any_exp_fail && nth_moe > 8 && ggml_is_q8k_type(blk->down_exp_type)) {
+        if (!any_exp_fail && nth_moe >= 8 && ggml_is_q8k_type(blk->down_exp_type)) {
             float act_all[QWEN4_TOP_K][QWEN4_FFN_EXP];
             uint8_t act_q8k[QWEN4_TOP_K][(QWEN4_FFN_EXP / 256) * 292];
             const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
@@ -1073,6 +1110,13 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             if (fused_sh) {
                 q8_0_quant_row(ffn_in, sh_xq8, QWEN4_N_EMBD);
                 xk_m->q8_prep(sh_xq8, 64u * 34u, 1u, 64u, sh_xad, sh_xas);
+            }
+#elif defined(__ARM_FEATURE_SVE)
+            uint8_t sh_xq8[64u * 34u], sh_aq8[16u * 34u];
+            float   sh_act[QWEN4_FFN_EXP], sh_sg = 0.0f;
+            const int fast_sh = qwen4_compact_hc_enabled();
+            if (fused_sh) {
+                q8_0_quant_row(ffn_in, sh_xq8, QWEN4_N_EMBD);
             }
 #endif
 #ifdef _OPENMP
@@ -1106,6 +1150,25 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         for (size_t c = 0; c < 4u; c++) sh_act[r0 + c] = sg4[c] * u4[c];
                     }
                 }
+#elif defined(__ARM_FEATURE_SVE)
+                if (fused_sh) {
+                    const uint8_t *wg = (const uint8_t *) blk->shared_expert.gate_weight;
+                    const uint8_t *wu = (const uint8_t *) blk->shared_expert.up_weight;
+                    size_t pb = 0, pe = 256u;
+                    qwen4_omp_range(256u, tid, nth, &pb, &pe);
+                    for (size_t p = pb; p < pe; p++) {
+                        size_t r0 = 2u * p;
+                        float g2[2], u2[2];
+                        q8_0_q8_0_dot_pair_sve128(sh_xq8, wg + (r0 + 0u) * (64u * 34u),
+                                                  wg + (r0 + 1u) * (64u * 34u), 64u, &g2[0], &g2[1]);
+                        q8_0_q8_0_dot_pair_sve128(sh_xq8, wu + (r0 + 0u) * (64u * 34u),
+                                                  wu + (r0 + 1u) * (64u * 34u), 64u, &u2[0], &u2[1]);
+                        for (int c = 0; c < 2; c++) {
+                            float gv = g2[c];
+                            sh_act[r0 + (size_t) c] = (gv / (1.0f + expf(-gv))) * u2[c];
+                        }
+                    }
+                }
 #endif
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1) nowait
@@ -1132,6 +1195,15 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                     if (!isfinite(sh_sg)) any_exp_fail = 1;
                     xk_m->q8_prep(sh_aq8, 16u * 34u, 1u, 16u, sh_aad, sh_aas);
                 }
+#elif defined(__ARM_FEATURE_SVE)
+                if (fused_sh && tid == 0) {
+                    q8_0_quant_row(sh_act, sh_aq8, QWEN4_FFN_EXP);
+                    float dot = 0.0f;
+                    if (fast_sh) dot = cix_dot2048_neon(ffn_in, blk->shared_expert.gate_inp_weight);
+                    else for (int d = 0; d < QWEN4_N_EMBD; d++) dot += ffn_in[d] * blk->shared_expert.gate_inp_weight[d];
+                    sh_sg = 1.0f / (1.0f + expf(-dot));
+                    if (!isfinite(sh_sg)) any_exp_fail = 1;
+                }
 #endif
                 for (int k = tid; k < QWEN4_TOP_K; k += nth) {
                     if (!any_exp_fail) q8k_quant_row(act_all[k], act_q8k[k], QWEN4_FFN_EXP);
@@ -1156,6 +1228,22 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                             ffn_out[d0 + c] = v;
                             if (!isfinite(v)) any_exp_fail = 1;
                         }
+                    }
+                }
+#elif defined(__ARM_FEATURE_SVE)
+                if (fused_sh && !any_exp_fail) {
+                    const uint8_t *wd = (const uint8_t *) blk->shared_expert.down_weight;
+                    size_t pb = 0, pe = 1024u;
+                    qwen4_omp_range(1024u, tid, nth, &pb, &pe);
+                    for (size_t p = pb; p < pe; p++) {
+                        size_t d0 = 2u * p;
+                        float d2[2];
+                        q8_0_q8_0_dot_pair_sve128(sh_aq8, wd + (d0 + 0u) * (16u * 34u),
+                                                  wd + (d0 + 1u) * (16u * 34u), 16u, &d2[0], &d2[1]);
+                        float v0 = d2[0] * sh_sg, v1 = d2[1] * sh_sg;
+                        ffn_out[d0 + 0u] = v0;
+                        ffn_out[d0 + 1u] = v1;
+                        if (!isfinite(v0) || !isfinite(v1)) any_exp_fail = 1;
                     }
                 }
 #endif
@@ -1288,8 +1376,13 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 #endif
 #if defined(__x86_64__)
             const qwen4_x86_kernels *xk_s = qwen4_x86_get_kernels();
-            if (n_rows <= 4u && nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u &&
+            if (n_rows <= 4u && nth_s >= 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u &&
                 xk_s->has_avx2 && xk_s->q8_mx4 && xk_s->q8_prep && xk_s->silu_vec) {
+                fused_sh_s = 1;
+            }
+#elif defined(__ARM_FEATURE_SVE)
+            if (n_rows <= 4u && nth_s >= 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u &&
+                svcntb() == 16) {
                 fused_sh_s = 1;
             }
 #endif
@@ -1297,7 +1390,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 if (shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out) != 0) fail_s = 1;
                 else memcpy(ffn_out, sh_out, n_rows * QWEN4_N_EMBD * sizeof(float));
             }
-            if (!fail_s && nth_s > 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u) {
+            if (!fail_s && nth_s >= 8 && ggml_is_q8k_type(blk->down_exp_type) && n_act < 32u) {
                 /* Single OpenMP team fuses shared_expert + sub-tiled routed experts via static qwen4_omp_range! */
                 float act_s_stk[32 * QWEN4_FFN_EXP];
                 uint8_t act_qs_stk[32 * (QWEN4_FFN_EXP / 256u) * 292u];
@@ -1316,6 +1409,15 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, sh_xq8 + t * (64u * 34u), QWEN4_N_EMBD);
                     }
                     xk_s->q8_prep(sh_xq8, 64u * 34u, n_rows, 64u, sh_xad, sh_xas);
+                }
+#elif defined(__ARM_FEATURE_SVE)
+                uint8_t sh_xq8[4u * 64u * 34u], sh_aq8[4u * 16u * 34u];
+                float   sh_act[4u * QWEN4_FFN_EXP], sh_sg[4];
+                const int fast_sh_s = qwen4_compact_hc_enabled();
+                if (fused_sh_s) {
+                    for (size_t t = 0; t < n_rows; t++) {
+                        q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, sh_xq8 + t * (64u * 34u), QWEN4_N_EMBD);
+                    }
                 }
 #endif
 #ifdef _OPENMP
@@ -1357,6 +1459,46 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                             }
                         }
                     }
+#elif defined(__ARM_FEATURE_SVE)
+                    if (fused_sh_s) {
+                        const uint8_t *wg = (const uint8_t *) blk->shared_expert.gate_weight;
+                        const uint8_t *wu = (const uint8_t *) blk->shared_expert.up_weight;
+                        size_t pb = 0, pe = 256u;
+                        qwen4_omp_range(256u, tid, nth, &pb, &pe);
+                        for (size_t p = pb; p < pe; p++) {
+                            size_t r0 = 2u * p;
+                            const uint8_t *g0 = wg + (r0 + 0u) * (64u * 34u), *g1 = wg + (r0 + 1u) * (64u * 34u);
+                            const uint8_t *u0 = wu + (r0 + 0u) * (64u * 34u), *u1 = wu + (r0 + 1u) * (64u * 34u);
+                            float g2[4][2], u2[4][2];
+                            if (n_rows == 4u) {
+                                q8_0_q8_0_dot_4x2_sve128(sh_xq8, 64u * 34u, g0, g1, 64u, g2[0], g2[1], g2[2], g2[3], 1u);
+                                q8_0_q8_0_dot_4x2_sve128(sh_xq8, 64u * 34u, u0, u1, 64u, u2[0], u2[1], u2[2], u2[3], 1u);
+                            } else if (n_rows == 3u) {
+                                q8_0_q8_0_dot_3x2_sve128(sh_xq8, 64u * 34u, g0, g1, 64u, g2[0], g2[1], g2[2], 1u);
+                                q8_0_q8_0_dot_3x2_sve128(sh_xq8, 64u * 34u, u0, u1, 64u, u2[0], u2[1], u2[2], 1u);
+                            } else if (n_rows == 2u) {
+                                q8_0_q8_0_dot_2x2_sve128(sh_xq8, 64u * 34u, g0, g1, 64u, g2[0], g2[1], 1u);
+                                q8_0_q8_0_dot_2x2_sve128(sh_xq8, 64u * 34u, u0, u1, 64u, u2[0], u2[1], 1u);
+                            } else {
+                                q8_0_q8_0_dot_pair_sve128(sh_xq8, g0, g1, 64u, &g2[0][0], &g2[0][1]);
+                                q8_0_q8_0_dot_pair_sve128(sh_xq8, u0, u1, 64u, &u2[0][0], &u2[0][1]);
+                            }
+                            if (fast_sh_s) {
+                                float sg2[8];
+                                cix_silu_vec_neon(sg2, &g2[0][0], n_rows * 2u);
+                                for (size_t t = 0; t < n_rows; t++) {
+                                    sh_act[t * QWEN4_FFN_EXP + r0 + 0u] = sg2[t * 2u + 0u] * u2[t][0];
+                                    sh_act[t * QWEN4_FFN_EXP + r0 + 1u] = sg2[t * 2u + 1u] * u2[t][1];
+                                }
+                            } else {
+                                for (size_t t = 0; t < n_rows; t++) {
+                                    float gv0 = g2[t][0], gv1 = g2[t][1];
+                                    sh_act[t * QWEN4_FFN_EXP + r0 + 0u] = (gv0 / (1.0f + expf(-gv0))) * u2[t][0];
+                                    sh_act[t * QWEN4_FFN_EXP + r0 + 1u] = (gv1 / (1.0f + expf(-gv1))) * u2[t][1];
+                                }
+                            }
+                        }
+                    }
 #endif
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1) nowait
@@ -1391,6 +1533,18 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                         }
                         xk_s->q8_prep(sh_aq8, 16u * 34u, n_rows, 16u, sh_aad, sh_aas);
                     }
+#elif defined(__ARM_FEATURE_SVE)
+                    if (fused_sh_s && tid == 0) {
+                        for (size_t t = 0; t < n_rows; t++) {
+                            q8_0_quant_row(sh_act + t * QWEN4_FFN_EXP, sh_aq8 + t * (16u * 34u), QWEN4_FFN_EXP);
+                            const float *xr = ffn_in + t * QWEN4_N_EMBD;
+                            float dot = 0.0f;
+                            if (fast_sh_s) dot = cix_dot2048_neon(xr, blk->shared_expert.gate_inp_weight);
+                            else for (int d = 0; d < QWEN4_N_EMBD; d++) dot += xr[d] * blk->shared_expert.gate_inp_weight[d];
+                            sh_sg[t] = 1.0f / (1.0f + expf(-dot));
+                            if (!isfinite(sh_sg[t])) fail_s = 1;
+                        }
+                    }
 #endif
                     for (size_t p = (size_t) tid; p < tot_s; p += (size_t) nth) {
                         if (!fail_s) {
@@ -1422,6 +1576,32 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                                     yo[c] = v;
                                     if (!isfinite(v)) fail_s = 1;
                                 }
+                            }
+                        }
+                    }
+#elif defined(__ARM_FEATURE_SVE)
+                    if (fused_sh_s && !fail_s) {
+                        const uint8_t *wd = (const uint8_t *) blk->shared_expert.down_weight;
+                        size_t pb = 0, pe = 1024u;
+                        qwen4_omp_range(1024u, tid, nth, &pb, &pe);
+                        for (size_t p = pb; p < pe; p++) {
+                            size_t d0 = 2u * p;
+                            const uint8_t *w0 = wd + (d0 + 0u) * (16u * 34u), *w1 = wd + (d0 + 1u) * (16u * 34u);
+                            float d2[4][2];
+                            if (n_rows == 4u) {
+                                q8_0_q8_0_dot_4x2_sve128(sh_aq8, 16u * 34u, w0, w1, 16u, d2[0], d2[1], d2[2], d2[3], 1u);
+                            } else if (n_rows == 3u) {
+                                q8_0_q8_0_dot_3x2_sve128(sh_aq8, 16u * 34u, w0, w1, 16u, d2[0], d2[1], d2[2], 1u);
+                            } else if (n_rows == 2u) {
+                                q8_0_q8_0_dot_2x2_sve128(sh_aq8, 16u * 34u, w0, w1, 16u, d2[0], d2[1], 1u);
+                            } else {
+                                q8_0_q8_0_dot_pair_sve128(sh_aq8, w0, w1, 16u, &d2[0][0], &d2[0][1]);
+                            }
+                            for (size_t t = 0; t < n_rows; t++) {
+                                float v0 = d2[t][0] * sh_sg[t], v1 = d2[t][1] * sh_sg[t];
+                                ffn_out[t * QWEN4_N_EMBD + d0 + 0u] = v0;
+                                ffn_out[t * QWEN4_N_EMBD + d0 + 1u] = v1;
+                                if (!isfinite(v0) || !isfinite(v1)) fail_s = 1;
                             }
                         }
                     }

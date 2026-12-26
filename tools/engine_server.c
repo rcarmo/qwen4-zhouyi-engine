@@ -4928,6 +4928,9 @@ int main(int argc, char **argv) {
                     srv->mtp.qsa.npu = &srv->npu_prefill;
                     srv->mtp.hc_attn.npu = &srv->npu_prefill;
                 }
+                if (srv->vision_ready) {
+                    srv->vision.npu = &srv->npu_prefill;
+                }
             }
         }
     }
@@ -5151,6 +5154,7 @@ shutdown:
     srv->engine.npu_dev = NULL;
     srv->mtp.qsa.npu = NULL;
     srv->mtp.hc_attn.npu = NULL;
+    srv->vision.npu = NULL;
     for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
         free_parsed_tool_calls(srv->reply_cache[i].tools, srv->reply_cache[i].n_tools);
         free(srv->reply_cache[i].content);

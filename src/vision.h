@@ -86,6 +86,7 @@ typedef struct {
     uint8_t       *owned_ffn_down_q8;
     const void    *xe_arena_anchors[8];
     int            n_xe_arenas;
+    struct prefill_ctx *npu;
 
     /* Persistent high-water ViT execution workspace (zero malloc/free on warm images) */
     size_t         ws_pos_cap;
