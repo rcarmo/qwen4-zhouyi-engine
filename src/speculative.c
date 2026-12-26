@@ -12,6 +12,135 @@ typedef struct {
     float prob;
 } tok_cand_t;
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#include "quant_sve.h"
+
+static inline float spec_max_logit_neon(const float *logits, int n) {
+    float32x4_t m0 = vld1q_f32(logits);
+    float32x4_t m1 = m0, m2 = m0, m3 = m0;
+    int i = 4;
+    for (; i + 15 < n; i += 16) {
+        m0 = vmaxnmq_f32(m0, vld1q_f32(logits + i +  0));
+        m1 = vmaxnmq_f32(m1, vld1q_f32(logits + i +  4));
+        m2 = vmaxnmq_f32(m2, vld1q_f32(logits + i +  8));
+        m3 = vmaxnmq_f32(m3, vld1q_f32(logits + i + 12));
+    }
+    float mv = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3)));
+    for (; i < n; i++) {
+        if (logits[i] > mv) mv = logits[i];
+    }
+    return mv;
+}
+
+static inline int spec_argmax_neon(const float *logits, int n) {
+    float mv = spec_max_logit_neon(logits, n);
+    float32x4_t vmv = vdupq_n_f32(mv);
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        uint32x4_t c0 = vceqq_f32(vld1q_f32(logits + i +  0), vmv);
+        uint32x4_t c1 = vceqq_f32(vld1q_f32(logits + i +  4), vmv);
+        uint32x4_t c2 = vceqq_f32(vld1q_f32(logits + i +  8), vmv);
+        uint32x4_t c3 = vceqq_f32(vld1q_f32(logits + i + 12), vmv);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3))) != 0u) {
+            for (int k = 0; k < 16; k++) {
+                if (logits[i + k] == mv) return i + k;
+            }
+        }
+    }
+    for (; i < n; i++) {
+        if (logits[i] == mv) return i;
+    }
+    return 0;
+}
+
+static inline int spec_topk_scan_neon(const float *logits, int n, int K,
+                                      float min_logit, tok_cand_t *top) {
+    int count = 0;
+    float floor_l = min_logit;
+    float32x4_t vfloor = vdupq_n_f32(floor_l);
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        uint32x4_t c0 = vcgeq_f32(vld1q_f32(logits + i +  0), vfloor);
+        uint32x4_t c1 = vcgeq_f32(vld1q_f32(logits + i +  4), vfloor);
+        uint32x4_t c2 = vcgeq_f32(vld1q_f32(logits + i +  8), vfloor);
+        uint32x4_t c3 = vcgeq_f32(vld1q_f32(logits + i + 12), vfloor);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3))) == 0u) continue;
+        for (int k = 0; k < 16; k++) {
+            float v = logits[i + k];
+            if (v < floor_l) continue;
+            if (count == K && v <= top[K - 1].logit) continue;
+            int pos = (count < K) ? count++ : (K - 1);
+            while (pos > 0 && v > top[pos - 1].logit) {
+                top[pos] = top[pos - 1];
+                pos--;
+            }
+            top[pos].id    = i + k;
+            top[pos].logit = v;
+            top[pos].prob  = 0.0f;
+            if (count == K) {
+                floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+                vfloor  = vdupq_n_f32(floor_l);
+            }
+        }
+    }
+    for (; i < n; i++) {
+        float v = logits[i];
+        if (v < floor_l) continue;
+        if (count == K && v <= top[K - 1].logit) continue;
+        int pos = (count < K) ? count++ : (K - 1);
+        while (pos > 0 && v > top[pos - 1].logit) {
+            top[pos] = top[pos - 1];
+            pos--;
+        }
+        top[pos].id    = i;
+        top[pos].logit = v;
+        top[pos].prob  = 0.0f;
+        if (count == K) {
+            floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
+        }
+    }
+    return count;
+}
+
+static inline void spec_rms_norm_copy_neon(const float *x, const float *gamma, size_t n,
+                                           float eps, float *out) {
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+    size_t i = 0;
+    for (; i + 4u <= n; i += 4u) {
+        float32x4_t vx = vld1q_f32(x + i);
+        float64x2_t d0 = vcvt_f64_f32(vget_low_f32(vx));
+        float64x2_t d1 = vcvt_f64_f32(vget_high_f32(vx));
+        s0 = vfmaq_f64(s0, d0, d0);
+        s1 = vfmaq_f64(s1, d1, d1);
+    }
+    double sum_sq = vaddvq_f64(vaddq_f64(s0, s1));
+    for (; i < n; i++) sum_sq += (double) x[i] * (double) x[i];
+    float inv = 1.0f / sqrtf((float)(sum_sq / (double) n) + eps);
+    float32x4_t vinv = vdupq_n_f32(inv);
+    i = 0;
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(gamma + i)));
+    }
+    for (; i < n; i++) out[i] = x[i] * inv * gamma[i];
+}
+
+static inline int spec_madd_check_2048_neon(float *dst, const float *eo, float w) {
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
+    uint32x4_t bad = vdupq_n_u32(0u);
+    float32x4_t vw = vdupq_n_f32(w);
+    for (int d = 0; d < QWEN4_N_EMBD; d += 8) {
+        float32x4_t v0 = vfmaq_f32(vld1q_f32(dst + d + 0), vld1q_f32(eo + d + 0), vw);
+        float32x4_t v1 = vfmaq_f32(vld1q_f32(dst + d + 4), vld1q_f32(eo + d + 4), vw);
+        vst1q_f32(dst + d + 0, v0);
+        vst1q_f32(dst + d + 4, v1);
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask));
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask));
+    }
+    return vmaxvq_u32(bad) != 0u ? -1 : 0;
+}
+#endif
+
 #if defined(__x86_64__)
 #include <immintrin.h>
 #include "quant_simd.h"
@@ -199,6 +328,16 @@ static inline void spec_swiglu_apply(float *dst, const float *gs, const float *u
         for (size_t i = 0; i < n; i++) dst[i] *= us[i];
         return;
     }
+#elif defined(__aarch64__)
+    if (qwen4_compact_hc_enabled()) {
+        cix_silu_vec_neon(dst, gs, n);
+        size_t i = 0;
+        for (; i + 4u <= n; i += 4u) {
+            vst1q_f32(dst + i, vmulq_f32(vld1q_f32(dst + i), vld1q_f32(us + i)));
+        }
+        for (; i < n; i++) dst[i] *= us[i];
+        return;
+    }
 #endif
     for (size_t i = 0; i < n; i++) dst[i] = spec_silu(gs[i]) * us[i];
 }
@@ -208,6 +347,11 @@ static void spec_rms_norm_copy(const float *x, const float *gamma, size_t n,
 #if defined(__x86_64__)
     if (qwen4_x86_get_kernels()->has_avx2) {
         spec_rms_norm_copy_avx2(x, gamma, n, eps, out);
+        return;
+    }
+#elif defined(__aarch64__)
+    if (qwen4_compact_hc_enabled()) {
+        spec_rms_norm_copy_neon(x, gamma, n, eps, out);
         return;
     }
 #endif
@@ -882,6 +1026,10 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
 #if defined(__x86_64__)
             if (qwen4_x86_get_kernels()->has_avx2) {
                 if (spec_madd_check_2048_avx2(dst, exp_out[k], w) != 0) goto cleanup;
+            } else
+#elif defined(__aarch64__)
+            if (1) {
+                if (spec_madd_check_2048_neon(dst, exp_out[k], w) != 0) goto cleanup;
             } else
 #endif
             {
@@ -1721,6 +1869,10 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
         if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
             return spec_argmax_avx2(logits, vocab_size);
         }
+#elif defined(__aarch64__)
+        if (vocab_size >= 16) {
+            return spec_argmax_neon(logits, vocab_size);
+        }
 #endif
         int best = 0;
         float best_v = logits[0];
@@ -1735,6 +1887,10 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
     if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
         max_l = spec_max_logit_avx2(logits, vocab_size);
     } else
+#elif defined(__aarch64__)
+    if (vocab_size >= 16) {
+        max_l = spec_max_logit_neon(logits, vocab_size);
+    } else
 #endif
     {
         for (int i = 1; i < vocab_size; i++) {
@@ -1748,7 +1904,7 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
         min_logit = max_l + logf(params->min_p) * params->temperature;
     }
 
-    /* O(V) zero-malloc stack Top-K threshold filter (AVX2 8-lane fast-skip!). */
+    /* O(V) zero-malloc stack Top-K threshold filter (AVX2/NEON fast-skip!). */
     if (params->top_k > 0 && params->top_k <= 256) {
         const int K = params->top_k < vocab_size ? params->top_k : vocab_size;
         tok_cand_t top[256];
@@ -1756,6 +1912,10 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
 #if defined(__x86_64__)
         if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
             n = spec_topk_scan_avx2(logits, vocab_size, K, min_logit, top);
+        } else
+#elif defined(__aarch64__)
+        if (vocab_size >= 16) {
+            n = spec_topk_scan_neon(logits, vocab_size, K, min_logit, top);
         } else
 #endif
         {

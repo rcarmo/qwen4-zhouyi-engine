@@ -2,7 +2,12 @@
 #define _GNU_SOURCE
 #endif
 #include "vision.h"
+#include "npu_prefill.h"
 #include "quant.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#include "quant_sve.h"
+#endif
 #if defined(QWEN4_HAVE_XE)
 #include "xe_backend.h"
 #endif
@@ -103,6 +108,16 @@ static void gelu_tanh_inplace(float *buf, size_t n) {
                 __m256 x2 = _mm256_mul_ps(vx, vx);
                 __m256 u2 = _mm256_mul_ps(vs2p2, _mm256_mul_ps(vx, _mm256_fmadd_ps(vc_a, x2, vone)));
                 _mm256_storeu_ps(buf + i, _mm256_div_ps(vx, _mm256_add_ps(vone, vis_exp256_ps(u2))));
+            }
+#elif defined(__aarch64__)
+            const float32x4_t vc_a  = vdupq_n_f32(0.044715f);
+            const float32x4_t vs2p2 = vdupq_n_f32(-1.59576912160573071176f);
+            const float32x4_t vone  = vdupq_n_f32(1.0f);
+            for (; i + 4u <= end; i += 4u) {
+                float32x4_t vx = vld1q_f32(buf + i);
+                float32x4_t x2 = vmulq_f32(vx, vx);
+                float32x4_t u2 = vmulq_f32(vs2p2, vmulq_f32(vx, vfmaq_f32(vone, vc_a, x2)));
+                vst1q_f32(buf + i, vdivq_f32(vx, vaddq_f32(vone, cix_exp_ps_neon(u2))));
             }
 #endif
             for (; i < end; i++) buf[i] = gelu_tanh_f32(buf[i]);
@@ -206,6 +221,16 @@ static void bias_gelu_to_q8_padded_rows(const float *src, const float *bias,
                 __m256 x2 = _mm256_mul_ps(vx, vx);
                 __m256 u2 = _mm256_mul_ps(vs2p2, _mm256_mul_ps(vx, _mm256_fmadd_ps(vc_a, x2, vone)));
                 _mm256_storeu_ps(row_l1 + i, _mm256_div_ps(vx, _mm256_add_ps(vone, vis_exp256_ps(u2))));
+            }
+#elif defined(__aarch64__)
+            const float32x4_t vc_a  = vdupq_n_f32(0.044715f);
+            const float32x4_t vs2p2 = vdupq_n_f32(-1.59576912160573071176f);
+            const float32x4_t vone  = vdupq_n_f32(1.0f);
+            for (; i + 4u <= k_src; i += 4u) {
+                float32x4_t vx = vaddq_f32(vld1q_f32(x + i), vld1q_f32(bias + i));
+                float32x4_t x2 = vmulq_f32(vx, vx);
+                float32x4_t u2 = vmulq_f32(vs2p2, vmulq_f32(vx, vfmaq_f32(vone, vc_a, x2)));
+                vst1q_f32(row_l1 + i, vdivq_f32(vx, vaddq_f32(vone, cix_exp_ps_neon(u2))));
             }
 #endif
             for (; i < k_src; i++) row_l1[i] = gelu_tanh_f32(x[i] + bias[i]);
@@ -953,6 +978,22 @@ static inline __m128 dot72_4q_f32(const float *q0, const float *q1,
     }
     return _mm_mul_ps(vis_hsum4_ps(a0, a1, a2, a3), vscale);
 }
+#elif defined(__aarch64__)
+static inline float32x4_t dot72_4q_neon(const float *q0, const float *q1,
+                                        const float *q2, const float *q3,
+                                        const float *kj, float32x4_t vscale) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    for (int d = 0; d < 72; d += 4) {
+        float32x4_t vk = vld1q_f32(kj + d);
+        a0 = vfmaq_f32(a0, vld1q_f32(q0 + d), vk);
+        a1 = vfmaq_f32(a1, vld1q_f32(q1 + d), vk);
+        a2 = vfmaq_f32(a2, vld1q_f32(q2 + d), vk);
+        a3 = vfmaq_f32(a3, vld1q_f32(q3 + d), vk);
+    }
+    float32x4_t r = { vaddvq_f32(a0), vaddvq_f32(a1), vaddvq_f32(a2), vaddvq_f32(a3) };
+    return vmulq_f32(r, vscale);
+}
 #endif
 
 static inline float dot72_f32(const float *a, const float *b) {
@@ -968,6 +1009,13 @@ static inline float dot72_f32(const float *a, const float *b) {
     __m256 sa = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
     sa = _mm256_fmadd_ps(_mm256_loadu_ps(a + 64), _mm256_loadu_ps(b + 64), sa);
     return hsum256_ps(sa);
+#elif defined(__aarch64__)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    for (int d = 0; d < 72; d += 8) {
+        a0 = vfmaq_f32(a0, vld1q_f32(a + d),     vld1q_f32(b + d));
+        a1 = vfmaq_f32(a1, vld1q_f32(a + d + 4), vld1q_f32(b + d + 4));
+    }
+    return vaddvq_f32(vaddq_f32(a0, a1));
 #else
     float s = 0.0f;
     for (int d = 0; d < 72; d++) s += a[d] * b[d];
@@ -1076,6 +1124,26 @@ static void vis_flash_attn(float *qkv, const float *rope_cs, float *kv_pack, flo
                     _mm_storeu_ps(b_max + 0, vm03);
                     _mm_storeu_ps(b_max + 4, vm47);
                 } else
+#elif defined(__aarch64__)
+                if (qn == 8u) {
+                    const float32x4_t vsc = vdupq_n_f32(kq_scale);
+                    float32x4_t vm03 = vld1q_f32(b_max + 0);
+                    float32x4_t vm47 = vld1q_f32(b_max + 4);
+                    for (size_t j = 0; j < bk; j++) {
+                        const float *kj = kh_base + (j0 + j) * 72u;
+                        float32x4_t s03 = dot72_4q_neon(q_loc[0], q_loc[1], q_loc[2], q_loc[3], kj, vsc);
+                        float32x4_t s47 = dot72_4q_neon(q_loc[4], q_loc[5], q_loc[6], q_loc[7], kj, vsc);
+                        vm03 = vmaxnmq_f32(vm03, s03);
+                        vm47 = vmaxnmq_f32(vm47, s47);
+                        float t03[4], t47[4];
+                        vst1q_f32(t03, s03);
+                        vst1q_f32(t47, s47);
+                        s_blk[0][j] = t03[0]; s_blk[1][j] = t03[1]; s_blk[2][j] = t03[2]; s_blk[3][j] = t03[3];
+                        s_blk[4][j] = t47[0]; s_blk[5][j] = t47[1]; s_blk[6][j] = t47[2]; s_blk[7][j] = t47[3];
+                    }
+                    vst1q_f32(b_max + 0, vm03);
+                    vst1q_f32(b_max + 4, vm47);
+                } else
 #endif
                 {
                     for (size_t j = 0; j < bk; j++) {
@@ -1139,6 +1207,33 @@ static void vis_flash_attn(float *qkv, const float *rope_cs, float *kv_pack, flo
                     _mm256_storeu_ps(o_acc[r] + 32, o4); _mm256_storeu_ps(o_acc[r] + 40, o5);
                     _mm256_storeu_ps(o_acc[r] + 48, o6); _mm256_storeu_ps(o_acc[r] + 56, o7);
                     _mm256_storeu_ps(o_acc[r] + 64, o8);
+#elif defined(__aarch64__)
+                    float32x4_t valpha = vdupq_n_f32(alpha);
+                    for (int d = 0; d < 72; d += 4) {
+                        vst1q_f32(o_acc[r] + d, vmulq_f32(vld1q_f32(o_acc[r] + d), valpha));
+                    }
+                    float32x4_t vm = vdupq_n_f32(m_new);
+                    float32x4_t vlsum = vdupq_n_f32(0.0f);
+                    size_t j = 0;
+                    for (; j + 4u <= bk; j += 4u) {
+                        float32x4_t ve = cix_exp_ps_neon(vsubq_f32(vld1q_f32(s_blk[r] + j), vm));
+                        vst1q_f32(s_blk[r] + j, ve);
+                        vlsum = vaddq_f32(vlsum, ve);
+                    }
+                    l_new += vaddvq_f32(vlsum);
+                    for (; j < bk; j++) {
+                        float e = expf(s_blk[r][j] - m_new);
+                        s_blk[r][j] = e;
+                        l_new += e;
+                    }
+                    for (j = 0; j < bk; j++) {
+                        float w = s_blk[r][j];
+                        const float *vj = vh_base + (j0 + j) * 72u;
+                        for (int d = 0; d < 72; d += 8) {
+                            vst1q_f32(o_acc[r] + d + 0, vfmaq_n_f32(vld1q_f32(o_acc[r] + d + 0), vld1q_f32(vj + d + 0), w));
+                            vst1q_f32(o_acc[r] + d + 4, vfmaq_n_f32(vld1q_f32(o_acc[r] + d + 4), vld1q_f32(vj + d + 4), w));
+                        }
+                    }
 #else
                     for (int d = 0; d < 72; d++) o_acc[r][d] *= alpha;
                     for (size_t j = 0; j < bk; j++) {
@@ -1324,10 +1419,20 @@ int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
         const qwen4_vis_block_t *blk = &ctx->blocks[il];
 
         if (fast_q8_path) {
-            layernorm_to_q8_rows(hidden, blk->ln1_w, blk->ln1_b, aq8, n_pos, n_embd, ctx->ln_eps);
-            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->qkv_w, qkv,
-                                     n_pos, 3u * n_embd, n_embd) != 0)
-                goto fail;
+            if (ctx->npu && ctx->npu->ready && n_pos >= NPU_DENSE_MIN_ROWS) {
+                layernorm_rows(hidden, cur, blk->ln1_w, blk->ln1_b, n_pos, n_embd, ctx->ln_eps);
+                if (npu_run_dense_q8_0(ctx->npu, 256 + il * 2 + 0, cur, (const uint8_t *) blk->qkv_w,
+                                       qkv, n_pos, 3u * n_embd, n_embd) != 0) {
+                    quant_f32_to_q8_rows(cur, aq8, n_pos, n_embd);
+                    if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->qkv_w, qkv,
+                                             n_pos, 3u * n_embd, n_embd) != 0) goto fail;
+                }
+            } else {
+                layernorm_to_q8_rows(hidden, blk->ln1_w, blk->ln1_b, aq8, n_pos, n_embd, ctx->ln_eps);
+                if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->qkv_w, qkv,
+                                         n_pos, 3u * n_embd, n_embd) != 0)
+                    goto fail;
+            }
             add_bias_rows(qkv, blk->qkv_b, n_pos, 3u * n_embd);
         } else {
             layernorm_rows(hidden, cur, blk->ln1_w, blk->ln1_b, n_pos, n_embd, ctx->ln_eps);
@@ -1339,10 +1444,14 @@ int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
         vis_flash_attn(qkv, rope_cs, kv_pack, attn_out, n_pos, n_heads, d_head, kq_scale);
 
         if (fast_q8_path) {
-            quant_f32_to_q8_rows(attn_out, aq8, n_pos, n_embd);
-            if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->out_w, cur,
-                                     n_pos, n_embd, n_embd) != 0)
-                goto fail;
+            if (!(ctx->npu && ctx->npu->ready && n_pos >= NPU_DENSE_MIN_ROWS &&
+                  npu_run_dense_q8_0(ctx->npu, 256 + il * 2 + 1, attn_out, (const uint8_t *) blk->out_w,
+                                     cur, n_pos, n_embd, n_embd) == 0)) {
+                quant_f32_to_q8_rows(attn_out, aq8, n_pos, n_embd);
+                if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->out_w, cur,
+                                         n_pos, n_embd, n_embd) != 0)
+                    goto fail;
+            }
             add_bias_residual_rows(hidden, cur, blk->out_b, n_pos, n_embd);
 
             layernorm_to_q8_rows(hidden, blk->ln2_w, blk->ln2_b, aq8, n_pos, n_embd, ctx->ln_eps);

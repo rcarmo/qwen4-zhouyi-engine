@@ -23,10 +23,11 @@ No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime 
 
 | Workload (`128K` server / `8K` CLI, `--npu --compact-hc`) | `llama.cpp` Baseline | Unified Engine | Gain |
 |---|---:|---:|---:|
-| **Target-only decode (`T = 1`, no speculation)** | `7.66 tok/s` (`130.5 ms`) | **`13.49 tok/s`** (`74.14 ms/tok`) | **`+76.1%` faster** |
-| **Speculative C-code decode (`MTP2` + `Tree2` + `N-Gram`)** | `~9.6 tok/s` | **`16.97–17.80 tok/s`** (`56.2–58.9 ms/tok`) | **`+77–85%` faster** |
-| **Uncached `--npu` `MTP2 + N-Gram` prefill (`1,834` tok cold)** | `26.08 tok/s` CPU | **`43.90 tok/s`** (`~52+ tok/s` warm trunk) | **`+68.3%` faster** |
-| **Exact / `Replay A` / `Pi` tool-turn TTFT** | `38.1 s` uncached | **`83.2 ms` exact / `0.65–1.98 s` `Pi` tool** | **`19×–458×` faster** |
+| **Target-only decode (`T = 1`, no speculation)** | `7.66 tok/s` (`130.5 ms`) | **`13.33–13.49 tok/s`** (`74.1–75.0 ms/tok`) | **`+74–76%` faster** |
+| **Speculative C-code decode (`MTP2` + `Tree2` + `N-Gram`)** | `~9.6 tok/s` | **`18.23–18.94 tok/s`** (`52.81 ms/tok`) | **`+90–97%` faster** |
+| **Uncached `--npu` `MTP2 + N-Gram` prefill (`1,834` tok cold)** | `26.08 tok/s` CPU | **`47.33 tok/s`** (`~55+ tok/s` warm trunk) | **`+81.5%` faster** |
+| **Multimodal vision (`mmproj-Q8_0`, NYT Apollo 11 OCR)** | N/A | **`37.24 tok/s` prefill, `75.7 ms` cached TTFT, `17.79 tok/s` decode** | **Exact fine-print OCR** |
+| **Exact / `Replay A` / `Pi` tool-turn TTFT** | `38.1 s` uncached | **`75.7–83.2 ms` exact / `0.65–1.98 s` `Pi` tool** | **`19×–503×` faster** |
 
 ### 2. Intel Core i5-1340P + Iris Xe (`4P + 8E AVX-VNNI + Vulkan`, `ENABLE_XE=1`)
 
@@ -85,6 +86,7 @@ XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user status qwen4-zhouyi-engine
 
 ## Documentation
 
+- **[Prefill & Quantization Pipelines (Mermaid Diagrams)](docs/prefill-and-quantization-pipelines.md)** — End-to-end hybrid `qwen4exp` prefill graph, cooperative NPU/Xe + CPU scheduling, and `Q2_K`/`Q4_K`/`Q8_0`/`I8MM`/`output_q2h` pipelines.
 - **[Architecture & Math Spec](docs/architecture.md)** — Per-chipset module map (`src/`, `src/cix/`, `src/xe/`), 3-shard GGUF layout, `output_q2h` head, and `qwen4exp` equations.
 - **[Zhouyi v3 NPU Kernels](docs/npu-kernels.md)** — Pure-C X2 VLIW TEC assembler (`q2k`, `q4m`, `q8f`), 13-task TCB chains, and ASID0 arenas on CIX P1.
 - **[Sigma Iris Xe Runbook & Options](docs/sigma-xe.md)** — `ENABLE_XE=1` Vulkan arenas, `qwen4-cix-sigma-lan.service`, Web UI speed settings, and `QWEN4_XE_*` tuning.

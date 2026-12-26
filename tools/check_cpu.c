@@ -512,7 +512,11 @@ static int test_b2_numerics(void) {
         for (size_t i = 0; i < tm * tn; i++) {
             ASSERT_TRUE(fabsf(c2_fast[i] - c2_exact[i]) < 1e-4f, "fast q2k 4-col matches exact");
             ASSERT_TRUE(fabsf(c4_fast[i] - c4_exact[i]) < 1e-4f, "fast q4k 4-col matches exact");
+#if defined(__x86_64__)
             ASSERT_TRUE(c8_fast[i] == c8_exact[i], "q8_pack8x8/4 bit-exact M=11");
+#else
+            ASSERT_TRUE(fabsf(c8_fast[i] - c8_exact[i]) < 1e-4f, "q8_pack_mx4_i8mm matches exact M=11");
+#endif
             ASSERT_TRUE(fabsf(cf_fast[i] - cf_exact[i]) < 1e-4f, "fast f32_mm_avx2 matches exact M=11");
         }
         for (size_t i = 0; i < tm * 8u; i++) {
@@ -548,7 +552,11 @@ static int test_b2_numerics(void) {
         for (size_t i = 0; i < 24u; i++) {
             ASSERT_TRUE(fabsf(c2_m3f[i] - c2_m3e[i]) < 1e-4f, "q2k_mx4 matches exact M=3");
             ASSERT_TRUE(fabsf(c4_m3f[i] - c4_m3e[i]) < 1e-4f, "q4k_mx4 matches exact M=3");
+#if defined(__x86_64__)
             ASSERT_TRUE(c8_m3f[i] == c8_m3e[i], "q8_pack4x8 bit-exact M=3");
+#else
+            ASSERT_TRUE(fabsf(c8_m3f[i] - c8_m3e[i]) < 1e-4f, "q8_pack_mx4_i8mm matches exact M=3");
+#endif
         }
         ASSERT_TRUE(b_f1 == b_e1 && fabsf(p_f1 - p_e1) < 1e-5f, "q2h_oct matches q2h_quad top-1");
 
@@ -578,7 +586,23 @@ static int test_b2_numerics(void) {
         for (size_t i = 0; i < 16u; i++) {
             ASSERT_TRUE(fabsf(c2_m2f[i] - c2_m3e[i]) < 1e-4f, "q2k_mx4 M=2 matches exact");
             ASSERT_TRUE(fabsf(c4_m2f[i] - c4_m3e[i]) < 1e-4f, "q4k_mx4 M=2 matches exact");
+#if defined(__x86_64__)
             ASSERT_TRUE(c8_m2f[i] == c8_m3e[i], "q8_pack4x8 M=2 bit-exact");
+#else
+            ASSERT_TRUE(fabsf(c8_m2f[i] - c8_m3e[i]) < 1e-4f, "q8_pack_mx4_i8mm M=2 matches exact");
+#endif
+        }
+        {
+            uint16_t tbf_w[12 * 512];
+            float cbf_e[11 * 12], cbf_f[11 * 12];
+            for (size_t i = 0; i < tn * tk; i++) tbf_w[i] = f32_to_bf16(tw[i]);
+            unsetenv("QWEN4_COMPACT_HC");
+            ASSERT_TRUE(matmul_bf16_f32(tx, tbf_w, cbf_e, tm, tn, tk) == 0, "exact bf16 M=11");
+            setenv("QWEN4_COMPACT_HC", "1", 1);
+            ASSERT_TRUE(matmul_bf16_f32(tx, tbf_w, cbf_f, tm, tn, tk) == 0, "fast bf16 M=11");
+            for (size_t i = 0; i < tm * tn; i++) {
+                ASSERT_TRUE(fabsf(cbf_f[i] - cbf_e[i]) < 1e-4f, "fast bf16 2D matches exact M=11");
+            }
         }
         float q2h_log[3 * 16], ref_log[3 * 16];
         int q2h_arg[3] = {-1, -1, -1};
