@@ -2646,18 +2646,19 @@ static int session_alloc_ckpt_idx(qwen4_session *sess) {
         if (!sess->ckpts[i] || !sess->ckpts[i]->valid) { slot = i; break; }
     }
     if (slot < 0) {
-        slot = 0;
-        for (int i = 1; i < QWEN4_MAX_CHECKPOINTS; i++) {
-            int p_cur  = sess->ckpts[slot]->priority;
-            int p_cand = sess->ckpts[i]->priority;
-            if (p_cand < p_cur ||
-                (p_cand == p_cur && sess->ckpt_stamp[i] < sess->ckpt_stamp[slot])) {
-                slot = i;
-            }
+        /* Inline snapshots are reserved together, before the forward pass sets
+         * their positions. Never recycle an in-flight reservation as a low
+         * priority victim: that aliases multiple GDN snapshots to one slot. */
+        for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+            if (sess->ckpts[i]->pos < 0) continue;
+            if (slot < 0 || sess->ckpts[i]->priority < sess->ckpts[slot]->priority ||
+                (sess->ckpts[i]->priority == sess->ckpts[slot]->priority &&
+                 sess->ckpt_stamp[i] < sess->ckpt_stamp[slot])) slot = i;
         }
-        if (slot == sess->lineage_base_slot) sess->lineage_base_slot = -1;
-        if (slot == sess->lineage_prev_out_slot) sess->lineage_prev_out_slot = -1;
+        if (slot < 0) return -1;
     }
+    if (slot == sess->lineage_base_slot) sess->lineage_base_slot = -1;
+    if (slot == sess->lineage_prev_out_slot) sess->lineage_prev_out_slot = -1;
     if (!sess->ckpts[slot]) {
         sess->ckpts[slot] = calloc(1, sizeof(qwen4_state_checkpoint));
         if (!sess->ckpts[slot]) return -1;
@@ -3076,6 +3077,12 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             }
         }
 
+        /* A block callback can abort after some layers have advanced. Keep
+         * the last committed boundary outside the LRU in the idle decode
+         * scratch checkpoint. MTP catch-up only runs after the trunk commits. */
+        const int rollback = cursor > 0 && chunk >= 64u;
+        if (rollback && qwen4_checkpoint_save(sess->engine, NULL, sess->step_ckpt) != 0)
+            goto cleanup;
         prefill_block_step_ctx pb_ctx = {
             .sess = sess, .n_prompt = n_prompt, .reuse_pos = reuse_pos,
             .cursor = cursor, .chunk = chunk, .t_start_ms = t_prefill_start, .cancelled = 0
@@ -3102,16 +3109,20 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         sess->engine->on_block_step   = NULL;
         sess->engine->block_step_user = NULL;
         if (pb_ctx.cancelled) {
-            session_preserve_divergent_kv_above(sess, 0);
-            sess->n_cached = 0;
-            session_reset_ngram_index(sess);
-            forward_pass_reset(sess->engine);
-            if (sess->mtp && sess->mtp->ready) qwen4_mtp_reset(sess->mtp);
+            for (int s = 0; s < n_snaps; s++) qwen4_checkpoint_release(snap_ptrs[s]);
+            if (rollback) {
+                if (qwen4_checkpoint_restore(sess->engine, NULL, sess->step_ckpt) != 0)
+                    goto cleanup;
+                qwen4_checkpoint_release(sess->step_ckpt);
+            } else {
+                forward_pass_reset(sess->engine);
+            }
             res.stopped_callback = 1;
             if (result) *result = res;
             rc = 0;
             goto cleanup;
         }
+        if (rollback) qwen4_checkpoint_release(sess->step_ckpt);
         if (p_rc != 0) goto cleanup;
 
         if (use_mtp) {

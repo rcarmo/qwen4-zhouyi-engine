@@ -303,3 +303,10 @@ The review compared `d904e9a` with `a7b4d99`. Use the permanent checkout `<works
 
 - [x] C121 · Fast-forwarded `<workspace>/qwen4-zhouyi-engine` to `0365353` and set `xe` to track `gitea/xe`. The twelve local files matched `44ad2f7` and `0365353`. The C24 patch from `67f2cf4` matches `6cddc5c`. Preserved local Git snapshots and removed eight clean temporary worktrees. Build and test from the permanent checkout. Keep only generated artefacts, caches and test runs in the project scratch directories.
 - [x] C122 · `paths` and `validate-paths` passed. The wrapper rejected a source path under workspace `tmp/`. Both native CPU and Xe builds passed `check-offline`. Shader regeneration, four repair tests, 286 dependency records and 509 Web UI checksums passed. Built `xe-moe-threshold` without running device tests. The service and weights were unchanged.
+
+## Cross-turn cache reuse
+
+- [x] C123 · The Web UI evaluated 27,288 tokens in 376.6 s with no reuse after the slot reported 27,276 tokens and 24 valid checkpoints. Neighbouring requests sometimes evaluated only 15 or 41 tokens. The service had not restarted. Timings alone cannot identify the first changed token.
+- [x] C124 · `check-prefix` and `engine_server --self-test` reproduced duplicate reservations and stale tool-ID replay before the fixes. Both passed afterwards. The cancelled-append fixture restored QSA, GDN and PLE state and retained MTP at the completed boundary. Conflicting Web UI probes no longer replace the active chat.
+- [x] C125 · Native `ENABLE_XE=0` and `1` builds passed `validate-paths all check-offline`. `check-webui` passed 286 dependency records and 509 checksums, and `check-repair` passed four tests. Documented [cross-turn reuse](docs/prefix-caching-and-speculation.md#cross-turn-reuse-on-sigma) and tool ID checks.
+- [ ] C126 · Back up the runtime, reload at idle and check reuse on successive HTTP requests.

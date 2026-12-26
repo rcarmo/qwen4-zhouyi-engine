@@ -77,10 +77,16 @@ static int server_encode_image_cached(server_ctx *srv, const uint8_t *raw, size_
 static int server_vision_enabled(const server_ctx *srv);
 
 typedef struct {
+    char *name;
+    char *arguments_json;
+} parsed_tool_call;
+
+typedef struct {
     int    valid;
     int    includes_think_end;
-    int    has_tools;
-    char   first_tool_id[80];
+    int    n_tools;
+    char   request_id[64];
+    parsed_tool_call tools[MAX_TOOL_CALLS];
     char  *content;
     size_t content_len;
     char  *reasoning;
@@ -856,23 +862,35 @@ static void trim_span(const char *s, size_t n, const char **out_s, size_t *out_n
     *out_n = b - a;
 }
 
+/* A tool ID is not a cache key. Check every call, including calls with no
+ * visible text. A different serialisation may miss but must never alias. */
+static int reply_tools_match(const assistant_reply_entry *e, const jval *calls) {
+    size_t count = calls && calls->type == J_ARR ? calls->count : 0;
+    if (count != (size_t)e->n_tools) return 0;
+    for (size_t k = 0; k < count; k++) {
+        char id[96];
+        snprintf(id, sizeof(id), "call_%s_%zu", e->request_id, k);
+        const jval *call = calls->items[k], *fn = jobj_get(call, "function");
+        const jval *tid = jobj_get(call, "id"), *name = jobj_get(fn, "name");
+        const jval *args = jobj_get(fn, "arguments");
+        if (!tid || tid->type != J_STR || tid->slen != strlen(id) || strcmp(tid->sval, id) ||
+            !name || name->type != J_STR || name->slen != strlen(e->tools[k].name) ||
+            memcmp(name->sval, e->tools[k].name, name->slen) || !args ||
+            (args->type != J_STR && args->type != J_OBJ)) return 0;
+        const char *a = args->type == J_STR ? args->sval : args->raw_start;
+        size_t n = args->type == J_STR ? args->slen : args->raw_len;
+        if (n != strlen(e->tools[k].arguments_json) || memcmp(a, e->tools[k].arguments_json, n))
+            return 0;
+    }
+    return 1;
+}
+
 static const assistant_reply_entry *lookup_reply_cache(
         const assistant_reply_entry cache[REPLY_CACHE_SLOTS],
-        int has_tcalls, const char *first_tool_id, int keep_turn_think,
+        const jval *calls, int keep_turn_think,
         const char *content, size_t content_len,
         const char *reasoning, size_t reasoning_len) {
     if (!cache) return NULL;
-    if (has_tcalls) {
-        if (!first_tool_id || !first_tool_id[0]) return NULL;
-        for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
-            const assistant_reply_entry *e = &cache[i];
-            if (!e->valid || !e->has_tools) continue;
-            if (strcmp(e->first_tool_id, first_tool_id) != 0) continue;
-            if (!keep_turn_think && e->reasoning_len > 0) return NULL;
-            return e;
-        }
-        return NULL;
-    }
     const char *tc = NULL, *tr = NULL;
     size_t tcl = 0, trl = 0;
     trim_span(content, content_len, &tc, &tcl);
@@ -880,7 +898,7 @@ static const assistant_reply_entry *lookup_reply_cache(
 
     for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
         const assistant_reply_entry *e = &cache[i];
-        if (!e->valid || e->has_tools) continue;
+        if (!e->valid || !reply_tools_match(e, calls)) continue;
         if (!keep_turn_think && e->reasoning_len > 0) continue;
         const char *ec = NULL, *er = NULL;
         size_t ecl = 0, erl = 0;
@@ -893,11 +911,6 @@ static const assistant_reply_entry *lookup_reply_cache(
     }
     return NULL;
 }
-
-typedef struct {
-    char *name;
-    char *arguments_json;
-} parsed_tool_call;
 
 static void free_parsed_tool_calls(parsed_tool_call *calls, int count) {
     for (int i = 0; i < count; i++) {
@@ -1396,10 +1409,8 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
 
             const jval *tcalls = jobj_get(m, "tool_calls");
             const int has_tcalls = (tcalls && tcalls->type == J_ARR && tcalls->count > 0);
-            const char *first_tid = (has_tcalls && tcalls->items[0] && tcalls->items[0]->type == J_OBJ)
-                                  ? jobj_str(tcalls->items[0], "id") : NULL;
             const assistant_reply_entry *cached_rep = lookup_reply_cache(
-                reply_cache, has_tcalls, first_tid, keep_turn_think,
+                reply_cache, tcalls, keep_turn_think,
                 cbuf.data ? cbuf.data : "", cbuf.len,
                 rbuf.data ? rbuf.data : "", rbuf.len);
 
@@ -2246,6 +2257,8 @@ struct server_ctx {
     char               active_req_id[64];
     assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS];
     int                reply_cache_next;
+    uint64_t           start_ns;
+    int                has_chat; /* guarded by infer_lock */
 };
 
 static void publish_stats(server_ctx *srv) {
@@ -2488,7 +2501,7 @@ static int server_run_session_generate(server_ctx *srv,
 }
 
 static void record_reply_cache(server_ctx *srv, int includes_think_end,
-                               int has_tools, const char *first_tool_id,
+                               const stream_gen_state *st,
                                const char *content, size_t content_len,
                                const char *reasoning, size_t reasoning_len,
                                const int *gen_ids, int n_gen, int eos_id) {
@@ -2500,6 +2513,7 @@ static void record_reply_cache(server_ctx *srv, int includes_think_end,
     int slot = srv->reply_cache_next;
     srv->reply_cache_next = (slot + 1) % REPLY_CACHE_SLOTS;
     assistant_reply_entry *e = &srv->reply_cache[slot];
+    free_parsed_tool_calls(e->tools, e->n_tools);
     free(e->content);
     free(e->reasoning);
     free(e->body_ids);
@@ -2519,9 +2533,12 @@ static void record_reply_cache(server_ctx *srv, int includes_think_end,
     if (reasoning_len > 0) memcpy(e->reasoning, reasoning, reasoning_len);
     e->reasoning[reasoning_len] = '\0';
     e->reasoning_len = reasoning_len;
-    e->has_tools = has_tools;
-    if (first_tool_id && first_tool_id[0]) {
-        snprintf(e->first_tool_id, sizeof(e->first_tool_id), "%s", first_tool_id);
+    snprintf(e->request_id, sizeof(e->request_id), "%s", st->req_id);
+    for (int k = 0; k < st->n_tools; k++) {
+        e->tools[k].name = strdup(st->tools[k].name);
+        e->tools[k].arguments_json = strdup(st->tools[k].arguments_json);
+        e->n_tools++;
+        if (!e->tools[k].name || !e->tools[k].arguments_json) return; /* invalid until complete */
     }
     memcpy(e->body_ids, gen_ids, n_body * sizeof(int));
     e->n_body_ids = n_body;
@@ -2683,6 +2700,17 @@ static int preencode_hit(const qwen4_session *s, const int *ids, size_t len, uin
            memcmp(s->tokens, ids, len * sizeof(int)) == 0;
 }
 
+/* The Web UI sends n_predict:0 without all generation options. Do not
+ * replace a conversation on a best-effort probe from a stale or other tab.
+ * Explicit max_tokens:0 API calls can still switch branches. */
+static int conflicting_probe(const qwen4_session *s, const jval *req, const int *ids,
+                             size_t len, uint64_t vis_hash) {
+    return jobj_int(req, "n_predict", -1) == 0 && !jobj_get(req, "max_tokens") &&
+           !jobj_get(req, "max_completion_tokens") && s->n_cached &&
+           (s->last_vis_hash != vis_hash ||
+            memcmp(s->tokens, ids, (len < s->n_cached ? len : s->n_cached) * sizeof(int)) != 0);
+}
+
 static void handle_inference_request(server_ctx *srv, int client_fd,
                                      const char *body, size_t body_len, int is_chat) {
     jval *req = json_parse(body, body_len);
@@ -2748,9 +2776,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
     }
 
-    /* Zero-head KV/GDN/PLE/MTP background pre-warming for Llama Chat Web UI `preEncode`
-     * (`n_predict: 0` / `max_tokens: 0`): evaluates uncached history tokens at 120+ tok/s while
-     * the user reads the reply, skipping `output.weight` and aborting within 150 ms on client cancel! */
+    /* Background prefill skips the LM head. Poll for disconnects every 150 ms. */
     if (is_explicit_zero_predict(req)) {
         free(prior_asst_tv.ids);
         free(same_turn_tv.ids);
@@ -2765,6 +2791,15 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             free(prompt_tv.ids);
             jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error", err_msg);
+            return;
+        }
+        if (is_chat && srv->has_chat && conflicting_probe(&srv->session, req, prompt_tv.ids,
+                                                         prompt_tv.len, req_vis_hash)) {
+            pthread_mutex_unlock(&srv->infer_lock);
+            free(prompt_tv.ids);
+            jval_free(req);
+            send_openai_error(client_fd, 409, "Conflict", "cache_conflict",
+                              "Background prefill would replace the current conversation");
             return;
         }
         qwen4_generate_result zres;
@@ -2888,8 +2923,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     }
 
     char req_id[64];
-    snprintf(req_id, sizeof(req_id), "%s-%" PRIu64,
-             is_chat ? "chatcmpl" : "cmpl", srv->req_seq);
+    snprintf(req_id, sizeof(req_id), "%s-%" PRIu64 "-%" PRIx64,
+             is_chat ? "chatcmpl" : "cmpl", srv->req_seq, srv->start_ns);
 
     stream_gen_state st;
     memset(&st, 0, sizeof(st));
@@ -2967,12 +3002,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             (void) try_emit_text_tool_calls(&st, (size_t) tag_off, 1);
         }
     }
+    if (gen_rc == 0 && is_chat && gres.generated_tokens > 0) srv->has_chat = 1;
     if (gen_rc == 0 && is_chat && !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
-        char first_tid[80] = "";
-        if (st.n_tools > 0) {
-            snprintf(first_tid, sizeof(first_tid), "call_%s_0", req_id);
-        }
-        record_reply_cache(srv, starts_in_think, st.n_tools > 0, first_tid,
+        record_reply_cache(srv, starts_in_think, &st,
                            st.content_buf.data ? st.content_buf.data : "", st.content_buf.len,
                            st.reasoning_buf.data ? st.reasoning_buf.data : "", st.reasoning_buf.len,
                            gen_ids, gres.generated_tokens, srv->tokenizer.eos_id);
@@ -2985,6 +3017,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     pthread_mutex_unlock(&srv->exec_mu);
     publish_stats(srv);
     st.in_generation                 = 0;
+    st.sess = NULL; /* A late SSE send failure must not cancel the next request. */
     srv->is_processing               = 0;
     pthread_mutex_unlock(&srv->infer_lock);
     if (gen_rc != 0) {
@@ -4460,6 +4493,29 @@ static int run_tool_xml_self_tests(void) {
         fprintf(stderr, "[self-test] FAIL preencode visual identity\n");
         return 1;
     }
+    /* A browser may replay old tool IDs after a restart. The ID alone
+     * cannot authorise replacing historical content with a new reply. */
+    assistant_reply_entry entries[REPLY_CACHE_SLOTS] = {0};
+    entries[0] = (assistant_reply_entry){ .valid = 1, .n_tools = 2,
+        .request_id = "chatcmpl-1", .content = "new", .content_len = 3,
+        .tools = {{"test", "{}"}, {"read", "{}"}}, .reasoning = "", .reasoning_len = 0 };
+    const char *sample_calls = "[{\"id\":\"call_chatcmpl-1_0\",\"function\":{\"name\":\"test\",\"arguments\":\"{}\"}},"
+                               "{\"id\":\"call_chatcmpl-1_1\",\"function\":{\"name\":\"read\",\"arguments\":{}}}]";
+    jval *calls = json_parse(sample_calls, strlen(sample_calls));
+    if (!calls || lookup_reply_cache(entries, calls, 1, "old", 3, "", 0) ||
+        lookup_reply_cache(entries, calls, 1, "new", 3, "old", 3) ||
+        !lookup_reply_cache(entries, calls, 1, "new", 3, "", 0)) return 1;
+    entries[0].tools[1].arguments_json = "{\"a\":1}";
+    if (lookup_reply_cache(entries, calls, 1, "new", 3, "", 0)) return 1;
+    jval_free(calls);
+    const char *probe = "{\"n_predict\":0}";
+    jval *bg = json_parse(probe, strlen(probe));
+    int append[] = {7, 9, 3}, edit[] = {7, 8, 3};
+    if (!bg || !conflicting_probe(&cached, bg, edit, 3, 42) ||
+        !conflicting_probe(&cached, bg, append, 3, 43) ||
+        conflicting_probe(&cached, bg, append, 3, 42)) return 1;
+    jval_free(bg);
+    puts("PASS: reply identity and background prefix protection");
     return 0;
 }
 
@@ -4693,6 +4749,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
     server_ctx *srv = calloc(1, sizeof(*srv));
     if (!srv) return 1;
+    struct timespec started = {0};
+    clock_gettime(CLOCK_REALTIME, &started);
+    srv->start_ns = (uint64_t)started.tv_sec * 1000000000u + (uint64_t)started.tv_nsec;
     srv->req_seq = 0;
     srv->is_processing = 0;
     pthread_mutex_init(&srv->infer_lock, NULL);
@@ -5032,6 +5091,7 @@ shutdown:
     srv->mtp.qsa.npu = NULL;
     srv->mtp.hc_attn.npu = NULL;
     for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
+        free_parsed_tool_calls(srv->reply_cache[i].tools, srv->reply_cache[i].n_tools);
         free(srv->reply_cache[i].content);
         free(srv->reply_cache[i].reasoning);
         free(srv->reply_cache[i].body_ids);

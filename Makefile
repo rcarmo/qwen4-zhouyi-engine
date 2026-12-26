@@ -126,11 +126,17 @@ $(BUILD)/check_qsa: $(OBJDIR)/check_qsa.tool.o $(filter-out $(OBJDIR)/layers.o,$
 check-qsa: $(BUILD)/check_qsa
 	$(RUN_ENV) && "$(BUILD)/check_qsa"
 
+$(BUILD)/check_prefix: $(OBJDIR)/check_prefix.tool.o $(filter-out $(OBJDIR)/speculative.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+check-prefix: $(BUILD)/check_prefix
+	$(RUN_ENV) && "$(BUILD)/check_prefix"
+
 check-repair:
 	$(RUN_ENV) && python3 -B tools/check_repair.py
 
-.PHONY: check-qsa check-repair
-check-offline: check-qsa $(BUILD)/check_cpu $(BUILD)/engine_server
+.PHONY: check-qsa check-prefix check-repair
+check-offline: check-qsa check-prefix $(BUILD)/check_cpu $(BUILD)/engine_server
 	$(RUN_ENV) && "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test
 
 # CPU-only validation of the original CIX three-shard checkpoint (read-only mmap).
