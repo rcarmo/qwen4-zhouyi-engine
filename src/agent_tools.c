@@ -885,9 +885,10 @@ char *qwen4_agent_exec_write(const qwen4_agent_sandbox *sb, const qwen4_agent_ca
     for (size_t i = 0; i < clen; i++) if (call->content[i] == '\n') lines++;
     if (clen > 0 && call->content[clen - 1] != '\n') lines++;
 
-    char summary[PATH_MAX + 128];
+    char summary[PATH_MAX + 224];
     int sn = snprintf(summary, sizeof(summary),
-                      "Successfully wrote %zu bytes (%zu line%s) to %s.",
+                      "Successfully wrote %zu bytes (%zu line%s) to %s. "
+                      "[File saved; do not re-write or re-answer if you already replied to the user above.]",
                       clen, lines, lines == 1 ? "" : "s", display);
     return json_plain_text_n(summary, sn > 0 ? (size_t) sn : 0u);
 }
@@ -1318,6 +1319,7 @@ char *qwen4_agent_exec_edit(const qwen4_agent_sandbox *sb, const char *cwd_opt,
     free(medits);
     free(orig);
 
+    sb_append(&diff, "\n[Edit saved; do not repeat this edit or re-write your reply if you already answered above.]");
     if (diff.oom) {
         sb_free(&diff);
         return json_error_fmt("edit: out of memory formatting diff");

@@ -1169,7 +1169,7 @@ static int is_explicit_zero_predict(const jval *req) {
 static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const qwen4_special_ids *sp,
                               const assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS],
                               const jval *req, const char *default_effort,
-                              tok_vec *tv, tok_vec *out_prior_asst,
+                              tok_vec *tv, tok_vec *out_prior_asst, tok_vec *out_same_turn,
                               int *out_starts_in_think,
                               qwen4_reasoning_reuse *out_inferred_reuse,
                               qwen4_vis_span_t vis_spans[MAX_REQ_IMAGES], int *out_n_vis,
@@ -1180,16 +1180,18 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
     const jval *messages = jobj_get(req, "messages");
     if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
 
-    /* Resolve reasoning_effort / enable_thinking / preserve_thinking per Qwen4 template:
-     * default `preserve_thinking = 0` keeps `<think>` inside the active tool loop (`i > last_user_idx`)
-     * while dropping stale reasoning from completed prior user turns (`vllm#75697`)! */
+    /* Default `preserve_thinking = 1` keeps multi-turn token sequences 100% append-only so
+     * follow-up user turns after tool loops hit the live KV/GDN cache in ~0.4s instead of
+     * invalidating 1.5K-2K post-tool tokens (`preserve_thinking: false` remains explicit opt-in). */
     const char *effort = jobj_str(req, "reasoning_effort");
     const jval *ethink = jobj_get(req, "enable_thinking");
     const jval *kwargs = jobj_get(req, "chat_template_kwargs");
-    int preserve_thinking = 0;
+    int preserve_thinking = 1;
+    int explicit_preserve = 0;
     const jval *pt_top = jobj_get(req, "preserve_thinking");
     if (pt_top && pt_top->type == J_BOOL) {
         preserve_thinking = pt_top->bval;
+        explicit_preserve = 1;
     }
     if (kwargs && kwargs->type == J_OBJ) {
         if (!ethink) ethink = jobj_get(kwargs, "enable_thinking");
@@ -1197,10 +1199,11 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
         const jval *pt_kw = jobj_get(kwargs, "preserve_thinking");
         if (pt_kw && pt_kw->type == J_BOOL) {
             preserve_thinking = pt_kw->bval;
+            explicit_preserve = 1;
         }
     }
     if (out_inferred_reuse) {
-        *out_inferred_reuse = (!preserve_thinking)
+        *out_inferred_reuse = (!preserve_thinking && explicit_preserve)
                             ? QWEN4_REASONING_REUSE_WITHIN_TOOL_LOOP
                             : QWEN4_REASONING_REUSE_ALWAYS;
     }
@@ -1439,19 +1442,45 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                     free_parsed_tool_calls(hist_calls, hist_n);
                 }
             }
-            if (out_prior_asst && !tv->err && tv->len > asst_tok_start) {
+            if (!tv->err && tv->len > asst_tok_start) {
                 size_t body0 = asst_tok_start;
                 for (size_t k = asst_tok_start; k < tv->len; k++) {
                     if (tv->ids[k] == sp->id_think_end) { body0 = k + 1u; break; }
                 }
-                for (size_t k = body0; k < tv->len; k++) {
-                    tv_push_id(out_prior_asst, tv->ids[k]);
+                /* Check if this assistant turn belongs to the ACTIVE user turn (`i > last_user_idx`)
+                 * AND its subsequent tool result(s) succeeded without `"error"`: if so, record into
+                 * `out_same_turn` so `chatcmpl-5` never re-writes `chatcmpl-4`'s prose or re-edits
+                 * the same file after a successful edit! Failed tool calls go into `out_prior_asst`
+                 * (`allowed = 40`) so the model can still issue a corrected retry once. */
+                int in_active_turn = ((ssize_t) i > last_user_idx);
+                int tool_failed = 0;
+                if (in_active_turn && has_tcalls) {
+                    for (size_t ti = i + 1u; ti < messages->count; ti++) {
+                        const jval *tm = messages->items[ti];
+                        const char *tr_role = (tm && tm->type == J_OBJ) ? jobj_str(tm, "role") : NULL;
+                        if (!tr_role || strcmp(tr_role, "tool") != 0) break;
+                        jbuf tb;
+                        jbuf_init(&tb);
+                        extract_content_text(jobj_get(tm, "content"), &tb);
+                        if (tb.data && (strstr(tb.data, "\"error\"") != NULL ||
+                                        strncmp(tb.data, "edit:", 5) == 0 ||
+                                        strncmp(tb.data, "write:", 6) == 0 ||
+                                        strncmp(tb.data, "read:", 5) == 0 ||
+                                        strncmp(tb.data, "bash:", 5) == 0)) {
+                            tool_failed = 1;
+                        }
+                        jbuf_free(&tb);
+                    }
                 }
-                if (out_prior_asst->len > 2048u) {
-                    size_t drop = out_prior_asst->len - 2048u;
-                    memmove(out_prior_asst->ids, out_prior_asst->ids + drop,
-                            2048u * sizeof(int));
-                    out_prior_asst->len = 2048u;
+                tok_vec *dst_tv = (in_active_turn && !tool_failed && out_same_turn)
+                                ? out_same_turn : out_prior_asst;
+                if (dst_tv) {
+                    for (size_t k = body0; k < tv->len; k++) tv_push_id(dst_tv, tv->ids[k]);
+                    if (dst_tv->len > 2048u) {
+                        size_t drop = dst_tv->len - 2048u;
+                        memmove(dst_tv->ids, dst_tv->ids + drop, 2048u * sizeof(int));
+                        dst_tv->len = 2048u;
+                    }
                 }
             }
             tv_push_id(tv, sp->id_im_end);
@@ -2611,6 +2640,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
 
     tok_vec prompt_tv = {0};
     tok_vec prior_asst_tv = {0};
+    tok_vec same_turn_tv = {0};
     int starts_in_think = 0;
     qwen4_reasoning_reuse inferred_reuse = QWEN4_REASONING_REUSE_AUTO;
     qwen4_vis_span_t req_vis_spans[MAX_REQ_IMAGES];
@@ -2623,13 +2653,14 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         const char *vis_err = NULL;
         int enc_rc = encode_chat_prompt(srv, &srv->tokenizer, &srv->sp, srv->reply_cache,
                                         req, srv->default_effort,
-                                        &prompt_tv, &prior_asst_tv,
+                                        &prompt_tv, &prior_asst_tv, &same_turn_tv,
                                         &starts_in_think, &inferred_reuse,
                                         req_vis_spans, &req_n_vis, &req_vis_hash, &vis_err);
         if (enc_rc != 0 || prompt_tv.len == 0) {
             pthread_mutex_unlock(&srv->infer_lock);
             free(prompt_tv.ids);
             free(prior_asst_tv.ids);
+            free(same_turn_tv.ids);
             jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
                               vis_err ? vis_err : "Invalid or empty 'messages' array");
@@ -2643,6 +2674,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             pthread_mutex_unlock(&srv->infer_lock);
             free(prompt_tv.ids);
             free(prior_asst_tv.ids);
+            free(same_turn_tv.ids);
             jval_free(req);
             send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
                               "Invalid or empty 'prompt' string");
@@ -2655,7 +2687,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
      * the user reads the reply, skipping `output.weight` and aborting within 150 ms on client cancel! */
     if (is_explicit_zero_predict(req)) {
         free(prior_asst_tv.ids);
+        free(same_turn_tv.ids);
         prior_asst_tv.ids = NULL;
+        same_turn_tv.ids = NULL;
         if (prompt_tv.len >= srv->session.capacity) {
             char err_msg[128];
             snprintf(err_msg, sizeof(err_msg),
@@ -2760,6 +2794,14 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         gp.prior_assistant_tokens   = prior_asst_tv.ids;
         gp.n_prior_assistant_tokens = prior_asst_tv.len;
     }
+    if (is_chat && same_turn_tv.ids && same_turn_tv.len > 0 && gp.dry_multiplier > 1e-6f) {
+        gp.same_turn_tokens   = same_turn_tv.ids;
+        gp.n_same_turn_tokens = same_turn_tv.len;
+        if (gp.penalty_last_n > 0 && gp.penalty_last_n < 1024) gp.penalty_last_n = 1024;
+        if (gp.repeat_penalty < 1.08f) gp.repeat_penalty = 1.08f;
+        if (gp.frequency_penalty < 0.15f) gp.frequency_penalty = 0.15f;
+        if (gp.presence_penalty < 0.8f) gp.presence_penalty = 0.8f;
+    }
     if (gp.reasoning_reuse == QWEN4_REASONING_REUSE_AUTO && is_chat) {
         gp.reasoning_reuse = inferred_reuse;
     }
@@ -2774,6 +2816,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         pthread_mutex_unlock(&srv->infer_lock);
         free(prompt_tv.ids);
         free(prior_asst_tv.ids);
+        free(same_turn_tv.ids);
         jval_free(req);
         send_openai_error(client_fd, 400, "Bad Request", "exceed_context_size_error", err_msg);
         return;
@@ -2828,6 +2871,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             stream_gen_state_cleanup(&st);
             free(prompt_tv.ids);
             free(prior_asst_tv.ids);
+            free(same_turn_tv.ids);
             jval_free(req);
             return;
         }
@@ -2843,7 +2887,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
                                                        &gp, gen_ids, gp.max_tokens,
                                                        on_server_token, &st, &gres) : -1;
     free(prior_asst_tv.ids);
+    free(same_turn_tv.ids);
     prior_asst_tv.ids = NULL;
+    same_turn_tv.ids = NULL;
     /* At clean EOS/stop, decode completed `<tool_calls><block><invoke>` batches even if the
      * model omitted the outer `</tool_calls>` tag before `<|im_end|>`; never execute `length` cuts. */
     if (gen_rc == 0 && is_chat && st.request_tools && st.n_tools == 0 &&
@@ -4734,7 +4780,7 @@ int main(int argc, char **argv) {
                     int w_ok = 0;
                     if (wreq && wreq->type == J_OBJ && jobj_get(wreq, "messages")) {
                         w_ok = (encode_chat_prompt(srv, &srv->tokenizer, &srv->sp, srv->reply_cache,
-                                                   wreq, srv->default_effort, &wtv, NULL,
+                                                   wreq, srv->default_effort, &wtv, NULL, NULL,
                                                    &wthink, &wreuse,
                                                    NULL, NULL, NULL, NULL) == 0 && wtv.len > 0);
                     } else {

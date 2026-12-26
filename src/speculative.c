@@ -1914,18 +1914,38 @@ int qwen4_params_has_penalties(const qwen4_generate_params *params) {
 void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
                                     const int *history, size_t n_history,
                                     const qwen4_generate_params *params) {
-    if (!logits || vocab_size <= 0 || !history || n_history == 0 || !params) return;
+    if (!logits || vocab_size <= 0 || !params) return;
+    if ((!history || n_history == 0) &&
+        (!params->same_turn_tokens || params->n_same_turn_tokens == 0)) return;
+
+    /* Combine `same_turn_tokens` (already emitted in earlier tool-call steps of THIS user turn!)
+     * with `history` (`[pen_base .. cur_end)`) so repeat/presence/frequency AND `allowed=4` DRY
+     * immediately suppress both paraphrased re-answering AND duplicate succeeded `edit`/`write` calls! */
+    int comb_stk[3072];
+    const int *eff_hist = history;
+    size_t eff_len = n_history;
+    if (params->same_turn_tokens && params->n_same_turn_tokens > 0) {
+        size_t st_keep = params->n_same_turn_tokens > 1536u ? 1536u : params->n_same_turn_tokens;
+        size_t hi_keep = n_history > 1536u ? 1536u : n_history;
+        memcpy(comb_stk, params->same_turn_tokens + (params->n_same_turn_tokens - st_keep),
+               st_keep * sizeof(int));
+        if (hi_keep > 0 && history) {
+            memcpy(comb_stk + st_keep, history + (n_history - hi_keep), hi_keep * sizeof(int));
+        }
+        eff_hist = comb_stk;
+        eff_len  = st_keep + hi_keep;
+    }
 
     /* 1. OpenAI + llama.cpp repeat / frequency / presence penalties over recent window */
     const int has_rfp = (params->penalty_last_n != 0) &&
                         ((params->repeat_penalty > 0.0f && fabsf(params->repeat_penalty - 1.0f) > 1e-6f) ||
                          fabsf(params->frequency_penalty) > 1e-6f ||
                          fabsf(params->presence_penalty)  > 1e-6f);
-    if (has_rfp) {
-        size_t win = (params->penalty_last_n < 0 || (size_t) params->penalty_last_n > n_history)
-                   ? n_history : (size_t) params->penalty_last_n;
+    if (has_rfp && eff_len > 0) {
+        size_t win = (params->penalty_last_n < 0 || (size_t) params->penalty_last_n > eff_len)
+                   ? eff_len : (size_t) params->penalty_last_n;
         if (win > 1024u) win = 1024u;
-        const int *wptr = history + (n_history - win);
+        const int *wptr = eff_hist + (eff_len - win);
         int uniq_ids[1024];
         int uniq_cnt[1024];
         size_t n_uniq = 0;
@@ -1961,37 +1981,41 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
 
     /* 2. Exponential DRY (Don't Repeat Yourself) suffix-match tail penalty */
     const int allowed = params->dry_allowed_length > 0 ? params->dry_allowed_length : 2;
-    if (params->dry_multiplier > 1e-6f && n_history >= (size_t) allowed) {
+    if (params->dry_multiplier > 1e-6f && eff_len >= (size_t) allowed && n_history >= 1u) {
         const float base = params->dry_base > 1.0f ? params->dry_base : 1.75f;
         size_t w_start = 0;
-        if (params->dry_penalty_last_n > 0 && (size_t) params->dry_penalty_last_n < n_history) {
-            w_start = n_history - (size_t) params->dry_penalty_last_n;
+        if (params->dry_penalty_last_n > 0 && (size_t) params->dry_penalty_last_n < eff_len) {
+            w_start = eff_len - (size_t) params->dry_penalty_last_n;
         }
         int pen_ids[512];
         int pen_len[512];
         size_t n_pen = 0;
-        const int tail_tok = history[n_history - 1u];
-        for (size_t pos = n_history - 1u; pos > w_start; pos--) {
-            if (history[pos - 1u] != tail_tok) continue;
-            int next_tok = history[pos];
+        const int tail_tok = eff_hist[eff_len - 1u];
+        for (size_t pos = eff_len - 1u; pos > w_start; pos--) {
+            if (eff_hist[pos - 1u] != tail_tok) continue;
+            int next_tok = eff_hist[pos];
             if (next_tok < 0 || next_tok >= vocab_size || is_protected_exit_tok(params, next_tok))
                 continue;
             int len = 1;
             int max_l = 64;
             while (len < max_l && pos - 1u >= w_start + (size_t) len &&
-                   history[pos - 1u - (size_t) len] == history[n_history - 1u - (size_t) len]) {
+                   eff_hist[pos - 1u - (size_t) len] == eff_hist[eff_len - 1u - (size_t) len]) {
                 len++;
             }
-            if (len < allowed) continue;
+            /* Require >=4 tokens when matching across `same_turn_tokens` so 2-token `<tool_call>\n` stays free */
+            const int in_same_turn_prefix = (pos < eff_len - n_history);
+            const int req_len = (in_same_turn_prefix && allowed < 4) ? 4 : allowed;
+            if (len < req_len) continue;
             size_t found = n_pen;
             for (size_t k = 0; k < n_pen; k++) {
                 if (pen_ids[k] == next_tok) { found = k; break; }
             }
+            int eff_match = len - req_len + allowed;
             if (found < n_pen) {
-                if (len > pen_len[found]) pen_len[found] = len;
+                if (eff_match > pen_len[found]) pen_len[found] = eff_match;
             } else if (n_pen < 512u) {
                 pen_ids[n_pen] = next_tok;
-                pen_len[n_pen] = len;
+                pen_len[n_pen] = eff_match;
                 n_pen++;
             }
         }
@@ -2125,6 +2149,8 @@ void qwen4_generate_params_default(qwen4_generate_params *params, int eos_id) {
     params->starts_in_think    = 0;
     params->prior_assistant_tokens   = NULL;
     params->n_prior_assistant_tokens = 0;
+    params->same_turn_tokens         = NULL;
+    params->n_same_turn_tokens       = 0;
     params->seed               = 123456789ULL;
     params->enable_ngram       = 1;
     params->enable_mtp         = 1;
@@ -3182,9 +3208,12 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     qwen4_ngram_adaptive_reset(&ngram_st);
 
     const size_t pen_base = params->penalize_prompt ? 0u : n_prompt;
-    if (!fast_greedy && has_penalties && sess->n_cached > pen_base) {
+    if (!fast_greedy && has_penalties &&
+        (sess->n_cached > pen_base || (params->same_turn_tokens && params->n_same_turn_tokens > 0))) {
         qwen4_apply_sampling_penalties(logits_buf, QWEN4_VOCAB_SIZE,
-                                       sess->tokens + pen_base, sess->n_cached - pen_base, params);
+                                       sess->tokens + pen_base,
+                                       sess->n_cached > pen_base ? (sess->n_cached - pen_base) : 0u,
+                                       params);
     }
     int id_last = fast_greedy ? prefill_argmax
                               : sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
@@ -3284,6 +3313,20 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     break;
                 }
                 if (p == dw0) break;
+            }
+            if (allow_step_ngram && params->same_turn_tokens &&
+                params->n_same_turn_tokens >= 5u && sess->n_cached >= pen_base + 4u) {
+                const int *st = params->same_turn_tokens;
+                const size_t n_st = params->n_same_turn_tokens;
+                int needle5[5];
+                memcpy(needle5, sess->tokens + (sess->n_cached - 4u), 4u * sizeof(int));
+                needle5[4] = id_last;
+                for (size_t p = 0; p + 5u <= n_st; p++) {
+                    if (st[p + 4u] == id_last && memcmp(st + p, needle5, sizeof(needle5)) == 0) {
+                        allow_step_ngram = 0;
+                        break;
+                    }
+                }
             }
             if (allow_step_ngram && params->prior_assistant_tokens &&
                 params->n_prior_assistant_tokens >= 16u && sess->n_cached >= pen_base + 15u) {

@@ -714,14 +714,17 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
                                   const uint8_t *gw, uint32_t gw_type,
                                   const uint8_t *uw, uint32_t uw_type,
                                   const uint8_t *dw, uint32_t dw_type, float *out_rows) {
+    const size_t q8k_act_row = (QWEN4_FFN_EXP / 256u) * 292u;
     float gate_stack[32 * QWEN4_FFN_EXP];
     float up_stack[32 * QWEN4_FFN_EXP];
     float act_stack[32 * QWEN4_FFN_EXP];
-    float *gate_out = cnt <= 32 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
-    float *up_out   = cnt <= 32 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
-    float *act      = cnt <= 32 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    uint8_t aq8_stack[32 * (QWEN4_FFN_EXP / 256u) * 292u];
+    float   *gate_out = cnt <= 32 ? gate_stack : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float   *up_out   = cnt <= 32 ? up_stack   : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    float   *act      = cnt <= 32 ? act_stack  : malloc(cnt * QWEN4_FFN_EXP * sizeof(float));
+    uint8_t *act_q8k  = cnt <= 32 ? aq8_stack  : malloc(cnt * q8k_act_row);
     int rc = -1;
-    if (!gw || !uw || !dw || !gate_out || !up_out || !act) goto out;
+    if (!gw || !uw || !dw || !gate_out || !up_out || !act || !act_q8k) goto out;
     if (gw_type == uw_type && gw_type == GGML_T_Q2_K) {
         if (matmul_dual_q2k_q8k_prequant(x_q8k, gw, uw, gate_out, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
             goto out;
@@ -744,13 +747,22 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
             act[i] = (g / (1.0f + expf(-g))) * up_out[i];
         }
     }
-    if (matmul_any_f32(act, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
+    if (ggml_is_q8k_type(dw_type)) {
+        for (size_t r = 0; r < cnt; r++) {
+            q8k_quant_row(act + r * QWEN4_FFN_EXP, act_q8k + r * q8k_act_row, QWEN4_FFN_EXP);
+        }
+        if (matmul_q8k_any_prequant(act_q8k, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0)
+            goto out;
+    } else {
+        if (matmul_any_f32(act, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
+    }
     for (size_t d = 0; d < cnt * QWEN4_N_EMBD; d++) if (!isfinite(out_rows[d])) goto out;
     rc = 0;
 out:
     if (gate_out != gate_stack) free(gate_out);
     if (up_out   != up_stack)   free(up_out);
     if (act      != act_stack)  free(act);
+    if (act_q8k  != aq8_stack)  free(act_q8k);
     return rc;
 }
 
