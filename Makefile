@@ -1,4 +1,7 @@
 SHELL := /bin/bash
+# Keep source in the permanent checkout. Only build/test artefacts and caches
+# belong under <workspace>/tmp/qwen4-zhouyi-engine/{build,cache,runs}/.
+# Inspect and validate with: bash scripts/project-env.sh make paths validate-paths
 SOURCE_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 ENV_SH := $(SOURCE_ROOT)/scripts/project-env.sh
 RUN_ENV := source "$(ENV_SH)" >/dev/null && qwen4_init_paths && qwen4_prepare_paths

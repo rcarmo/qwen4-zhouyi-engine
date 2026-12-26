@@ -44,7 +44,7 @@ The [matched Sigma service checks](docs/sigma-xe.md#matched-service-checks) cove
 
 ### 1. Build & Verify
 
-Build outputs, caches, and scratch stay under `<workspace>/tmp/qwen4-zhouyi-engine/`.
+On Sigma, edit and build from `<workspace>/qwen4-zhouyi-engine` (`xe`, tracking `gitea/xe`). Keep checkouts outside `tmp/`. Build outputs, caches and test runs stay under `<workspace>/tmp/qwen4-zhouyi-engine/`.
 
 ```bash
 BUILD_CONFIG=sigma-e2e bash ./scripts/project-env.sh make paths validate-paths

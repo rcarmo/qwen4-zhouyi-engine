@@ -1,8 +1,13 @@
 # Qwen4 Zhouyi dedicated engine campaign
 
-This folder lives at `/home/me/projects/qwen4-zhouyi-engine`, outside the
-repository. The llama.cpp checkout it references is `/home/me/llama-cpp`;
-paths prefixed with `repo:` or `~/llama-cpp/` resolve against that root.
+On Sigma, use the permanent checkout `<workspace>/qwen4-zhouyi-engine` on
+`xe`, tracking `gitea/xe`. Keep all maintained source, scripts, documentation
+and fixtures here. Never put a checkout or development worktree in `tmp/`.
+Commit and push each verified Xe checkpoint, then verify the remote branch.
+Run full-model tests one at a time with the inference service stopped.
+
+The original CIX notes below use `/home/me/llama-cpp` for the upstream
+reference. Paths prefixed with `repo:` or `~/llama-cpp/` refer to that tree.
 
 Goal: a standalone raw-C Qwen4-35B-A3B engine for the CIX P1 (Minisforum MS-R1)
 Arm China Zhouyi NPU, modelled on single-model single-chip engines: bounded
