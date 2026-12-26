@@ -53,7 +53,7 @@ Switching the image from red to blue and back recomputed 101 tokens each time an
 
 Keep `QWEN4_XE_MOE_MIN_ROWS` at 128. The earlier four-thread result on two CIX blocks did not hold consistently across 40 RCO8 blocks on 12 threads. At 64 rows, the lower threshold took 22.2% longer in alternating pairs and 3.9% less time after warm-up (median paired ratios).
 
-The next candidate is 96. At that size the engine starts sharing routed experts between CPU and Xe. This path won all 120 warmed pairs at 96, 112 and 127 rows. See the [C116 measurements and reproduction steps](benchmarks/sigma-xe/c116/README.md). Compare 96 with 128 on uncached service requests before changing the default. Check actual evaluated token counts and greedy output, with 95 and 128 as controls.
+The cooperative path won all 120 warmed pairs at 96, 112 and 127 rows in the [isolated block test](benchmarks/sigma-xe/c116/README.md). In the [live 128/96/128 comparison](benchmarks/sigma-xe/c119/README.md), 96 changed the 127-token greedy completion and beat both 128 runs on only 2 of 15 affected prefills. Both 128 runs returned identical choices on all 31 requests. The service runs the original 128-row binaries.
 
 ### Rollback on Sigma
 
