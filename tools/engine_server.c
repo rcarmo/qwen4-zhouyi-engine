@@ -61,6 +61,8 @@
 
 #define MAX_HTTP_HEADER_BYTES (64 * 1024)
 #define MAX_HTTP_BODY_BYTES   (64 * 1024 * 1024)
+#define CHAT_REPLY_DEFAULT 8192
+#define CHAT_THINK_DEFAULT 2048
 #define MAX_STOP_SEQS         8
 #define MAX_STOP_LEN          128
 #define MAX_TOOL_CALLS        16
@@ -1699,8 +1701,6 @@ typedef struct {
     int                      in_generation;
     int                      sent_prompt_timings;
     int                      raw_reasoning_inline;
-    int                      thinking_budget;
-    int                      think_tokens_used;
     int                      tokens_emitted;
     double                   t_gen_start_ms;
     int                      client_fd;
@@ -2111,7 +2111,6 @@ static int on_server_token(int token_id, int index, void *user_data) {
     }
 
     if (st->is_chat && st->in_think && !st->raw_reasoning_inline) {
-        st->think_tokens_used++;
         jbuf_append_mem(&st->reasoning_buf, piece, piece_n);
         if (st->stream) {
             char merged[1040];
@@ -2126,7 +2125,6 @@ static int on_server_token(int token_id, int index, void *user_data) {
             memcpy(st->utf8_pend, merged + send_n, tail);
             st->utf8_pend_len = tail;
         }
-        if (st->thinking_budget == 0) st->in_think = 0;
         return 0;
     }
 
@@ -2594,8 +2592,13 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
                               jobj_num(req, "max_tokens",
                                        jobj_num(req, "n_predict", -1.0)));
     int max_toks = raw_max > 0 && raw_max <= INT_MAX ? (int) raw_max : -1;
-    /* Unbounded by default (`max_tokens <= 0` or `-1` from Llama Chat Web UI / omitted OpenAI field):
-     * allow generating all the way up to EOS or the remaining context window (never cap at 2048/8192!). */
+    /* The Web UI sends -1 for automatic limits. Never spend the whole
+     * context on a default chat reply. Zero was handled as prefill above. */
+    if (is_chat && max_toks <= 0) max_toks = CHAT_REPLY_DEFAULT;
+    if (is_chat) {
+        int budget = jobj_int(req, "thinking_budget_tokens", -1);
+        gp->thinking_budget = budget >= 0 ? budget : CHAT_THINK_DEFAULT;
+    }
     int room = 0;
     if (prompt_len + 4u < srv->session.capacity) {
         room = (int)(srv->session.capacity - prompt_len - 4u);
@@ -2638,7 +2641,7 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->penalize_prompt    = jobj_bool(req, "penalize_prompt", is_chat ? 0 : 1);
     gp->think_loop_break   = jobj_bool(req, "think_loop_break", is_chat ? srv->think_loop_break : 0);
     gp->output_loop_break  = jobj_bool(req, "output_loop_break",
-                                       (is_chat && !explicit_zero_temp) ? srv->think_loop_break : 0);
+                                       is_chat ? srv->think_loop_break : 0);
 
     /* Guard already-open Web UI tabs (`backend_sampling: true`) that still hold legacy
      * `dry_multiplier: 0` or `dry_penalty_last_n: 256` / `repeat_last_n: 64` in localStorage. */
@@ -2725,7 +2728,6 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     const int timings_per_token = jobj_bool(req, "timings_per_token", 0);
     const char *rformat = jobj_str(req, "reasoning_format");
     const int raw_reasoning_inline = (rformat && strcmp(rformat, "none") == 0) ? 1 : 0;
-    const int thinking_budget = jobj_int(req, "thinking_budget_tokens", -1);
     const jval *stream_opts = jobj_get(req, "stream_options");
     const int include_usage = (stream_opts && stream_opts->type == J_OBJ)
                             ? jobj_bool(stream_opts, "include_usage", 1) : 1;
@@ -2941,7 +2943,6 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     st.stream               = stream;
     st.timings_per_token    = timings_per_token;
     st.raw_reasoning_inline = raw_reasoning_inline;
-    st.thinking_budget      = thinking_budget;
     st.client_fd            = client_fd;
     st.req_id               = req_id;
     st.model_name           = model_name;
@@ -3003,7 +3004,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
     }
     if (gen_rc == 0 && is_chat && gres.generated_tokens > 0) srv->has_chat = 1;
-    if (gen_rc == 0 && is_chat && !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
+    if (gen_rc == 0 && is_chat && !gres.stopped_loop && !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
         record_reply_cache(srv, starts_in_think, &st,
                            st.content_buf.data ? st.content_buf.data : "", st.content_buf.len,
                            st.reasoning_buf.data ? st.reasoning_buf.data : "", st.reasoning_buf.len,
@@ -3034,7 +3035,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     if (stream && !__atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE)) {
         (void) flush_safe_content(&st, 1);
         const char *finish_reason = st.n_tools > 0 ? "tool_calls"
-                                  : ((gres.stopped_eos || st.hit_stop_seq) ? "stop" : "length");
+                                  : ((gres.stopped_eos || gres.stopped_loop || st.hit_stop_seq) ? "stop" : "length");
         jbuf fin;
         jbuf_init(&fin);
         jbuf_printf(&fin,
@@ -3055,7 +3056,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         jbuf_free(&fin);
     } else if (!stream) {
         const char *finish_reason = st.n_tools > 0 ? "tool_calls"
-                                  : ((gres.stopped_eos || st.hit_stop_seq) ? "stop" : "length");
+                                  : ((gres.stopped_eos || gres.stopped_loop || st.hit_stop_seq) ? "stop" : "length");
         jbuf resp;
         jbuf_init(&resp);
         jbuf_printf(&resp,
@@ -3107,11 +3108,12 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
                           ? (double) gres.decode_tokens * 1000.0 / gres.decode_ms : 0.0;
     fprintf(stderr,
             "[engine_server] %s prompt=%zu (cached=%zu, eval=%zu in %.1f ms) gen=%d (%.2f tok/s) "
-            "passes=%" PRIu64 " ngram=%" PRIu64 "/%" PRIu64 " mtp=%" PRIu64 "/%" PRIu64 " engram=%" PRIu64 "\n",
+            "passes=%" PRIu64 " ngram=%" PRIu64 "/%" PRIu64 " mtp=%" PRIu64 "/%" PRIu64 " engram=%" PRIu64
+            " think_loops=%" PRIu64 " output_loop=%d\n",
             req_id, gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
             gres.prefill_ms, gres.generated_tokens, pred_tps, gres.target_passes,
             gres.ngram_accepted, gres.ngram_offered, gres.mtp_accepted, gres.mtp_offered,
-            gres.engram_hits_delta);
+            gres.engram_hits_delta, gres.think_loop_breaks, gres.stopped_loop);
 
     stream_gen_state_cleanup(&st);
     free(prompt_tv.ids);
@@ -3174,7 +3176,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
     jbuf_printf(&b,
         "{\"default_generation_settings\":{\"id\":0,\"id_task\":0,\"n_ctx\":%zu,"
         "\"speculative\":%s,\"is_processing\":%s,"
-        "\"params\":{\"n_predict\":-1,\"max_tokens\":-1,\"seed\":4294967295,"
+        "\"params\":{\"n_predict\":%d,\"max_tokens\":%d,\"seed\":4294967295,"
         "\"temperature\":0.6,\"dynatemp_range\":0.0,\"dynatemp_exponent\":1.0,"
         "\"top_k\":20,\"top_p\":0.95,\"min_p\":0.0,\"top_n_sigma\":-1.0,"
         "\"xtc_probability\":0.0,\"xtc_threshold\":0.1,\"typ_p\":1.0,\"typical_p\":1.0,"
@@ -3196,6 +3198,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         srv->session.capacity,
         spec_on ? "true" : "false",
         srv->is_processing ? "true" : "false",
+        CHAT_REPLY_DEFAULT, CHAT_REPLY_DEFAULT,
         (double) srv->default_dry_mult,
         spec_max);
     jbuf_append_json_str(&b, srv->model_id);
@@ -3339,7 +3342,7 @@ static void handle_slots(server_ctx *srv, int client_fd) {
     jbuf_init(&b);
     jbuf_printf(&b,
                 "[{\"id\":0,\"id_task\":%" PRIu64 ",\"n_ctx\":%zu,\"is_processing\":%s,\"speculative\":%s,"
-                "\"params\":{\"n_predict\":-1,\"max_tokens\":-1,\"seed\":4294967295,"
+                "\"params\":{\"n_predict\":%d,\"max_tokens\":%d,\"seed\":4294967295,"
                 "\"temperature\":0.6,\"dynatemp_range\":0.0,\"dynatemp_exponent\":1.0,"
                 "\"top_k\":20,\"top_p\":0.95,\"min_p\":0.0,\"top_n_sigma\":-1.0,"
                 "\"xtc_probability\":0.0,\"xtc_threshold\":0.1,\"typical_p\":1.0,"
@@ -3367,7 +3370,7 @@ static void handle_slots(server_ctx *srv, int client_fd) {
                 srv->req_seq, srv->session.capacity,
                 srv->is_processing ? "true" : "false",
                 spec_on ? "true" : "false",
-                spec_max,
+                CHAT_REPLY_DEFAULT, CHAT_REPLY_DEFAULT, spec_max,
                 m.cached, m.checkpoints,
                 srv->enable_ngram ? "true" : "false",
                 srv->ngram_cfg.size_ngram, srv->ngram_cfg.size_mgram,
@@ -4462,7 +4465,7 @@ static int run_tool_xml_self_tests(void) {
         return 1;
     }
 
-    /* 6. `n_predict: 0` / `max_tokens: 0` Web UI `preEncode` probe vs `-1`/omitted unbounded chat. */
+    /* 6. `n_predict: 0` / `max_tokens: 0` Web UI `preEncode` probe vs `-1`/omitted automatic chat limits. */
     const char *s_z0 = "{\"n_predict\":0,\"stream\":false}";
     const char *s_z1 = "{\"max_tokens\":0}";
     const char *s_z2 = "{\"max_tokens\":-1}";
@@ -4475,6 +4478,26 @@ static int run_tool_xml_self_tests(void) {
                    z1 && is_explicit_zero_predict(z1) == 1 &&
                    z2 && is_explicit_zero_predict(z2) == 0 &&
                    z3 && is_explicit_zero_predict(z3) == 0);
+    server_ctx *test_srv = calloc(1, sizeof(*test_srv));
+    if (!test_srv) return 1;
+    test_srv->session.capacity = 131072;
+    test_srv->think_loop_break = 1;
+    qwen4_generate_params cfg;
+    fill_sampling_params(test_srv, z2, 31448, 1, 1, &cfg);
+    if (cfg.max_tokens != 8192 || cfg.thinking_budget != 2048) return 1;
+    fill_sampling_params(test_srv, z3, 31448, 1, 1, &cfg);
+    if (cfg.max_tokens != 8192 || cfg.thinking_budget != 2048) return 1;
+    const char *explicit = "{\"temperature\":0,\"thinking_budget_tokens\":7,\"max_tokens\":9000}";
+    jval *limits = json_parse(explicit, strlen(explicit));
+    if (!limits) return 1;
+    fill_sampling_params(test_srv, limits, 31448, 1, 1, &cfg);
+    if (!cfg.output_loop_break || cfg.thinking_budget != 7 || cfg.max_tokens != 9000 ||
+        qwen4_params_has_penalties(&cfg)) return 1;
+    fill_sampling_params(test_srv, limits, 131060, 1, 1, &cfg);
+    if (cfg.max_tokens != 8) return 1;
+    jval_free(limits);
+    free(test_srv);
+    puts("PASS: bounded chat defaults, explicit limits and greedy protection");
     jval_free(z0); jval_free(z1); jval_free(z2); jval_free(z3);
     if (!ok_zero) {
         fprintf(stderr, "[self-test] FAIL case 6 (is_explicit_zero_predict)\n");
