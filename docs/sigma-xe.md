@@ -203,7 +203,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--default-temp <F>`, `--temp <F>` | server | mode-aware (`0.6` / `0.7`) | Override default sampling temperature when omitted by an HTTP client (`0.6` thinking, `0.7` non-thinking; explicit `"temperature": 0` requests stay deterministic) |
 | `--presence-penalty <F>` | both | mode-aware (`0.4` / `1.5`) on server; `0.0` CLI | Default presence penalty over `penalty_last_n` (`64`), exempting EOS, `</think>`, and `</tool_call>` |
 | `--dry-multiplier <F>` | both | `0.8` on server; `0.0` CLI | Exponential DRY suffix-repetition penalty multiplier (`dry_base = 1.75`, `dry_allowed_length = 2`, `dry_penalty_last_n = 256`; set `0` to disable) |
-| `--no-think-loop-break` | server | loop checks enabled | Disable the default reasoning and visible-output repetition checks. Chat still defaults to 8,192 generated tokens, including up to 2,048 reasoning tokens. |
+| `--no-think-loop-break` | server | loop checks enabled | Disable the default reasoning and visible-output repetition checks. Without client limits, chat can use the remaining context. There is no separate default reasoning budget. |
 | `--top-k <N>` / `--top-p <F>` / `--min-p <F>` | CLI | `20` / `0.95` / `0.0` | Standalone `engine_main` stochastic sampling cut-offs (`--repeat-penalty`, `--frequency-penalty`, and `--seed` also supported) |
 | `--host <ip>` / `--port <N>` | server | `0.0.0.0` / `9932` | HTTP bind address and TCP port |
 | `--alias <id>`, `--model-id <id>` | server | `qwen4-35b-a3b` | Model identifier advertised by `/v1/models` and `/props` |
@@ -211,7 +211,7 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 | `--webui` / `--no-webui` | server | enabled | Enable or disable static Web UI serving (`--ui` / `--no-ui` aliases) |
 | `--webui-dir <dir>`, `--path <dir>` | server | auto-detected | Directory containing Web UI assets (`webui/` and `webui/_gzip/`) |
 | `--ui-agent` / `--no-ui-agent` | server | enabled | Advertise `ui_agent: true/false` in `/props` (browser-only Web UI agent tools when `--agent` is omitted) |
-| `--agent`, `-ag` / `--no-agent`, `-no-ag` | server | off | Enable `GET /tools` and `POST /tools` (JSON and SSE `stream: true`) exposing `bash`, `read`, `write`, and `edit` (with line-numbered `+/-` diff summaries), confined to `--agent-sandbox` via `O_NOFOLLOW` path traversal checks and Linux Landlock LSM (`landlock_restrict_self`) |
+| `--agent`, `-ag` / `--no-agent`, `-no-ag` | server | off | Enable `GET /tools` and `POST /tools` (JSON and SSE `stream: true`) exposing `bash`, `read`, `write`, and `edit` (with line-numbered `+/-` diff summaries), with path checks for writes. Shell execution requires Landlock ABI 3 or later. This is write isolation, not read or network isolation. Only expose agent mode to trusted clients. |
 | `--agent-sandbox <dir>` | server | `<workspace>/tmp/qwen4-zhouyi-engine/agent-sandbox` | Safe directory where `--agent` `write`, `edit`, and Landlock-sandboxed `bash` commands are permitted to create or modify files |
 | `--prompt <text>` / `--prompt-file <path>` | CLI | — | Input prompt string or file for `engine_main` |
 | `--max-tokens <N>` | CLI | `16` | Tokens to generate in `engine_main` (`1`–`4096`) |

@@ -2,7 +2,9 @@
 #define forward_pass_run_multi_ex cancelled_trunk
 #define forward_pass_run_greedy_multi_ex fixture_prompt
 #define forward_pass_run_greedy_ex fixture_decode
+#define forward_pass_run_ex fixture_sample
 #include "speculative.c"
+#undef forward_pass_run_ex
 #undef forward_pass_run_greedy_multi_ex
 #undef forward_pass_run_greedy_ex
 #undef forward_pass_run_multi_ex
@@ -11,7 +13,13 @@
  * Leave checkpoint save/restore, cursor management and CoW to the real code. */
 int cancelled_trunk(forward_pass_ctx *ctx, const int *ids, int n, int all, float *logits,
                     float *hidden, int count, const int *indices, qwen4_state_checkpoint *const *out) {
-    (void)ids; (void)all; (void)logits; (void)hidden; (void)indices;
+    (void)ids; (void)all; (void)hidden; (void)indices;
+    if (logits) {
+        memset(logits, 0, QWEN4_VOCAB_SIZE * sizeof(float));
+        logits[300] = 20;
+        ctx->pos += n;
+        return 0;
+    }
     qwen4_recurrent_state *st = ctx->ssm_state[1];
     qwen4_recurrent_state_reset(st);
     for (int i = 0; i < count; i++) {
@@ -55,6 +63,7 @@ static int check_cancel(void) {
     st->slabs[0][0] = 41;
     m->pending_h[0] = 17;
     int ids[256] = {7};
+    s.last_use_mtp = 1;
     s.n_cached = f->pos = m->pos = 20;
     memcpy(s.tokens, ids, 20 * sizeof(int));
     qwen4_generate_params gp;
@@ -69,6 +78,17 @@ static int check_cancel(void) {
     CHECK(st->active_slab == 0 && st->slabs[0][0] == 41 && st->conv_history[0] == 23);
     CHECK(st->ple_prev_count == 1 && st->refcnt[0] == 1 && st->refcnt[1] == 0);
     CHECK(qwen4_session_longest_prefix_hit(&s, ids, 256) == 20);
+    s.cancel_requested = 0;
+    gp.enable_mtp = 0;
+    gp.max_tokens = 1;
+    CHECK(qwen4_session_generate(&s, ids, 1, &gp, NULL, 0, NULL, NULL, &r) == 0);
+    CHECK(!r.cached_tokens && !s.last_use_mtp && f->pos == 1 && m->pos == 0);
+    int slot = session_find_exact_ckpt(&s, ids, 1);
+    CHECK(slot >= 0 && !s.ckpts[slot]->kv_has_mtp);
+    gp.enable_mtp = 1;
+    gp.max_tokens = 0;
+    CHECK(qwen4_session_generate(&s, ids, 256, &gp, NULL, 0, NULL, NULL, &r) == 0);
+    CHECK(!r.cached_tokens && r.stopped_callback && !s.n_cached && s.last_use_mtp);
     qwen4_session_cleanup(&s);
     for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
         if (f->blocks[b].is_qsa) qwen4_attention_state_free(f->kv_cache[b]);
@@ -83,7 +103,13 @@ static int check_cancel(void) {
 
 /* Deterministic target: repeat a 541-token paragraph with a changed counter.
  * No repeated 8-gram in any 512-token window and no short exact period. */
-static int fixture_token(int i) { return i % 541 ? i % 541 : 1000 + i / 541; }
+static int structured;
+static int fixture_token(int i) {
+    if (structured == 2 || structured == 4) return 300 + i % 10;
+    if (structured == 3) return 248068 + i % 2;
+    if (structured) return i % 48 < 44 ? 100 + i % 48 : 1000 + i;
+    return i % 541 ? i % 541 : 1000 + i / 541;
+}
 
 int fixture_prompt(forward_pass_ctx *ctx, const int *ids, int n, int all, int *out,
                    float *h, int count, const int *indices, qwen4_state_checkpoint *const *snaps) {
@@ -100,11 +126,23 @@ int fixture_decode(forward_pass_ctx *ctx, const int *ids, int n, int all, int *o
     return 0;
 }
 
+/* Deterministic top-k=1. The repeated continuation outranks the exit. */
+int fixture_sample(forward_pass_ctx *ctx, const int *ids, int n, int all, float *logits,
+                   float *h, int idx, qwen4_state_checkpoint *snap) {
+    (void)all; (void)h; (void)idx; (void)snap;
+    if (n != 1) return -1;
+    memset(logits, 0, QWEN4_VOCAB_SIZE * sizeof(float));
+    logits[ids[0] == 777 && structured == 2 ? 248046 : fixture_token(ctx->pos)] = 20;
+    logits[777] = 10;
+    ctx->pos++;
+    return 0;
+}
+
 static int check_loop(void) {
     forward_pass_ctx *f = calloc(1, sizeof(*f));
     qwen4_session s;
     CHECK(f);
-    f->context_len = 4096;
+    f->context_len = 16384;
     CHECK(qwen4_session_init(&s, f, NULL) == 0);
     qwen4_generate_params gp;
     qwen4_generate_params_default(&gp, 248046);
@@ -137,9 +175,43 @@ static int check_loop(void) {
         CHECK(out[budget+1] == fixture_token(budget+1));
         if (budget == 623) CHECK(r.ngram_accepted > 0);
     }
+    /* Long records share a schema but each has four new data tokens. */
+    structured = 1;
+    gp.enable_ngram = 0; /* The fixture does not implement recurrent fast-forward on rejection. */
+    gp.max_tokens = 12000;
+    gp.thinking_budget = -1;
+    gp.think_loop_break = 1;
+    for (int reasoning = 0; reasoning <= 1; reasoning++) {
+        gp.starts_in_think = reasoning;
+        CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, NULL, 0, NULL, NULL, &r) == 0);
+        printf("structured reasoning=%d generated=%d loop=%d forced=%d\n", reasoning,
+               r.generated_tokens, r.stopped_loop, (int)r.think_loop_breaks);
+        CHECK(!r.stopped_loop && !r.think_loop_breaks && r.generated_tokens == 12000);
+    }
+    structured = 3;
+    gp.think_start_id = 248068;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, NULL, 0, NULL, NULL, &r) == 0);
+    CHECK(r.stopped_loop && r.generated_tokens == 24);
+    structured = 2;
+    gp.starts_in_think = 0;
+    gp.allow_loop_recovery = 1;
+    gp.max_tokens = 128;
+    gp.temperature = 0.7f;
+    gp.top_k = 1;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.loop_redirects == 1 && !r.stopped_loop && r.stopped_eos && out[30] == 777);
+    structured = 4;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.loop_redirects == 1 && r.stopped_loop && !r.stopped_eos && r.generated_tokens == 61);
+    gp.allow_loop_recovery = 0;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(!r.loop_redirects && r.stopped_loop && r.generated_tokens == 30);
+    structured = 0;
+    puts("PASS: control-marker cycle, sampled redirection to natural EOS, no forced tool alternatives");
     /* Repeated headings followed by distinct text must not stop a reply. */
     for (int i = 0; i < 3000; i++) out[i] = i % 32 < 12 ? i % 32 : 1000 + i;
     for (int n = 96; n <= 3000; n += 16) {
+        CHECK(!qwen4_detect_token_loop(out, n));
         CHECK(!repeated_passage(out, n));
         CHECK(!detect_exact_periodic_tail(out, n));
     }

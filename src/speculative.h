@@ -179,6 +179,7 @@ typedef struct {
     int      penalize_prompt;   /* 1: include prompt in penalty/DRY window; 0: generated output only */
     int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
     int      output_loop_break; /* stop repeated visible output, including greedy replies */
+    int      allow_loop_recovery; /* permit a sampled alternative in free text */
     int      thinking_budget;   /* reasoning tokens per reply, negative disables */
     int      think_start_id;    /* <think> token ID (248068) or -1 */
     int      think_end_id;      /* </think> token ID (248069) or -1 */
@@ -207,6 +208,7 @@ typedef struct {
     int      generated_tokens;
     int      stopped_eos;
     int      stopped_loop;
+    int      loop_redirects;
     int      stopped_callback;
     double   prefill_ms;
     double   prefill_cpu_ms;   /* host process CPU time spent during prefill */
@@ -291,6 +293,7 @@ typedef struct {
     uint64_t total_mtp_offered;
     uint64_t total_mtp_accepted;
 
+    int      last_use_mtp; /* target-only and draft-enabled states are not interchangeable */
     uint64_t last_vis_hash;
 } qwen4_session;
 

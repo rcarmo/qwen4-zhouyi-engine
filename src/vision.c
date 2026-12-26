@@ -30,6 +30,7 @@
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
+#define STBI_MAX_DIMENSIONS 32768
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_THREAD_LOCALS
 #include "stb_image.h"
@@ -731,21 +732,27 @@ void qwen4_vision_smart_resize(int width, int height, int factor,
     if (max_pixels <= 0) max_pixels = QWEN4_VIS_DEFAULT_MAX_PIXELS;
     double h = (double) (height > 0 ? height : factor);
     double w = (double) (width  > 0 ? width  : factor);
-    int h_bar = (int) nearbyint(h / (double) factor) * factor;
-    int w_bar = (int) nearbyint(w / (double) factor) * factor;
-    if ((int64_t) h_bar * (int64_t) w_bar > max_pixels) {
+    /* Grid rounding can collapse a narrow dimension to zero and trigger
+     * upscaling instead of downscaling. Reserve at least one cell per axis. */
+    double h_bar = fmax(1, nearbyint(h / factor)) * factor;
+    double w_bar = fmax(1, nearbyint(w / factor)) * factor;
+    if (h_bar * w_bar > max_pixels) {
         double beta = sqrt((h * w) / (double) max_pixels);
-        h_bar = (int) floor(h / beta / (double) factor) * factor;
-        w_bar = (int) floor(w / beta / (double) factor) * factor;
-    } else if ((int64_t) h_bar * (int64_t) w_bar < min_pixels) {
+        h_bar = floor(h / beta / (double) factor) * factor;
+        w_bar = floor(w / beta / (double) factor) * factor;
+    } else if (h_bar * w_bar < min_pixels) {
         double beta = sqrt((double) min_pixels / (h * w));
-        h_bar = (int) ceil(h * beta / (double) factor) * factor;
-        w_bar = (int) ceil(w * beta / (double) factor) * factor;
+        h_bar = ceil(h * beta / (double) factor) * factor;
+        w_bar = ceil(w * beta / (double) factor) * factor;
     }
     if (w_bar < factor) w_bar = factor;
     if (h_bar < factor) h_bar = factor;
-    *out_w = w_bar;
-    *out_h = h_bar;
+    if (w_bar * h_bar > max_pixels) {
+        if (w_bar >= h_bar) w_bar = floor(max_pixels / h_bar / factor) * factor;
+        else h_bar = floor(max_pixels / w_bar / factor) * factor;
+    }
+    *out_w = w_bar <= INT32_MAX ? (int)w_bar : 0;
+    *out_h = h_bar <= INT32_MAX ? (int)h_bar : 0;
 }
 
 static inline double bicubic_kernel_pillow(double x) {
@@ -1171,6 +1178,7 @@ int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
     int rw = 0, rh = 0;
     qwen4_vision_smart_resize(width, height, ps * mr, min_pixels, max_pixels, &rw, &rh);
 
+    if (rw < ps * mr || rh < ps * mr) return -1;
     uint8_t *resized = resize_rgb8_pillow_bicubic(rgb, width, height, rw, rh);
     if (!resized) return -1;
 
@@ -1409,6 +1417,10 @@ int qwen4_vision_encode_memory(qwen4_vision_ctx *ctx,
                                float **out_embd, int *out_nx, int *out_ny) {
     if (!ctx || !img_bytes || img_len == 0 || img_len > (size_t) INT32_MAX) return -1;
     int w = 0, h = 0, comp = 0;
+    /* Bound decoded image storage before allocating, independently of the
+     * compressed HTTP body and the smaller transformer input budget. */
+    if (!stbi_info_from_memory(img_bytes, (int)img_len, &w, &h, &comp) || w <= 0 || h <= 0 ||
+        (int64_t)w * h > 64LL * 1024 * 1024) return -1;
     stbi_uc *rgb = stbi_load_from_memory(img_bytes, (int) img_len, &w, &h, &comp, 3);
     if (!rgb || w <= 0 || h <= 0) {
         if (rgb) stbi_image_free(rgb);
