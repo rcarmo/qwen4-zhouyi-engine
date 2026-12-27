@@ -249,6 +249,9 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - `9e61384` pushed. Extracted GPU mapping, weight arenas, cooperative dense/vision/MTP, routed MoE and LM-head operations into build-selected `gpu_*.h` providers. CPU sampler, ViT and shared expert implementations now follow the CPU selector. Split Zhouyi tile submission into `src/cix/npu_moe.h`. Arm64 `all check-offline` passed with `ENABLE_XE=0` and `1`; AVX2+Xe GCC cross syntax passed. No GPU hardware claims. Next: layer math and CPU-only/device separation.
 
+- `f72104d` pushed. Layer split: no ISA or Xe preprocessor branches in first-party core C/headers. Arm64 native and generic `all check-offline` passed; native `check-shards` passed (882 tensors, branched replay); GCC cross syntax checked x86 AVX2/FMA + Xe. Service stopped with refcnt 0 for measurements.
+- Matched CLI comparison with staged I4 (`--npu --compact-hc`, MTP2 + ngram-simple, context 8192, `QWEN4_PROFILE=1`): FNV C prompt 80 tokens, 32 generated, cold then two warm runs, decode 19.490/19.633/19.668 → 20.129/20.978/20.930 tok/s. 1,242-token uncached source prefill, new then old: 25.108 → 21.056 s (49.466 → 58.985 tok/s), HC 4.041 → 3.008 s, GDN 7.268 → 6.346 s, MoE 11.046 → 8.899 s. Token-ID output hashes matched for both prompts. Single long pair, not a general throughput guarantee. Logs: `$PROJECT_TMP_ROOT/{old,new,oldlong,newlong}.compare`.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.
