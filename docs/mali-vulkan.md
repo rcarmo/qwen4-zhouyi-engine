@@ -1,6 +1,32 @@
 # Mali-G720 MC10 on CIX P1: Vulkan prefill experiment
 
-**Opt-in, not a service default.** The deployed I6 configuration uses the Zhouyi NPU and A720 CPU. The experimental path uses Mali for some prefill columns; it does not move single-token decode, the expert router or the K-quantized routed experts to Vulkan.
+**Opt-in.** The I8 dev machine uses adaptive Zhouyi MoE offload and 6% Mali sparse attention alongside the A720 CPU. Dense and recurrent GPU paths were also deployed and measured but are now off. Single-token decode, the expert router and the K-quantized routed experts do not move to Vulkan.
+
+## I8 development configuration and measurements
+
+Build with `bash scripts/project-env.sh make GPU_BACKEND=mali NPU_BACKEND=cix all check-offline mali-mixers`. Run `make GPU_BACKEND=mali hw-mali-mixers` through the same environment for the synthetic GPU/CPU comparisons. This requires PanVK hardware, not the model or the NPU. The fixture requires a successful GPU submission, checks state at interior and boundary snapshots and final output, and checks sparse attention at 8K and 32K against the CPU using 97 projected rows. A CPU fallback alone cannot pass it.
+
+Enable the GPU with `--gpu` (CLI) or `QWEN4_MALI=1` (server). The current machine's `~/.config/systemd/user/qwen4-zhouyi-engine.service.d/dev-i8.conf` sets:
+
+```ini
+[Service]
+Environment=QWEN4_NPU_MOE_AUTO=1 QWEN4_MALI=1 QWEN4_MALI_QSA=1 QWEN4_MALI_QSA_PCT=6 QWEN4_MALI_GDN=0 QWEN4_MALI_COLS=0
+```
+
+- `QWEN4_MALI_GDN=1`: direct FP32 recurrence with two 8-lane reductions per 16-lane subgroup. `QWEN4_MALI_GDN_HEADS` selects 1–32 V heads (default 8); CPU updates the others while the GPU runs. Segments stop at snapshots or 256 rows. The original state stays intact until completion so a failed segment can fall back to CPU WY. Compact prefill only, not tree verify or decode.
+- `QWEN4_MALI_QSA=1`: use `QWEN4_MALI_QSA_PCT` (default 16) to select up to 512 sparse suffix rows per chunk. CPU selects the exact four-token pools and causal tail. Vulkan scores pairs of query heads sharing an FP16 KV head; the CPU handles earlier rows concurrently. The first dropped pool is at 2,052 tokens. Context above 65,536 tokens stays on CPU to bound staging. Total mixer scratch request is limited to 160 MiB.
+- `QWEN4_PROFILE_GPU=1` separates staging, elapsed submit-to-fence time including host work, and readback. `/health` counters `gpu_gdn_jobs` and `gpu_sparse_jobs` count successful submissions, not rows or layers. `python3 -B tools/mali_freq.py COMMAND ...` samples active clocks at ~10 ms and reports kernel residency deltas and runtime-active milliseconds. Suspended GPUs can report stale clocks. These are device-wide counters, not timestamps for individual kernels.
+
+The initial full-GPU GDN took 76–79 ms warm for 355 rows; the split version reached 25–31 ms with 8 GPU heads in one sweep. Its CPU reference is direct recurrence, **not** the engine's faster fused WY prefill. Paired-head sparse scoring reduced the initial 48/97 split from ~201 to ~117 ms at 8K. Smaller shares worked better. Integrated sparse output NRMSE was below 5.4e-7 at 8K and 32K. These are projected fixtures, not 32K request benchmarks.
+
+| 2,532-token source, MTP2, adaptive NPU | Prefill tok/s | GPU runtime active |
+|---|---:|---:|
+| No GPU | 64.212 | 0 s |
+| Dense + GDN + sparse 16% | 52.465 | 19.650 s |
+| Sparse only 16% | 60.087 | 4.792 s |
+| Sparse only 6% | 64.300 | 2.273 s |
+
+All four produced the same eight token IDs. The 6% result is effectively tied with CPU+NPU. In a separate 2,579-token HTTP test with 6% sparse, enabling both dense and GDN gave 60.504 tok/s vs 64.652 without them. The responses differed in wording but correctly identified `/dev/aipu`; both exact replays matched within configuration. All active clock samples during both HTTP tests were at 1 GHz. This is not evidence for changing the governor. The stock service unit does not enable these experiments.
 
 ## Orion O6N evidence
 
