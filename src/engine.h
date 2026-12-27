@@ -17,7 +17,6 @@
 #include "gguf.h"
 #include "layers.h"
 
-struct zhouyi_dev;
 struct prefill_ctx;
 
 #define QWEN4_VOCAB_SIZE          248320
@@ -83,8 +82,7 @@ typedef struct forward_pass_ctx {
     void *kv_cache[QWEN4_N_BLOCKS];
     void *ssm_state[QWEN4_N_BLOCKS];
 
-    /* Optional Zhouyi NPU handle for prefill offload (NULL or quarantined -> CPU fallback) */
-    struct zhouyi_dev  *npu_dev;
+    /* Borrowed NPU session handle. NULL or quarantine selects CPU fallback. */
     struct prefill_ctx *npu_prefill;
 
     /* Persistent high-water workspaces (eliminates ~287 heap malloc/free calls per pass!) */

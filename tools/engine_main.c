@@ -22,7 +22,7 @@
 
 #include "gpu_runtime.h"
 #include "engine.h"
-#include "npu_prefill.h"
+#include "npu.h"
 #include "quant.h"
 #include "gguf.h"
 #include "hw_caps.h"
@@ -118,14 +118,10 @@ static int generate_speculative(const char *prompt, int max_tokens,
     forward_pass_ctx ctx;
     qwen4_mtp_ctx mtp;
     qwen4_session sess;
-    zhouyi_dev npu_dev;
-    prefill_ctx npu_prefill;
-    int npu_opened = 0, npu_ready = 0;
+    npu_session device = {0};
     int mtp_ok = 0;
     memset(&mtp, 0, sizeof(mtp));
     memset(&sess, 0, sizeof(sess));
-    memset(&npu_dev, 0, sizeof(npu_dev));
-    memset(&npu_prefill, 0, sizeof(npu_prefill));
 
     if (tokenizer_init(&tokenizer, &set) != 0) {
         fprintf(stderr, "engine_main: tokenizer_init failed\n");
@@ -165,29 +161,17 @@ static int generate_speculative(const char *prompt, int max_tokens,
     }
 
     if (use_npu) {
-        if (zhouyi_open(&npu_dev, "/dev/aipu") == 0) {
-            npu_opened = 1;
-            if (prefill_init(&npu_prefill, &npu_dev, 0, "assets/q4m_24x512x2048") == 0) {
-                npu_ready = 1;
-                ctx.npu_dev = &npu_dev;
-                ctx.npu_prefill = &npu_prefill;
-                if (mtp_ok) {
-                    mtp.qsa.npu = &npu_prefill;
-                    mtp.hc_attn.npu = &npu_prefill;
-                }
-                fprintf(stderr, "engine_main: Zhouyi NPU active (resident dense Q8_0 + 2-bit Q2_K gate/up + 4-bit Q4_K down + async CPU overlap)\n");
-            } else {
-                fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
-            }
-        } else {
-            fprintf(stderr, "engine_main: /dev/aipu unavailable (%s); using CPU fallback\n", strerror(errno));
+        ctx.npu_prefill = npu_start(&device);
+        if (!ctx.npu_prefill) fprintf(stderr, "engine_main: NPU unavailable (%s); using CPU fallback\n", strerror(errno));
+        if (mtp_ok) {
+            mtp.qsa.npu = ctx.npu_prefill;
+            mtp.hc_attn.npu = ctx.npu_prefill;
         }
     }
 
     if (qwen4_session_init(&sess, &ctx, mtp_ok ? &mtp : NULL) != 0) {
         fprintf(stderr, "engine_main: session init failed\n");
-        if (npu_ready) prefill_cleanup(&npu_prefill);
-        if (npu_opened) zhouyi_close(&npu_dev);
+        (void)npu_stop(&device);
         qwen4_mtp_cleanup(&mtp);
         forward_pass_cleanup(&ctx);
         tokenizer_cleanup(&tokenizer);
@@ -199,8 +183,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
     int *prompt_ids = malloc(prompt_cap * sizeof(int));
     if (!prompt_ids) {
         qwen4_session_cleanup(&sess);
-        if (npu_ready) prefill_cleanup(&npu_prefill);
-        if (npu_opened) zhouyi_close(&npu_dev);
+        (void)npu_stop(&device);
         qwen4_mtp_cleanup(&mtp);
         forward_pass_cleanup(&ctx);
         tokenizer_cleanup(&tokenizer);
@@ -219,8 +202,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
             fprintf(stderr, "engine_main: --image requires --mmproj <mmproj.gguf>\n");
             free(prompt_ids);
             qwen4_session_cleanup(&sess);
-            if (npu_ready) prefill_cleanup(&npu_prefill);
-            if (npu_opened) zhouyi_close(&npu_dev);
+            (void)npu_stop(&device);
             qwen4_mtp_cleanup(&mtp);
             forward_pass_cleanup(&ctx);
             tokenizer_cleanup(&tokenizer);
@@ -231,7 +213,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
         int nx = 0, ny = 0;
         double tv0 = now_ms();
         int vrc = qwen4_vision_load(&vis, sopts->mmproj_model, sopts->compact_mmproj);
-        if (vrc == 0 && npu_ready) vis.npu = &npu_prefill;
+        if (vrc == 0) vis.npu = ctx.npu_prefill;
         if (vrc != 0 ||
             qwen4_vision_encode_file(&vis, sopts->image_path,
                                      QWEN4_VIS_DEFAULT_MIN_PIXELS, 524288LL,
@@ -241,8 +223,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
             qwen4_vision_free(&vis);
             free(prompt_ids);
             qwen4_session_cleanup(&sess);
-            if (npu_ready) prefill_cleanup(&npu_prefill);
-            if (npu_opened) zhouyi_close(&npu_dev);
+            (void)npu_stop(&device);
             qwen4_mtp_cleanup(&mtp);
             forward_pass_cleanup(&ctx);
             tokenizer_cleanup(&tokenizer);
@@ -267,8 +248,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
             free(np_ids ? np_ids : prompt_ids);
             free(vis_embd);
             qwen4_session_cleanup(&sess);
-            if (npu_ready) prefill_cleanup(&npu_prefill);
-            if (npu_opened) zhouyi_close(&npu_dev);
+            (void)npu_stop(&device);
             qwen4_mtp_cleanup(&mtp);
             forward_pass_cleanup(&ctx);
             tokenizer_cleanup(&tokenizer);
@@ -319,8 +299,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
         free(vis_embd);
         free(prompt_ids);
         qwen4_session_cleanup(&sess);
-        if (npu_ready) prefill_cleanup(&npu_prefill);
-        if (npu_opened) zhouyi_close(&npu_dev);
+        (void)npu_stop(&device);
         qwen4_mtp_cleanup(&mtp);
         forward_pass_cleanup(&ctx);
         tokenizer_cleanup(&tokenizer);
@@ -334,8 +313,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
     if (!generated) {
         free(prompt_ids);
         qwen4_session_cleanup(&sess);
-        if (npu_ready) prefill_cleanup(&npu_prefill);
-        if (npu_opened) zhouyi_close(&npu_dev);
+        (void)npu_stop(&device);
         qwen4_mtp_cleanup(&mtp);
         forward_pass_cleanup(&ctx);
         tokenizer_cleanup(&tokenizer);
@@ -445,11 +423,10 @@ static int generate_speculative(const char *prompt, int max_tokens,
     free(vis_embd);
     free(prompt_ids);
     free(generated);
-    ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
+    ctx.npu_prefill = NULL;
     mtp.qsa.npu = NULL; mtp.hc_attn.npu = NULL;
     qwen4_session_cleanup(&sess);
-    if (npu_ready) prefill_cleanup(&npu_prefill);
-    if (npu_opened && zhouyi_close(&npu_dev) != 0) rc = 1;
+    if (npu_stop(&device) != 0) rc = 1;
     qwen4_mtp_cleanup(&mtp);
     forward_pass_cleanup(&ctx);
     tokenizer_cleanup(&tokenizer);
@@ -486,11 +463,7 @@ static int generate(const char *prompt, int max_tokens,
 
     qwen_tokenizer tokenizer;
     forward_pass_ctx ctx;
-    zhouyi_dev npu_dev;
-    prefill_ctx npu_prefill;
-    int npu_opened = 0, npu_ready = 0;
-    memset(&npu_dev, 0, sizeof(npu_dev));
-    memset(&npu_prefill, 0, sizeof(npu_prefill));
+    npu_session device = {0};
     int tokenizer_ok = tokenizer_init(&tokenizer, &set);
     if (tokenizer_ok != 0) {
         fprintf(stderr, "engine_main: tokenizer_init failed\n");
@@ -504,19 +477,8 @@ static int generate(const char *prompt, int max_tokens,
         return 1;
     }
     if (use_npu) {
-        if (zhouyi_open(&npu_dev, "/dev/aipu") == 0) {
-            npu_opened = 1;
-            if (prefill_init(&npu_prefill, &npu_dev, 0, "assets/q4m_24x512x2048") == 0) {
-                npu_ready = 1;
-                ctx.npu_dev = &npu_dev;
-                ctx.npu_prefill = &npu_prefill;
-                fprintf(stderr, "engine_main: Zhouyi NPU active (resident dense Q8_0 + 2-bit Q2_K gate/up + 4-bit Q4_K down + async CPU overlap)\n");
-            } else {
-                fprintf(stderr, "engine_main: Zhouyi init failed (%s); using CPU fallback\n", strerror(errno));
-            }
-        } else {
-            fprintf(stderr, "engine_main: /dev/aipu unavailable (%s); using CPU fallback\n", strerror(errno));
-        }
+        ctx.npu_prefill = npu_start(&device);
+        if (!ctx.npu_prefill) fprintf(stderr, "engine_main: NPU unavailable (%s); using CPU fallback\n", strerror(errno));
     }
 
     size_t prompt_cap = strlen(prompt) * 4 + 64;
@@ -614,15 +576,14 @@ static int generate(const char *prompt, int max_tokens,
            prompt_n, prefill_ms, prefill_cpu, prefill_tps, ngenerated,
            ngenerated > 0 ? decode_sum_ms / (double) ngenerated : 0.0,
            decode_cpu_sum, decode_tps,
-           (unsigned long long) (npu_ready ? npu_prefill.completed_jobs : 0),
-           (unsigned long long) (npu_ready ? npu_prefill.completed_dense_jobs : 0),
-           (unsigned long long) (npu_ready ? (npu_prefill.completed_gate_jobs + npu_prefill.completed_up_jobs + npu_prefill.completed_down_jobs) : 0),
+           (unsigned long long) npu_counters(ctx.npu_prefill).jobs,
+           (unsigned long long) npu_counters(ctx.npu_prefill).dense,
+           (unsigned long long) npu_counters(ctx.npu_prefill).moe,
            tokenizer.eos_id);
 
     free(generated); free(prompt_ids); free(logits);
-    ctx.npu_prefill = NULL; ctx.npu_dev = NULL;
-    if (npu_ready) prefill_cleanup(&npu_prefill);
-    if (npu_opened && zhouyi_close(&npu_dev) != 0) rc = 1;
+    ctx.npu_prefill = NULL;
+    if (npu_stop(&device) != 0) rc = 1;
     forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);
     return rc;
 }

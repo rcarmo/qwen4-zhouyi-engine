@@ -6,7 +6,7 @@ static inline int cpu_try_hc(hc_ctx *ctx, const float *streams, size_t n_tokens,
         const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
         int can_fuse_hc = (ctx->down_type == GGML_T_Q8_0 &&
                            ctx->up_type == GGML_T_Q8_0 &&
-                           (!ctx->npu || !ctx->npu->ready) &&
+                           !npu_available(ctx->npu) &&
                            xk->has_avx2 && xk->q8_mx4 && xk->q8_prep &&
                            xk->silu_vec && xk->sigmoid_vec);
 #ifdef _OPENMP

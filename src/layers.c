@@ -3,7 +3,7 @@
 #endif
 #include "layers.h"
 #include "hw_caps.h"
-#include "npu_prefill.h"
+#include "npu.h"
 #include "quant.h"
 
 #include <math.h>
@@ -73,18 +73,14 @@ static void layers_release_tmp_ws(void *ptr, int claimed) {
 }
 
 #include "gpu_layers.h"
+#include "npu_layers.h"
 
 static int hc_linear(struct prefill_ctx *npu, int npu_slot,
                      const float *x, const void *w, uint32_t w_type,
                      float *y, size_t M, size_t N, size_t K) {
     if (w_type == GGML_T_Q8_0) {
-        /* Only offload full-width (`N >= 576`, all 12 TECs active!) large-batch (`M >= 192`, `K >= 2048`)
-         * projections to `/dev/aipu`; narrow `N=260` (`ng=6`, 50% TEC idle) and `K=256` run faster on SVE2! */
-        if (npu && npu->ready && npu_slot >= 0 && M >= 192u && N >= 576u && K >= 2048u &&
-            npu_run_dense_q8_0(npu, npu_slot, x, (const uint8_t *) w, y, M, N, K) == 0) {
-            return 0;
-        }
-        if (!npu || !npu->ready) {
+        if (npu_try_hc(npu, npu_slot, x, w, y, M, N, K) == 0) return 0;
+        if (!npu_available(npu)) {
             int rc = gpu_hc(x, w, y, M, N, K);
             if (rc <= 0) return rc;
         }
@@ -242,16 +238,7 @@ int hc_bind_stage(hc_ctx *ctx, const gguf_model_set *set, int block_idx, int is_
         ctx->up_type = GGML_T_Q8_0;
     }
 
-    if (!is_ffn && block_idx <= 40) {
-        ctx->npu_slot_down = (ctx->down_type == GGML_T_Q8_0) ? (84 + block_idx * 2 + 0) : -1;
-        ctx->npu_slot_up   = (ctx->up_type   == GGML_T_Q8_0) ? (84 + block_idx * 2 + 1) : -1;
-    } else if (is_ffn && block_idx <= 40) {
-        ctx->npu_slot_down = (ctx->down_type == GGML_T_Q8_0) ? (168 + block_idx * 2 + 0) : -1;
-        ctx->npu_slot_up   = (ctx->up_type   == GGML_T_Q8_0) ? (168 + block_idx * 2 + 1) : -1;
-    } else {
-        ctx->npu_slot_down = -1;
-        ctx->npu_slot_up   = -1;
-    }
+    npu_hc_slots(ctx, block_idx, is_ffn);
     return 0;
 }
 
@@ -1577,42 +1564,12 @@ int ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_e
     return 0;
 }
 
-static size_t npu_env_pct(const char *name, size_t def_pct) {
-    const char *s = getenv(name);
-    if (!s || !*s) return def_pct;
-    long v = strtol(s, NULL, 10);
-    if (v < 0) return 0u;
-    if (v > 100) return 100u;
-    return (size_t) v;
-}
-
 static int run_coop_out_q8_0(struct prefill_ctx *npu, int use_npu, int slot_id,
                              const float *in_mat, const uint8_t *w_q8, float *out_mat,
                              size_t M, size_t N, size_t K) {
-    if (!use_npu || !npu || !npu->ready || M < NPU_DENSE_MIN_ROWS) {
-        int rc = gpu_out(in_mat, w_q8, out_mat, M, N, K);
-        if (rc <= 0) return rc;
-        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
-    }
-    const size_t pct = npu_env_pct("QWEN4_NPU_OUT_PCT", 75u);
-    if (pct == 0u) return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
-    if (pct >= 100u) {
-        if (npu_run_dense_q8_0(npu, slot_id, in_mat, w_q8, out_mat, M, N, K) == 0) return 0;
-        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
-    }
-    size_t want = ((M * pct / 100u + 11u) / 12u) * 12u;
-    if (want < NPU_DENSE_MIN_ROWS || want >= M) {
-        if (npu_run_dense_q8_0(npu, slot_id, in_mat, w_q8, out_mat, M, N, K) == 0) return 0;
-        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
-    }
-    if (npu_submit_dense_q8_0_async(npu, slot_id, in_mat, w_q8, out_mat, want, N, K) != 0) {
-        return matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K);
-    }
-    int cpu_rc = matmul_q8_0_f32(in_mat + want * K, w_q8, out_mat + want * N, M - want, N, K);
-    if (npu_wait_async(npu) != 0) {
-        if (matmul_q8_0_f32(in_mat, w_q8, out_mat, want, N, K) != 0) return -1;
-    }
-    return cpu_rc;
+    int rc = use_npu ? npu_try_out(npu, slot_id, in_mat, w_q8, out_mat, M, N, K)
+                     : gpu_out(in_mat, w_q8, out_mat, M, N, K);
+    return rc == 1 ? matmul_q8_0_f32(in_mat, w_q8, out_mat, M, N, K) : rc;
 }
 
 /* Process-shared GDN workspace: eliminates 30 x 96 MiB = 2.88 GB/pass of `mmap`/`munmap`
@@ -1688,34 +1645,19 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         betas = gates + need_r * QWEN4_SSM_V_HEADS;
     }
     int rc = -1;
-    const int use_npu_ssm = (ctx->qkv_gate_type == GGML_T_Q8_0 &&
-                             ctx->npu != NULL && ctx->npu->ready &&
-                             ctx->block_idx >= 0 && ctx->block_idx < 40 &&
-                             seq_len >= (int) NPU_DENSE_MIN_ROWS);
-    size_t npu_rows = 0;
-    int npu_qkv_pending = 0;
-    if (use_npu_ssm) {
-        /* Dynamic multi-row-block NPU q8f (`up to 336 rows/launch`) handles ~pct% of rows
-         * in 1-2 hardware launches while the 8 A720 cores handle beta_alpha + tail! */
-        const size_t pct = npu_env_pct("QWEN4_NPU_DENSE_PCT", 80u);
-        size_t want = pct == 0u ? 0u : ((((size_t) seq_len * pct / 100u + 23u) / 24u) * 24u);
-        if (pct > 0u && (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len)) want = (size_t) seq_len;
-        if (want >= NPU_DENSE_MIN_ROWS &&
-            npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
-                                        input, (const uint8_t *) ctx->qkv_gate_weight,
-                                        qkvz, want, 12288u, 2048u) == 0) {
-            npu_rows = want;
-            npu_qkv_pending = 1;
-        }
-    }
+    const int use_npu_ssm = ctx->qkv_gate_type == GGML_T_Q8_0 && npu_can_dense(ctx->npu, seq_len) &&
+                             ctx->block_idx >= 0 && ctx->block_idx < QWEN4_N_BLOCKS;
+    const size_t npu_rows = use_npu_ssm
+        ? npu_submit_input(ctx->npu, ctx->block_idx, input, ctx->qkv_gate_weight, qkvz, seq_len, 12288u) : 0;
+    const int npu_qkv_pending = npu_rows != 0;
 
     /* Cooperative NPU/Xe + CPU execution: while accelerator computes rows/cols,
      * the CPU cores compute beta_alpha AND the remaining columns/rows! */
     int ba_rc = 0, cpu_tail_rc = 0;
-    int xe_qkv_done = 0;
+    int gpu_qkv_done = 0;
     const int ssm_q8 = (!use_npu_ssm && ctx->qkv_gate_type == GGML_T_Q8_0);
-    if (ssm_q8) xe_qkv_done = gpu_ssm(ctx, input, ba, qkvz, seq_len);
-    if (!xe_qkv_done) {
+    if (ssm_q8) gpu_qkv_done = gpu_ssm(ctx, input, ba, qkvz, seq_len);
+    if (!gpu_qkv_done) {
         if (npu_rows == 0u && ssm_q8 && ctx->owned_ba_q8) {
             const size_t ssm_in_q8_rb = (2048u / 32u) * 34u;
             uint8_t ssm_in_q8_stk[16 * (2048u / 32u) * 34u];
@@ -3223,24 +3165,11 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
     float *attnflat = ctx->scratch_attnflat;
     int rc = -1;
 
-    const int use_npu_qsa = (ctx->q_type == GGML_T_Q8_0 &&
-                             ctx->npu != NULL && ctx->npu->ready &&
-                             ctx->block_idx >= 0 && ctx->block_idx <= 40 &&
-                             seq_len >= (int) NPU_DENSE_MIN_ROWS);
-    size_t npu_q_rows = 0;
-    int npu_q_pending = 0;
-    if (use_npu_qsa) {
-        const size_t pct = npu_env_pct("QWEN4_NPU_DENSE_PCT", 80u);
-        size_t want = pct == 0u ? 0u : ((((size_t) seq_len * pct / 100u + 23u) / 24u) * 24u);
-        if (pct > 0u && (want < NPU_DENSE_MIN_ROWS || want > (size_t) seq_len)) want = (size_t) seq_len;
-        if (want >= NPU_DENSE_MIN_ROWS &&
-            npu_submit_dense_q8_0_async(ctx->npu, ctx->block_idx * 2 + 0,
-                                        input, (const uint8_t *) ctx->q_weight,
-                                        qfull, want, qn, 2048u) == 0) {
-            npu_q_rows = want;
-            npu_q_pending = 1;
-        }
-    }
+    const int use_npu_qsa = ctx->q_type == GGML_T_Q8_0 && npu_can_dense(ctx->npu, seq_len) &&
+                             ctx->block_idx >= 0 && ctx->block_idx <= QWEN4_N_BLOCKS;
+    const size_t npu_q_rows = use_npu_qsa
+        ? npu_submit_input(ctx->npu, ctx->block_idx, input, ctx->q_weight, qfull, seq_len, qn) : 0;
+    const int npu_q_pending = npu_q_rows != 0;
 
     const int qkv_all_q8 = (ctx->q_type == GGML_T_Q8_0 &&
                             ctx->k_type == GGML_T_Q8_0 &&
@@ -3266,10 +3195,10 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
 
     /* Cooperative NPU/Xe + CPU execution: accelerator runs Q[0..acc_rows) while CPU runs K/V/Indexer + Q tail! */
     int kv_rc = 0;
-    int xe_qsa_done = 0;
+    int gpu_qsa_done = 0;
     if (!use_npu_qsa && qkv_all_q8)
-        xe_qsa_done = gpu_qsa(ctx, input, in_q8, qfull, knew, vnew, iq, ik, seq_len, qn);
-    if (!xe_qsa_done && qkv_all_q8) {
+        gpu_qsa_done = gpu_qsa(ctx, input, in_q8, qfull, knew, vnew, iq, ik, seq_len, qn);
+    if (!gpu_qsa_done && qkv_all_q8) {
         if (npu_q_rows == 0u && !npu_q_pending) {
             if (ctx->owned_idx_q_q8 && ctx->owned_idx_k_q8) {
                 const uint8_t *b_list[5] = {
@@ -3328,7 +3257,7 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
                 }
             }
         }
-    } else if (!xe_qsa_done) {
+    } else if (!gpu_qsa_done) {
         if (matmul_any_f32(input, ctx->k_weight, ctx->k_type, knew,
                            (size_t) seq_len, kn, 2048) != 0 ||
             matmul_any_f32(input, ctx->v_weight, ctx->v_type, vnew,

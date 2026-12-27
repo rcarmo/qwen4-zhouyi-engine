@@ -84,8 +84,8 @@ typedef struct qwen4_vision_ctx {
     uint8_t       *owned_q2k_slab;
     size_t         owned_q2k_bytes;
     uint8_t       *owned_ffn_down_q8;
-    const void    *xe_arena_anchors[8];
-    int            n_xe_arenas;
+    const void    *gpu_arena_anchors[8];
+    int            n_gpu_arenas;
     struct prefill_ctx *npu;
 
     /* Persistent high-water ViT execution workspace (zero malloc/free on warm images) */

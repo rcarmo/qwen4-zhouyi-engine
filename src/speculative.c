@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "speculative.h"
-#include "npu_prefill.h"
+#include "npu.h"
 #include "hw_caps.h"
 #include "quant.h"
 #include <math.h>
@@ -675,8 +675,7 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
     if (!mtp || !mtp->ready || !tokens || !h_in_rows || n_tokens == 0) return -1;
 
     const size_t concat_width = 2u * QWEN4_N_EMBD; /* 4096 */
-    const int use_npu_eh = (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->qsa.npu && mtp->qsa.npu->ready &&
-                            (n_tokens * QWEN4_HC_STREAMS) >= NPU_DENSE_MIN_ROWS);
+    const int use_npu_eh = (mtp->eh_proj_type == GGML_T_Q8_0 && npu_can_dense(mtp->qsa.npu, n_tokens * QWEN4_HC_STREAMS));
     const int fuse_eh_q8 = (mtp->eh_proj_type == GGML_T_Q8_0 && !use_npu_eh);
     const int use_split_eh = (fuse_eh_q8 && mtp->owned_eh_e && mtp->owned_eh_h && n_tokens >= 2u);
     const size_t q8_half_rb = (QWEN4_N_EMBD / 32u) * 34u;
@@ -795,7 +794,7 @@ static int qwen4_mtp_forward_ex(qwen4_mtp_ctx *mtp, const int *tokens,
                                           QWEN4_N_EMBD, concat_width) != 0)
             goto cleanup;
     } else if (use_npu_eh) {
-        if (npu_run_dense_q8_0(mtp->qsa.npu, 82, concat_eh, (const uint8_t *) mtp->eh_proj,
+        if (npu_run_dense_q8_0(mtp->qsa.npu, npu_mtp_slot(), concat_eh, (const uint8_t *) mtp->eh_proj,
                                res_hc, n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0) {
             if (spec_linear(concat_eh, mtp->eh_proj, mtp->eh_proj_type, res_hc,
                             n_tokens * QWEN4_HC_STREAMS, QWEN4_N_EMBD, concat_width) != 0)
@@ -2557,10 +2556,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     uint64_t eng_h0 = 0, eng_m0 = 0;
     forward_pass_engram_stats(sess->engine, &eng_h0, &eng_m0);
     prefill_ctx *npu = sess->engine->npu_prefill;
-    uint64_t npu_d0 = npu ? npu->completed_dense_jobs : 0;
-    uint64_t npu_m0 = npu ? (npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs) : 0;
-    uint64_t npu_r0 = npu ? npu->routed_npu_rows : 0;
-    uint64_t cpu_r0 = npu ? npu->routed_cpu_rows : 0;
+    const npu_stats initial = npu_counters(npu);
 
     const int use_mtp = params->enable_mtp && sess->mtp && sess->mtp->ready &&
                         params->mtp_draft_max > 0;
@@ -2699,7 +2695,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             goto cleanup;
         }
         size_t rem = n_prompt - cursor;
-        size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
+        size_t max_chunk = npu_available(npu) ? npu_chunk_size() : 256u;
         if (!sess->engine->npu_prefill) max_chunk = gpu_chunk_size(max_chunk);
         const char *epchk = getenv("QWEN4_PREFILL_CHUNK");
         if (epchk && *epchk) {
@@ -2905,11 +2901,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             ple_reclaim_external_pages(&sess->engine->blocks[1].ple);
         }
         if (npu) {
-            uint64_t npu_m1 = npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs;
-            res.npu_dense_jobs_delta  = npu->completed_dense_jobs - npu_d0;
-            res.npu_moe_jobs_delta    = npu_m1 - npu_m0;
-            res.npu_routed_rows_delta = npu->routed_npu_rows - npu_r0;
-            res.cpu_routed_rows_delta = npu->routed_cpu_rows - cpu_r0;
+            const npu_stats final = npu_counters(npu);
+            res.npu_dense_jobs_delta  = final.dense - initial.dense;
+            res.npu_moe_jobs_delta    = final.moe - initial.moe;
+            res.npu_routed_rows_delta = final.routed - initial.routed;
+            res.cpu_routed_rows_delta = final.cpu - initial.cpu;
         }
         sess->total_requests++;
         sess->total_prompt_tokens += res.prompt_tokens;
@@ -3554,11 +3550,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         ple_reclaim_external_pages(&sess->engine->blocks[1].ple);
     }
     if (npu) {
-        uint64_t npu_m1 = npu->completed_gate_jobs + npu->completed_up_jobs + npu->completed_down_jobs;
-        res.npu_dense_jobs_delta  = npu->completed_dense_jobs - npu_d0;
-        res.npu_moe_jobs_delta    = npu_m1 - npu_m0;
-        res.npu_routed_rows_delta = npu->routed_npu_rows - npu_r0;
-        res.cpu_routed_rows_delta = npu->routed_cpu_rows - cpu_r0;
+        const npu_stats final = npu_counters(npu);
+        res.npu_dense_jobs_delta  = final.dense - initial.dense;
+        res.npu_moe_jobs_delta    = final.moe - initial.moe;
+        res.npu_routed_rows_delta = final.routed - initial.routed;
+        res.cpu_routed_rows_delta = final.cpu - initial.cpu;
     }
 
     sess->total_requests++;

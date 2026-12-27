@@ -221,8 +221,8 @@ static inline void cpu_rope_apply_tables_32(float *x, const float cos_tab[32],
         float32x4_t x1 = vld1q_f32(x + i + 32);
         float32x4_t vc = vld1q_f32(cos_tab + i);
         float32x4_t vs = vld1q_f32(sin_tab + i);
-        vst1q_f32(x + i,      vfmsq_f32(vmulq_f32(x0, vc), x1, vs));
-        vst1q_f32(x + i + 32, vfmaq_f32(vmulq_f32(x0, vs), x1, vc));
+        vst1q_f32(x + i, vsubq_f32(vmulq_f32(x0, vc), vmulq_f32(x1, vs)));
+        vst1q_f32(x + i + 32, vaddq_f32(vmulq_f32(x0, vs), vmulq_f32(x1, vc)));
     }
 }
 

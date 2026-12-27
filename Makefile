@@ -11,7 +11,6 @@ AIPU_INCLUDE ?= $(firstword $(wildcard /usr/src/aipu-*/armchina-npu/include))
 # On hosts without system Vulkan headers, pass VULKAN_INCLUDE=/path/to/include.
 VULKAN_INCLUDE ?=
 HOST_IS_A720_SVE2 := $(shell grep -q '0xd81' /proc/cpuinfo 2>/dev/null && grep -qw 'sve2' /proc/cpuinfo 2>/dev/null && printf 1 || printf 0)
-HOST_IS_X86_64 := $(shell [ "$$(uname -m)" = x86_64 ] && printf 1 || printf 0)
 ifeq ($(HOST_IS_A720_SVE2),1)
 ARCH_CFLAGS ?= $(shell $(CC) -march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720 -E -x c /dev/null >/dev/null 2>&1 && printf '%s' '-march=armv9.2-a+sve2+fp16+bf16+i8mm -mtune=cortex-a720' || printf '%s' '-march=native')
 else
@@ -19,19 +18,33 @@ ARCH_CFLAGS ?= $(shell $(CC) -march=native -E -x c /dev/null >/dev/null 2>&1 && 
 endif
 AIPU_INC_FLAG := $(shell [ -n "$(AIPU_INCLUDE)" ] && [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
 VULKAN_INC_FLAG = $(shell [ -n "$(VULKAN_INCLUDE)" ] && [ -d "$(VULKAN_INCLUDE)/vulkan" ] && printf '%s' "-I$(VULKAN_INCLUDE)")
-CPU_ISA ?= $(if $(filter aarch64 arm64,$(shell uname -m)),arm64,$(if $(filter 1,$(HOST_IS_X86_64)),x86_64,generic))
+# Select kernels from the compiler target, not from the accelerator name.
+TARGET_DEFINES := $(shell $(CC) $(ARCH_CFLAGS) -dM -E -x c /dev/null | awk '{print $$2}')
+CPU_ISA ?= $(if $(filter __ARM_FEATURE_SVE2,$(TARGET_DEFINES)),arm64,$(if $(filter __x86_64__,$(TARGET_DEFINES)),x86_64,generic))
 CPU_SRCS_arm64 := src/cpu/arm64/quant_sve.c
 CPU_SRCS_x86_64 := src/cpu/x86_64/quant_simd.c
 ifeq ($(filter $(CPU_ISA),arm64 x86_64 generic),)
 $(error Unknown CPU_ISA=$(CPU_ISA))
 endif
-CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/$(GPU_DIR)
 EXTRA_CFLAGS ?=
-CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -Isrc/cix -Isrc/xe $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
+CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
 LDLIBS := -lm -fopenmp -pthread
 ENABLE_XE ?= 0
-GPU_DIR := $(if $(filter 1,$(ENABLE_XE)),xe,accel_none)
-ifeq ($(ENABLE_XE),1)
+DEFAULT_GPU := $(if $(filter 1,$(ENABLE_XE)),xe,none)
+DEFAULT_NPU := $(if $(filter 1,$(HOST_IS_A720_SVE2)),cix,none)
+GPU_BACKEND ?= $(DEFAULT_GPU)
+NPU_BACKEND ?= $(DEFAULT_NPU)
+override ENABLE_XE := $(if $(filter xe,$(GPU_BACKEND)),1,0)
+GPU_DIR := $(if $(filter none,$(GPU_BACKEND)),accel_none/gpu,$(GPU_BACKEND))
+NPU_DIR := $(if $(filter none,$(NPU_BACKEND)),accel_none/npu,$(NPU_BACKEND))
+CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/$(GPU_DIR) -Isrc/$(NPU_DIR)
+ifeq ($(wildcard src/$(GPU_DIR)/gpu_runtime.h),)
+$(error Unknown GPU_BACKEND=$(GPU_BACKEND))
+endif
+ifeq ($(wildcard src/$(NPU_DIR)/npu_runtime.h),)
+$(error Unknown NPU_BACKEND=$(NPU_BACKEND))
+endif
+ifeq ($(GPU_BACKEND),xe)
 CPPFLAGS += -DQWEN4_HAVE_XE $(VULKAN_INC_FLAG)
 VULKAN_LIB ?= -l:libvulkan.so.1
 LDLIBS += $(VULKAN_LIB)
@@ -40,8 +53,11 @@ endif
 PROJECT_TMP_ROOT ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s' "$$PROJECT_TMP_ROOT")
 BUILD ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s' "$$QWEN4_BUILD_DIR")
 # Keep feature variants separate, including the final links.
-ifeq ($(ENABLE_XE),1)
-override BUILD := $(BUILD)-xe
+ifneq ($(GPU_BACKEND),none)
+override BUILD := $(BUILD)-$(GPU_BACKEND)
+endif
+ifneq ($(NPU_BACKEND),$(DEFAULT_NPU))
+override BUILD := $(BUILD)-npu-$(NPU_BACKEND)
 endif
 ifeq ($(CPU_ISA),generic)
 override BUILD := $(BUILD)-generic
@@ -68,17 +84,19 @@ ifeq ($(ENABLE_XE),1)
 XE_OBJS := $(OBJDIR)/xe/xe_backend.o
 QUANT_OBJS += $(XE_OBJS)
 endif
-CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS) $(CIX_SRCS)) $(QUANT_OBJS)
+CIX_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CIX_SRCS))
+NPU_OBJS_cix := $(CIX_OBJS)
+CORE_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(CORE_SRCS)) $(NPU_OBJS_$(NPU_BACKEND)) $(QUANT_OBJS)
 
 BINS := \
 	$(BUILD)/check_cpu \
 	$(BUILD)/gguf_inspect \
 	$(BUILD)/m4_pack \
-	$(BUILD)/m1_devtest \
-	$(BUILD)/m2_replay \
-	$(BUILD)/npu_prefill_test \
 	$(BUILD)/engine_main \
 	$(BUILD)/engine_server
+ifeq ($(NPU_BACKEND),cix)
+BINS += $(BUILD)/m1_devtest $(BUILD)/m2_replay $(BUILD)/npu_prefill_test
+endif
 ifeq ($(ENABLE_XE),1)
 BINS += $(BUILD)/xe_selftest
 endif
@@ -89,11 +107,13 @@ $(OBJDIR)/%.o: src/%.c | $(OBJDIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
+$(OBJDIR)/check_cpu.tool.o $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/npu_prefill_test.tool.o: CPPFLAGS += -Isrc/cix
 $(OBJDIR)/check_cix_quant.tool.o: CPPFLAGS += -Isrc/cpu/x86_64
 $(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/check_cpu: $(OBJDIR)/check_cpu.tool.o $(CORE_OBJS) | $(BUILD)
+# Driver mocks exercise the CIX API even when the runtime is CPU-only.
+$(BUILD)/check_cpu: $(OBJDIR)/check_cpu.tool.o $(CORE_OBJS) $(CIX_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/engine_main: $(OBJDIR)/engine_main.tool.o $(CORE_OBJS) | $(BUILD)
@@ -120,7 +140,7 @@ $(BUILD)/m1_devtest: $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/cix/zhouyi.o | $(BUIL
 $(BUILD)/m2_replay: $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/cix/zhouyi.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) | $(BUILD)
+$(BUILD)/npu_prefill_test: $(OBJDIR)/npu_prefill_test.tool.o $(CORE_OBJS) $(CIX_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD) $(OBJDIR):
@@ -205,7 +225,7 @@ serve-cix-cpu: $(BUILD)/engine_server
 		--spec-type ngram-simple,draft-mtp $(SHARDS)
 
 serve-cix-xe: $(BUILD)/engine_server
-	@test "$(ENABLE_XE)" = 1 || { echo 'Rebuild with ENABLE_XE=1 to run serve-cix-xe' >&2; exit 2; }
+	@test "$(GPU_BACKEND)" = xe || { echo 'Rebuild with ENABLE_XE=1 to run serve-cix-xe' >&2; exit 2; }
 	@test -r "$(MTP_MODEL)" || { echo 'Set MTP_MODEL to the original CIX Q8_0 sidecar' >&2; exit 2; }
 	$(RUN_ENV) && exec env MALLOC_ARENA_MAX=2 "$(BUILD)/engine_server" \
 		--host 127.0.0.1 --port "$(CIX_CPU_PORT)" --ctx-size "$(CIX_CPU_CTX)" --xe --compact-hc \
