@@ -293,6 +293,12 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - `QWEN4_PROFILE_MOE=1` now separates submission/overlap/wait, and optional `QWEN4_NPU_MOE_PCT` limits scheduled assignments by batch size. Single 1,242-token pair, no GPU, default vs 24%: 58.266→66.400 tok/s, 180,077→91,579 routed NPU rows, 856→429 ms submit and 2,753→0.05 ms exposed wait across 40 blocks. Same eight output IDs. The host phase grew from 4.45 to 5.62 s; one pair does not establish a new default. Code/prose MTP2 64-token warm replay 6.928/6.917 ms; cold and warm IDs matched each other and prior pair-kernel output. Shard, offline (native, generic/no-device, Xe, Mali), ASan+UBSan offline, Web UI and repair checks passed. CLI/server build SHA-256 `3a4cac94c4ac38694e5ba592609a55267bfe2450fdf3fd4b3fe98adc4d1ff89b` / `7a3d426d465bd80c2ac801fccc54ab9618f7cfd49fdfdd7c6eeb7d19080238a7`. Live service restored on unchanged I5 binary. No driver switch or runtime promotion.
 
+## I8 — Development service upgrade
+
+- Owner authorized deployment and ongoing upgrades on this dev machine. Start from `1920b12`. Implement per-device bounded feedback for MoE, opt-in Mali eight-lane GDN with snapshot exports, sparse QSA using the CPU-selected indices with CPU/GPU overlap, and read-only frequency sampling. Gate shader coverage and numerical error with real hardware and keep rollback copies before updating the service. No change to the legacy service, firmware or driver.
+
+- Adaptive controller uses the actual async worker finish timestamp and CPU completion, per device and row bucket, starting at 24%, bounded 16–40%, explicit caps respected. Auto/static/auto 1,242-token source runs: 63.834/58.324/67.154 tok/s; exposed waits 202.845/2673.47/0.166 ms, all eight IDs matched. Offline and shard checks passed. Staged native `220c3d96b5cda27f1f9eac6b2464a7b7cc91ea78b8277a09d23b23d5afc4a427` (server SHA-256) with `dev-i8.conf` enabling `QWEN4_NPU_MOE_AUTO=1`, prior binaries `$PROJECT_TMP_ROOT/i8/prior/`. Engine and preview health OK. Read-only 10 ms samples during synthetic dense sweep: 49/30/9/69 samples at 216/350/600/1000 MHz, 60/60 dispatches, 1.679 s. Governor unchanged. Next: GDN and QSA Vulkan fixtures.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.

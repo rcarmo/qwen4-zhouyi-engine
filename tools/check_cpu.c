@@ -1586,6 +1586,14 @@ int main(int argc, char **argv) {
     qwen4_setup_omp_topology(argv, "300000");
     (void) qwen4_pin_perf_cpus();
     printf("[check_cpu] Running offline unit checks (no /dev/aipu access)...\n");
+    cix_route_policy policy = {0};
+    ASSERT_TRUE(cix_route_share(&policy) == 24, "route seed");
+    for (int i = 0; i < 50; ++i) cix_route_observe(&policy, 1000, 240, 10, 40);
+    ASSERT_TRUE(cix_route_share(&policy) == 16, "slow device floor");
+    for (int i = 0; i < 50; ++i) cix_route_observe(&policy, 1000, 20, 40, 10);
+    ASSERT_TRUE(cix_route_share(&policy) == 16, "residency-limited samples do not grow budget");
+    for (int i = 0; i < 50; ++i) cix_route_observe(&policy, 1000, 400, 40, 10);
+    ASSERT_TRUE(cix_route_share(&policy) == 40, "slow CPU ceiling");
     if (test_a1_ownership() != 0) return 1;
     printf("  PASS [A1] mocked driver ownership, unwind, quarantine & timeout pinning\n");
 

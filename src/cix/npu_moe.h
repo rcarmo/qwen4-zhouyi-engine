@@ -1,5 +1,17 @@
 #pragma once
 
+static inline int npu_adapt_routes(size_t rows) {
+    const char *auto_mode = getenv("QWEN4_NPU_MOE_AUTO");
+    return rows >= 256 && auto_mode && !strcmp(auto_mode, "1") && !getenv("QWEN4_NPU_MOE_PCT");
+}
+
+static inline unsigned npu_route_feedback(prefill_ctx *p, size_t rows, size_t sent, double start, double host_end) {
+    if (!npu_adapt_routes(rows)) return 0;
+    cix_route_policy *policy = &p->route_policy[cix_route_bucket(rows)];
+    cix_route_observe(policy, rows * QWEN4_TOP_K, sent, host_end - start, p->route_done_ms - start);
+    return cix_route_share(policy);
+}
+
 static inline int npu_submit_moe(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, int block_idx,
                                  const float *ffn_in, size_t n_rows, const float *sel_w, size_t n_active,
                                  const int *active_eids, const size_t *exp_offs, const size_t *assign_tok,
@@ -29,7 +41,11 @@ static inline int npu_submit_moe(forward_pass_ctx *ctx, const qwen4_block_ctx *b
         /* Bound offload by the current routing load, in full four-tile launch
          * groups. A partially filled tile can only reduce the assigned share. */
         const char *budget = getenv("QWEN4_NPU_MOE_PCT");
-        if (budget && *budget) {
+        if (npu_adapt_routes(n_rows)) {
+            unsigned pct = cix_route_share(&ctx->npu_prefill->route_policy[cix_route_bucket(n_rows)]);
+            size_t bundles = exp_offs[n_active] * pct / (100u * 24u * 4u);
+            if (4u * bundles < max_npu_tiles) max_npu_tiles = 4u * bundles;
+        } else if (budget && *budget) {
             char *end;
             long pct = strtol(budget, &end, 10);
             if (!*end && pct >= 0 && pct <= 100) {

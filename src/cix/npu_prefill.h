@@ -23,6 +23,7 @@
 #include "gguf.h"
 #include "zhouyi.h"
 #include "zhouyi_tec.h"
+#include "route_policy.h"
 
 #define NPU_Q4M_NTASKS         13u
 #define NPU_Q4M_ACTIVE_TASKS   12u
@@ -233,6 +234,8 @@ struct prefill_ctx {
     int             worker_stop;
     int             worker_cmd; /* 0=idle, 1=dense_q8, 2=moe_tiles */
     int             worker_rc;
+    double          route_done_ms;
+    cix_route_policy route_policy[3];
 
     /* Async job arguments */
     int             async_slot_id;

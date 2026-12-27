@@ -1,4 +1,5 @@
 #include "npu_prefill.h"
+#include <time.h>
 #include "quant.h"
 
 #include <errno.h>
@@ -1550,6 +1551,11 @@ static void *npu_worker_main(void *arg) {
         }
 
         pthread_mutex_lock(&ctx->worker_mu);
+        if (cmd == 2) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ctx->route_done_ms = ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+        }
         ctx->worker_rc = rc;
         ctx->worker_cmd = 0;
         pthread_cond_signal(&ctx->worker_cv_done);

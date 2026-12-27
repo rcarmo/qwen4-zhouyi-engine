@@ -963,7 +963,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     /* Partition >=8-row expert slices onto Zhouyi NPU (2-bit Q2_K + 4-bit Q4_K) when batch >= 16 */
     size_t cpu_start[QWEN4_N_EXPERTS];
     size_t cpu_cnt[QWEN4_N_EXPERTS];
-    const int time_route = ctx->npu_prefill && getenv("QWEN4_PROFILE_MOE");
+    const int log_route = ctx->npu_prefill && getenv("QWEN4_PROFILE_MOE");
+    const int time_route = log_route || (ctx->npu_prefill && npu_adapt_routes(n_rows));
     double submit_start = time_route ? profile_now_ms() : 0;
     int npu_submitted = npu_submit_moe(ctx, blk, block_idx, ffn_in, n_rows, sel_w,
                                        n_active, active_eids, exp_offs, assign_tok,
@@ -1206,11 +1207,13 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         if (pass == 0 && npu_submitted) {
             double wait_start = time_route ? profile_now_ms() : 0;
             if (npu_wait_async(ctx->npu_prefill) == 0) {
-                if (time_route) {
+                unsigned next = npu_route_feedback(ctx->npu_prefill, n_rows, total_assign - total_cpu_rows,
+                                                   submit_end, wait_start);
+                if (log_route) {
                     double done = profile_now_ms();
-                    fprintf(stderr, "route block=%d rows=%zu device_rows=%zu submit_ms=%.3f host_ms=%.3f wait_ms=%.3f\n",
+                    fprintf(stderr, "route block=%d rows=%zu device_rows=%zu submit_ms=%.3f host_ms=%.3f wait_ms=%.3f next_pct=%u\n",
                             block_idx, n_rows, total_assign - total_cpu_rows, submit_end - submit_start,
-                            wait_start - submit_end, done - wait_start);
+                            wait_start - submit_end, done - wait_start, next);
                 }
                 break;
             }
