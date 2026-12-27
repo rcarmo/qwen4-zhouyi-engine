@@ -1,4 +1,7 @@
 #include "quant.h"
+#if defined(__aarch64__)
+#include "quant_sve.h"
+#endif
 #include "quant_simd.h"
 #include "gguf.h"
 #include "quant_iq_tables.h"
@@ -265,6 +268,11 @@ int matmul_q8k_any_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices,
     for (size_t m = 0; m < M; m++) if (row_indices[m] >= SIZE_MAX / ar) return -1;
     if (M == 1u) return matmul_q8k_any_prequant(A_q8k_pool + row_indices[0] * ar, B, t, C, 1u, N, K);
     if (t == GGML_T_Q2_K) return matmul_q2k_q8k_indexed(A_q8k_pool, row_indices, B, C, M, N, K);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+    if (t == GGML_T_Q4_K && qwen4_compact_hc_enabled() && M >= 2u && (N & 1u) == 0u && nb <= 8u) {
+        return cix_q4k_mm_i8mm_ex(A_q8k_pool, row_indices, (const uint8_t *) B, C, M, N, N, nb);
+    }
+#endif
 #if defined(__x86_64__)
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
     if (t == GGML_T_Q4_K && xk->q4k_mx1) {

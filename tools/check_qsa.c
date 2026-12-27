@@ -82,6 +82,7 @@ int main(int argc, char **argv) {
     for (int compact = 0; compact <= 1; compact++) {
         if (compact) setenv("QWEN4_COMPACT_HC", "1", 1);
         else unsetenv("QWEN4_COMPACT_HC");
+        (void) qwen4_refresh_compact_hc();
         CHECK(!fixture(61, 7, 0));
         CHECK(!fixture(253, 7, 0));
         CHECK(!fixture(512, 12, 0)); /* exercises 8-query Flash-GQA (`pos < 2048, rows >= 8`) */
@@ -90,6 +91,7 @@ int main(int argc, char **argv) {
         CHECK(!fixture(8191, 9, 0));
     }
     unsetenv("QWEN4_COMPACT_HC");
+    (void) qwen4_refresh_compact_hc();
     puts("  PASS [QSA] projected attention vs scalar reference: 64/256 boundaries, Flash8, sparse pools, ties and tails");
     return 0;
 }

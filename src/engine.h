@@ -16,7 +16,9 @@
 #include <stdint.h>
 #include "gguf.h"
 #include "layers.h"
-#include "npu_prefill.h"
+
+struct zhouyi_dev;
+struct prefill_ctx;
 
 #define QWEN4_VOCAB_SIZE          248320
 #define QWEN4_N_SSM_BLOCKS        30
@@ -26,7 +28,7 @@
 #define QWEN4_DEFAULT_CACHE_SLOTS 7000u
 #define QWEN4_DEFAULT_CACHE_BYTES (2048ULL * 1024ULL * 1024ULL)
 
-typedef struct {
+typedef struct qwen4_block_ctx {
     int               is_qsa;  /* 1 on blocks 3,7,...,39; 0 on recurrent blocks */
     ple_ctx           ple;
     hc_ctx            hc_attn;
@@ -54,7 +56,7 @@ typedef struct {
     const float *embd;       /* [nx * ny, 2048] FP32 embeddings from qwen4_vision_encode */
 } qwen4_vis_span_t;
 
-typedef struct {
+typedef struct forward_pass_ctx {
     int   num_blocks;        /* 40 */
     int   hidden_dim;        /* 2048 */
     int   intermediate_dim;  /* 512 */
@@ -82,8 +84,8 @@ typedef struct {
     void *ssm_state[QWEN4_N_BLOCKS];
 
     /* Optional Zhouyi NPU handle for prefill offload (NULL or quarantined -> CPU fallback) */
-    zhouyi_dev  *npu_dev;
-    prefill_ctx *npu_prefill;
+    struct zhouyi_dev  *npu_dev;
+    struct prefill_ctx *npu_prefill;
 
     /* Persistent high-water workspaces (eliminates ~287 heap malloc/free calls per pass!) */
     size_t   ws_seq_cap;
@@ -106,8 +108,8 @@ typedef struct {
     size_t       *moe_assign_tok;
     int          *moe_assign_slot;
     float        *moe_all_exp_out;
-    size_t        moe_tiles_cap;
-    npu_moe_tile *moe_npu_tiles;
+    size_t        moe_accel_bytes;
+    void         *moe_accel_tiles;
 
     /* Optional multimodal visual spans active for the current prefill request */
     const qwen4_vis_span_t *vis_spans;

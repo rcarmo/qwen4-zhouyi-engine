@@ -752,6 +752,7 @@ int main(int argc, char **argv) {
             cpu_only = 1;
         } else if (strcmp(argv[i], "--compact-hc") == 0) {
             setenv("QWEN4_COMPACT_HC", "1", 1);
+            (void) qwen4_refresh_compact_hc();
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             free(owned_prompt);
             printf("usage:\n"

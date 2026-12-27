@@ -781,7 +781,7 @@ static int mtp_run_single_expert(const qwen4_mtp_ctx *mtp, const float *x_f32,
     }
 
     (void) x_f32;
-    for (int i = 0; i < QWEN4_FFN_EXP; i++) act[i] = spec_silu(gate_out[i]) * up_out[i];
+    spec_swiglu_apply(act, gate_out, up_out, QWEN4_FFN_EXP);
 
     if (mtp->down_exp_type == GGML_T_Q8_0) {
         if (matmul_q8_0_f32(act, dw, out_2048, 1, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) return -1;
@@ -956,7 +956,7 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
 #else
         const int nth_m = 1;
 #endif
-        if (nth_m > 8 &&
+        if (nth_m >= 8 &&
             (mtp->gate_exp_type == GGML_T_Q4_K || mtp->gate_exp_type == GGML_T_Q2_K) &&
             mtp->up_exp_type == mtp->gate_exp_type && mtp->down_exp_type == GGML_T_Q4_K) {
             float act_m[QWEN4_TOP_K][QWEN4_FFN_EXP];

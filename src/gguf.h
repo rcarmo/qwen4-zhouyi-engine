@@ -77,7 +77,7 @@ typedef struct {
     uint64_t data_offset;
 } gguf_file;
 
-typedef struct {
+typedef struct gguf_model_set {
     gguf_file shards[GGUF_MAX_SHARDS];
     int n_shards;
     uint64_t total_tensors;

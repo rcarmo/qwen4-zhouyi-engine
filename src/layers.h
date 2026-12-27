@@ -37,7 +37,7 @@ static inline int qwen4_is_qsa_block(int block_idx) {
 /* ============================================================================
  * 1. Hyper-Connection Stage (attn HC, ffn HC, or output head HC)
  * ============================================================================ */
-typedef struct {
+typedef struct hc_ctx {
     const float *norm;        /* [2048, 4] F32 folded gamma (1 + w) */
     const void  *up;          /* [256, 8192] Q8_0 (attn) or BF16 (ffn / head) */
     uint32_t     up_type;
@@ -169,7 +169,7 @@ void ple_cleanup(ple_ctx *ctx);
 /* ============================================================================
  * 3. Recurrent Gated Delta-Net Mixer (30 blocks: (block_idx + 1) % 4 != 0)
  * ============================================================================ */
-typedef struct {
+typedef struct ssm_ctx {
     int block_idx;
     const void  *qkv_gate_weight;   /* blk.N.attn_qkv_gate.weight  [2048, 12288] */
     uint32_t     qkv_gate_type;
@@ -224,7 +224,7 @@ void ssm_cleanup(ssm_ctx *ctx);
 /* ============================================================================
  * 4. Causal Gated QSA + Indexer Mixer (10 blocks: 3, 7, 11, ..., 39)
  * ============================================================================ */
-typedef struct {
+typedef struct attention_ctx {
     int block_idx;
     const void  *q_weight;      /* blk.N.attn_q.weight      [2048, 8192] (interleaved q|gate) */
     const void  *k_weight;      /* blk.N.attn_k.weight      [2048, 512] */
@@ -373,7 +373,7 @@ typedef struct {
 
 #define QWEN4_EXPERT_KEY_SPACE (QWEN4_N_BLOCKS * QWEN4_N_EXPERTS * 3)
 
-typedef struct {
+typedef struct qwen4_expert_cache {
     size_t           max_entries;
     size_t           max_bytes;
     size_t           num_cached;

@@ -490,7 +490,7 @@ static int test_b2_numerics(void) {
         char saved_chc[16] = "";
         if (old_chc) snprintf(saved_chc, sizeof(saved_chc), "%s", old_chc);
 
-        unsetenv("QWEN4_COMPACT_HC");
+        unsetenv("QWEN4_COMPACT_HC"); (void) qwen4_refresh_compact_hc();
         ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_exact, tm, tn, tk) == 0, "exact q2k M=11 N=12");
         ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_exact, tm, tn, tk) == 0, "exact q4k M=11 N=12");
         ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_e8, tm, 8u, tk) == 0, "exact q2k M=11 N=8");
@@ -498,7 +498,7 @@ static int test_b2_numerics(void) {
         ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_exact, tm, tn, tk) == 0, "exact q8_0 M=11");
         ASSERT_TRUE(matmul_f32(tx, tw, cf_exact, tm, tn, tk) == 0, "exact f32 M=11");
 
-        setenv("QWEN4_COMPACT_HC", "1", 1);
+        setenv("QWEN4_COMPACT_HC", "1", 1); (void) qwen4_refresh_compact_hc();
         ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_fast, tm, tn, tk) == 0, "fast q2k M=11 N=12");
         ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_fast, tm, tn, tk) == 0, "fast q4k M=11 N=12");
         ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_f8, tm, 8u, tk) == 0, "fast q2k M=11 N=8");
@@ -508,6 +508,7 @@ static int test_b2_numerics(void) {
 
         if (saved_chc[0]) setenv("QWEN4_COMPACT_HC", saved_chc, 1);
         else unsetenv("QWEN4_COMPACT_HC");
+        (void) qwen4_refresh_compact_hc();
 
         for (size_t i = 0; i < tm * tn; i++) {
             ASSERT_TRUE(fabsf(c2_fast[i] - c2_exact[i]) < 1e-4f, "fast q2k 4-col matches exact");
@@ -534,13 +535,13 @@ static int test_b2_numerics(void) {
         int b_e1 = -1, b_e2 = -1, b_f1 = -1, b_f2 = -1;
         float p_e1 = 0, p_e2 = 0, p_f1 = 0, p_f2 = 0;
 
-        unsetenv("QWEN4_COMPACT_HC");
+        unsetenv("QWEN4_COMPACT_HC"); (void) qwen4_refresh_compact_hc();
         ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_m3e, 3u, 8u, tk) == 0, "exact q2k M=3 N=8");
         ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_m3e, 3u, 8u, tk) == 0, "exact q4k M=3 N=8");
         ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_m3e, 3u, 8u, tk) == 0, "exact q8_0 M=3 N=8");
         ASSERT_TRUE(matmul_q2h_rescore_q8_0_top2(tx, tq2h, tq8_16, 16u, tk, &b_e1, &p_e1, &b_e2, &p_e2) == 0, "q2h quad");
 
-        setenv("QWEN4_COMPACT_HC", "1", 1);
+        setenv("QWEN4_COMPACT_HC", "1", 1); (void) qwen4_refresh_compact_hc();
         ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_m3f, 3u, 8u, tk) == 0, "fast q2k_mx4 M=3 N=8");
         ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_m3f, 3u, 8u, tk) == 0, "fast q4k_mx4 M=3 N=8");
         ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_m3f, 3u, 8u, tk) == 0, "fast q8_pack4x8 M=3 N=8");
@@ -548,6 +549,7 @@ static int test_b2_numerics(void) {
 
         if (saved_chc[0]) setenv("QWEN4_COMPACT_HC", saved_chc, 1);
         else unsetenv("QWEN4_COMPACT_HC");
+        (void) qwen4_refresh_compact_hc();
 
         for (size_t i = 0; i < 24u; i++) {
             ASSERT_TRUE(fabsf(c2_m3f[i] - c2_m3e[i]) < 1e-4f, "q2k_mx4 matches exact M=3");
@@ -564,7 +566,7 @@ static int test_b2_numerics(void) {
         uint8_t tx_q8k[11 * 2 * 292];
         for (size_t m = 0; m < tm; m++) q8k_quant_row(tx + m * tk, tx_q8k + m * 2u * 292u, tk);
         float d2_g[11 * 8], d2_u[11 * 8], d4_g[11 * 8], d4_u[11 * 8];
-        setenv("QWEN4_COMPACT_HC", "1", 1);
+        setenv("QWEN4_COMPACT_HC", "1", 1); (void) qwen4_refresh_compact_hc();
         ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w + 4u * 2u * 84u, d2_g, d2_u, tm, 8u, tk) == 0, "dual q2k M=11");
         ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k, tq4_w, tq4_w + 4u * 2u * 144u, d4_g, d4_u, tm, 8u, tk) == 0, "dual q4k M=11");
         for (size_t i = 0; i < tm * 8u; i++) {
@@ -592,13 +594,45 @@ static int test_b2_numerics(void) {
             ASSERT_TRUE(fabsf(c8_m2f[i] - c8_m3e[i]) < 1e-4f, "q8_pack_mx4_i8mm M=2 matches exact");
 #endif
         }
+        /* Verify M=1 quad kernels, M=3 multi-pair q2h I8MM trunk head, and M=5 indexed I8MM MoE */
+        {
+            float c2_m1[8], c4_m1[8], c8_m1[8], cf_m1[12];
+            ASSERT_TRUE(matmul_q2k_q8k(tx, tq2_w, c2_m1, 1u, 8u, tk) == 0, "q2k_quad M=1");
+            ASSERT_TRUE(matmul_q4k_q8k(tx, tq4_w, c4_m1, 1u, 8u, tk) == 0, "q4k_quad M=1");
+            ASSERT_TRUE(matmul_q8_0_f32(tx, tq8_w, c8_m1, 1u, 8u, tk) == 0, "q8_quad M=1");
+            ASSERT_TRUE(matmul_f32(tx, tw, cf_m1, 1u, tn, tk) == 0, "f32_mm M=1");
+            for (size_t i = 0; i < 8u; i++) {
+                ASSERT_TRUE(fabsf(c2_m1[i] - c2_m3e[i]) < 1e-4f, "q2k_quad M=1 matches exact");
+                ASSERT_TRUE(fabsf(c4_m1[i] - c4_m3e[i]) < 1e-4f, "q4k_quad M=1 matches exact");
+                ASSERT_TRUE(fabsf(c8_m1[i] - c8_m3e[i]) < 1e-4f, "q8_quad M=1 matches exact");
+            }
+            for (size_t i = 0; i < tn; i++) {
+                ASSERT_TRUE(fabsf(cf_m1[i] - cf_exact[i]) < 1e-4f, "f32_mm M=1 matches exact");
+            }
+            const size_t ridx[5] = { 9u, 2u, 7u, 0u, 4u };
+            float idx_q2[5 * 8], idx_q4[5 * 8];
+            ASSERT_TRUE(matmul_q8k_any_indexed(tx_q8k, ridx, tq2_w, GGML_T_Q2_K, idx_q2, 5u, 8u, tk) == 0, "indexed q2k i8mm M=5");
+            ASSERT_TRUE(matmul_q8k_any_indexed(tx_q8k, ridx, tq4_w, GGML_T_Q4_K, idx_q4, 5u, 8u, tk) == 0, "indexed q4k i8mm M=5");
+            for (size_t r = 0; r < 5u; r++) {
+                for (size_t c = 0; c < 8u; c++) {
+                    ASSERT_TRUE(fabsf(idx_q2[r * 8u + c] - c2_e8[ridx[r] * 8u + c]) < 1e-4f, "indexed q2k i8mm matches exact");
+                    ASSERT_TRUE(fabsf(idx_q4[r * 8u + c] - c4_e8[ridx[r] * 8u + c]) < 1e-4f, "indexed q4k i8mm matches exact");
+                }
+            }
+            int q2h_ids1[1] = {-1}, q2h_ids3[3] = {-1, -1, -1};
+            float q2h_log3[3 * 16];
+            ASSERT_TRUE(matmul_q2h_trunk_q8_0_rows(tx, tq2h, tq8_16, 1u, 16u, tk, NULL, q2h_ids1) == 0, "q2h trunk M=1");
+            ASSERT_TRUE(matmul_q2h_trunk_q8_0_rows(tx, tq2h, tq8_16, 3u, 16u, tk, q2h_log3, q2h_ids3) == 0, "q2h trunk M=3");
+            ASSERT_TRUE(q2h_ids1[0] == q2h_ids3[0], "q2h trunk M=3 row0 matches M=1");
+            for (size_t i = 0; i < 48u; i++) ASSERT_TRUE(isfinite(q2h_log3[i]), "q2h trunk M=3 finite");
+        }
         {
             uint16_t tbf_w[12 * 512];
             float cbf_e[11 * 12], cbf_f[11 * 12];
             for (size_t i = 0; i < tn * tk; i++) tbf_w[i] = f32_to_bf16(tw[i]);
-            unsetenv("QWEN4_COMPACT_HC");
+            unsetenv("QWEN4_COMPACT_HC"); (void) qwen4_refresh_compact_hc();
             ASSERT_TRUE(matmul_bf16_f32(tx, tbf_w, cbf_e, tm, tn, tk) == 0, "exact bf16 M=11");
-            setenv("QWEN4_COMPACT_HC", "1", 1);
+            setenv("QWEN4_COMPACT_HC", "1", 1); (void) qwen4_refresh_compact_hc();
             ASSERT_TRUE(matmul_bf16_f32(tx, tbf_w, cbf_f, tm, tn, tk) == 0, "fast bf16 M=11");
             for (size_t i = 0; i < tm * tn; i++) {
                 ASSERT_TRUE(fabsf(cbf_f[i] - cbf_e[i]) < 1e-4f, "fast bf16 2D matches exact M=11");
@@ -621,6 +655,7 @@ static int test_b2_numerics(void) {
                     "rescore row ids exact");
         if (saved_chc[0]) setenv("QWEN4_COMPACT_HC", saved_chc, 1);
         else unsetenv("QWEN4_COMPACT_HC");
+        (void) qwen4_refresh_compact_hc();
     }
     return 0;
 }
