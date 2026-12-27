@@ -439,6 +439,34 @@ static int test_b2_numerics(void) {
                 "Q8_0 -> Q2_K requant dot accuracy");
 
 #if defined(__x86_64__)
+    /* Packed decode: distinct columns, halves and signed offsets, including
+     * a partial second tile. Unit scales make the integer oracle exact. */
+    {
+        uint8_t rows[7 + 8][3 * 34];
+        float c[7 * 8];
+        for (size_t r = 0; r < 15; r++) {
+            for (size_t b = 0; b < 3; b++) {
+                uint8_t *block = rows[r] + 34 * b;
+                const uint16_t one = 0x3c00;
+                memcpy(block, &one, sizeof(one));
+                for (size_t k = 0; k < 32; k++)
+                    block[k + 2] = (uint8_t)(r * 53 + b * 97 + k * (r + 3));
+            }
+        }
+        for (size_t m = 2; m <= 7; m++) {
+            ASSERT_TRUE(matmul_q8_0_prequant_cpu(rows[0], rows[7], c, m, 8, 96) == 0, "Q8_0 decode");
+            for (size_t i = 0; i < m; i++) {
+                for (size_t j = 0; j < 8; j++) {
+                    int dot = 0;
+                    for (size_t k = 0; k < 96; k++) {
+                        size_t off = 34 * (k / 32) + 2 + k % 32;
+                        dot += (int8_t)rows[i][off] * (int8_t)rows[7 + j][off];
+                    }
+                    ASSERT_TRUE(c[8 * i + j] == (float)dot, "Q8_0 packed decode lane or bias mismatch");
+                }
+            }
+        }
+    }
     /* Equal and opposite Q8_0 blocks cancel exactly when each scaled dot is
      * rounded before addition. An FMA in the second block leaves a residual.
      * Exercise single, paired, quad, packed and tail dispatches independently. */
@@ -881,6 +909,11 @@ static int test_shards(const char *const *paths) {
         ASSERT_TRUE(forward_pass_run(&ctx, &current, 1, gold_logits) == 0, "full forward greedy fixture");
         int best = 0;
         for (int i = 1; i < ctx.vocab_size; i++) if (gold_logits[i] > gold_logits[best]) best = i;
+        if (best != greedy_ref[step] && !memcmp(generated, greedy_ref, step * sizeof(int))) {
+            float expected = greedy_ref[step] < ctx.vocab_size ? gold_logits[greedy_ref[step]] : NAN;
+            fprintf(stderr, "Hi: step %d, expected ID %d (%.9g), got %d (%.9g)\n",
+                    step, greedy_ref[step], expected, best, gold_logits[best]);
+        }
         generated[step] = best; current = best;
     }
     free(gold_logits);
@@ -1058,8 +1091,15 @@ static int test_shards(const char *const *paths) {
 #if defined(__x86_64__)
         /* The second Sigma golden detects drift even when warm and cold agree. */
         const int turn2_ref[8] = {15, 16, 15, 16, 15, 16, 15, 16};
-        ASSERT_TRUE(memcmp(gen_turn2_cold, turn2_ref, sizeof(turn2_ref)) == 0,
-                    "Hello, world! 1: eight-token CIX greedy reference");
+        int matches_ref = r4.generated_tokens == 8 && !memcmp(gen_turn2_cold, turn2_ref, sizeof(turn2_ref));
+        if (!matches_ref) {
+            fprintf(stderr, "Hello, world! 1: generated %d, n-gram accepted %llu/%llu, IDs:",
+                    r4.generated_tokens, (unsigned long long)r4.ngram_accepted,
+                    (unsigned long long)r4.ngram_offered);
+            for (int i = 0; i < r4.generated_tokens && i < 8; i++) fprintf(stderr, " %d", gen_turn2_cold[i]);
+            fputc('\n', stderr);
+        }
+        ASSERT_TRUE(matches_ref, "Hello, world! 1: eight-token CIX greedy reference");
 #endif
 
         /* [vllm#75424] Dual/multi-offset in-pass export + non-destructive sibling branching:

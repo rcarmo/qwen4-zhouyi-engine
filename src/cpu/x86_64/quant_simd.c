@@ -2191,16 +2191,19 @@ static VNNI_ATTR void q8_pack4x8_vnni(const qwen4_q8_pack4_blk *p, size_t valid_
         __m256i qa4 = load32(p[i].qs[4]), qa5 = load32(p[i].qs[5]);
         __m256i qa6 = load32(p[i].qs[6]), qa7 = load32(p[i].qs[7]);
         __m256  vad = _mm256_loadu_ps(p[i].ad);
-        __m256i vas = load32(p[i].asum128);
+        /* Seed all four integer dots with the same -128*sum(a). Each
+         * 32-byte block fits in int32; the float rounding order is unchanged.
+         * Load matching weight halves directly into the two 128-bit lanes. */
+        __m256i offset = _mm256_sub_epi32(_mm256_setzero_si256(), load32(p[i].asum128));
 
         #define Q8_P4X8_PAIR(C0, C1, ACC) do { \
             const uint8_t *wb0 = w_cols + (C0) * rb + i * 34u; \
             const uint8_t *wb1 = w_cols + (C1) * rb + i * 34u; \
-            __m256i u0 = _mm256_xor_si256(load32(wb0 + 2u), bias); \
-            __m256i u1 = _mm256_xor_si256(load32(wb1 + 2u), bias); \
-            __m256i lo01 = _mm256_permute2x128_si256(u0, u1, 0x20); \
-            __m256i hi01 = _mm256_permute2x128_si256(u0, u1, 0x31); \
-            __m256i isum = _mm256_setzero_si256(); \
+            __m256i lo01 = _mm256_xor_si256(bias, _mm256_loadu2_m128i( \
+                (const __m128i *)(wb1 + 2u), (const __m128i *)(wb0 + 2u))); \
+            __m256i hi01 = _mm256_xor_si256(bias, _mm256_loadu2_m128i( \
+                (const __m128i *)(wb1 + 18u), (const __m128i *)(wb0 + 18u))); \
+            __m256i isum = offset; \
             isum = _mm256_dpbusd_avx_epi32(isum, _mm256_shuffle_epi32(lo01, 0x00), qa0); \
             isum = _mm256_dpbusd_avx_epi32(isum, _mm256_shuffle_epi32(lo01, 0x55), qa1); \
             isum = _mm256_dpbusd_avx_epi32(isum, _mm256_shuffle_epi32(lo01, 0xAA), qa2); \
@@ -2209,7 +2212,6 @@ static VNNI_ATTR void q8_pack4x8_vnni(const qwen4_q8_pack4_blk *p, size_t valid_
             isum = _mm256_dpbusd_avx_epi32(isum, _mm256_shuffle_epi32(hi01, 0x55), qa5); \
             isum = _mm256_dpbusd_avx_epi32(isum, _mm256_shuffle_epi32(hi01, 0xAA), qa6); \
             isum = _mm256_dpbusd_avx_epi32(isum, _mm256_shuffle_epi32(hi01, 0xFF), qa7); \
-            isum = _mm256_sub_epi32(isum, vas); \
             __m128 bd2 = _mm_cvtph_ps(_mm_setr_epi16((short)read16(wb0), (short)read16(wb1), 0,0,0,0,0,0)); \
             __m256 vbd = _mm256_set_m128(_mm_shuffle_ps(bd2, bd2, 0x55), _mm_shuffle_ps(bd2, bd2, 0x00)); \
             (ACC) = _mm256_add_ps((ACC), _mm256_mul_ps(_mm256_mul_ps(vad, vbd), _mm256_cvtepi32_ps(isum))); \
