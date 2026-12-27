@@ -245,6 +245,8 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - `782b16d` pushed to `origin/work/backend-split` as requested. Restored the previous staged service (`/health` OK, NPU and MTP ready). Follow-up: repaired CPU build paths, selected ISA objects, restored the 192-tile default and BF16 recurrent gates pending measurements. `make -j6 all check-offline` passed on Arm64. Generic and accelerator separation still in progress.
 
+- `2c6fbe3` restores the Arm build. Moved the CPU quantization dispatch, format-specific paths, and Q2H scans into ISA-selected private headers. Native offline checks passed, and the x86-64 AVX2/Xe sources passed a GCC 14 cross syntax check (not a Sigma runtime test). Next: separate device hooks and remaining model SIMD.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.
