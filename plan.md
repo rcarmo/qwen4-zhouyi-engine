@@ -243,6 +243,8 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - Intermediate build: restored exact HC accumulation with fused multiply-add after branched replay failed. Fixed packing beyond the first activation pair after compact generation failed. Offline, shard, M1 and mixed prefill gates passed before the split; sanitizer command reused normal objects and needs an isolated `BUILD=` run.
 - CPU ISA and accelerator selection must be independent. Moved SIMD files under `src/cpu/`; interfaces and portable fallback drafted. Current partial tree **does not build**: Makefile still targets `src/cix/quant_sve.c`, compact flag definitions and backend wiring incomplete. Finish selection and extraction, validate before staging or pushing. Last verified GitHub main is `c6f7260`.
 
+- `782b16d` pushed to `origin/work/backend-split` as requested. Restored the previous staged service (`/health` OK, NPU and MTP ready). Follow-up: repaired CPU build paths, selected ISA objects, restored the 192-tile default and BF16 recurrent gates pending measurements. `make -j6 all check-offline` passed on Arm64. Generic and accelerator separation still in progress.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "speculative.h"
+#include "npu_prefill.h"
 #include "hw_caps.h"
 #include "quant.h"
 #include <math.h>

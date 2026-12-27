@@ -3908,9 +3908,6 @@ int ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_e
             ctx->owned_conv_t[3u * QWEN4_SSM_CONV_CHANNELS + (size_t) c] = w[3];
         }
     }
-    if (qwen4_compact_hc_enabled()) {
-        ctx->owned_ba_q8 = compact_bf16_copy_q8((const uint16_t *) ctx->beta_alpha_weight, 64u, 2048u);
-    }
     return 0;
 }
 

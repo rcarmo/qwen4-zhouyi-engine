@@ -22,6 +22,8 @@
 
 #include "xe_backend.h"
 #include "engine.h"
+#include "npu_prefill.h"
+#include "quant.h"
 #include "gguf.h"
 #include "hw_caps.h"
 #include "speculative.h"

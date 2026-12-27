@@ -330,7 +330,7 @@ void expert_router_cleanup(expert_router_ctx *ctx);
 /* ============================================================================
  * 6. Sigmoid-Gated Shared Expert (Q8_0 SwiGLU + F32 scalar gate)
  * ============================================================================ */
-typedef struct {
+typedef struct shared_expert_ctx {
     const uint8_t *gate_weight;      /* [2048, 512] Q8_0 */
     const uint8_t *up_weight;        /* [2048, 512] Q8_0 */
     const uint8_t *down_weight;      /* [512, 2048] Q8_0 */
