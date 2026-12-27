@@ -51,6 +51,7 @@ Select `CPU_ISA`, `GPU_BACKEND`, and `NPU_BACKEND` independently. A CPU does not
 | `src/cpu/{arm64,x86_64,generic}/` | CPU quantization, HC, recurrent/attention math, shared experts, sampling and vision. Arm SVE2/NEON/I8MM and x86 AVX-VNNI/AVX2/F16C are independent of device drivers. |
 | `src/cix/` | Zhouyi NPU session, `/dev/aipu` driver and quarantine, X2 TEC assembler and cooperative `q2k`/`q4m`/`q8f` prefill. |
 | `src/xe/` | Iris Xe GPU mapping, Vulkan compute arenas, shaders and cooperative scheduling. |
+| `src/mali/` | [Experimental Mali-G720 Vulkan prefill](docs/mali-vulkan.md) with concurrent CPU and Zhouyi NPU work. Not enabled by default. |
 | `src/accel_none/{gpu,npu}/` | Independent no-device providers. No Vulkan or Zhouyi runtime is needed for CPU-only inference. |
 | `tools/` | `engine_server` (OpenAI `/v1/chat/completions` + Web UI + `--agent` + `Pi` XML/token-replay), `engine_main` CLI, offline unit/shard/prefix/QSA suites, and opt-in NPU/Xe hardware harnesses |
 

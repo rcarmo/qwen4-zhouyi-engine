@@ -15,7 +15,7 @@ Make selects one implementation of each header family by include path. A CPU tar
 | Selection | Provider | Examples |
 |---|---|---|
 | `CPU_ISA` | `src/cpu/<isa>/cpu_*.h` plus ISA kernel objects | `arm64` (SVE2), `x86_64`, `generic` (portable fallback) |
-| `GPU_BACKEND` | `gpu_*.h` and optional GPU objects | `xe` (`ENABLE_XE=1` legacy alias), `none` (default) |
+| `GPU_BACKEND` | `gpu_*.h` and optional GPU objects | `xe` (`ENABLE_XE=1` legacy alias), [experimental `mali`](mali-vulkan.md) (`--gpu --npu --compact-hc`), `none` (default) |
 | `NPU_BACKEND` | `npu_runtime.h`, `npu_layers.h`, `npu_moe.h` | `cix` on detected A720/SVE2, `none` otherwise |
 
 Use `bash scripts/project-env.sh make GPU_BACKEND=none NPU_BACKEND=none check-offline` for a native CPU-only build. `CPU_ISA=generic` also disables handwritten SIMD. The driver mocks still link CIX test objects; the no-NPU CLI and server do not. `check-backend-boundaries` guards core sources and checks runtime symbols. Only run full-model or hardware gates with the service stopped.

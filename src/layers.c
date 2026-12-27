@@ -73,6 +73,7 @@ static void layers_release_tmp_ws(void *ptr, int claimed) {
 }
 
 #include "gpu_layers.h"
+#include "gpu_tail.h"
 #include "npu_layers.h"
 
 static int hc_linear(struct prefill_ctx *npu, int npu_slot,
@@ -1683,10 +1684,13 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                                     (size_t) seq_len, 64, 2048);
             if ((size_t) seq_len > npu_rows) {
                 size_t tail_m = (size_t) seq_len - npu_rows;
-                cpu_tail_rc = matmul_any_f32(input + npu_rows * 2048u,
-                                             ctx->qkv_gate_weight, ctx->qkv_gate_type,
-                                             qkvz + npu_rows * 12288u,
-                                             tail_m, 12288u, 2048u);
+                const float *x = input + npu_rows * 2048u;
+                float *y = qkvz + npu_rows * 12288u;
+                if (!npu_qkv_pending || gpu_try_input_tail(&ctx->gpu_input, x, NULL,
+                        ctx->qkv_gate_weight, y, tail_m, 12288u) != 0) {
+                    cpu_tail_rc = matmul_any_f32(x, ctx->qkv_gate_weight, ctx->qkv_gate_type,
+                                                  y, tail_m, 12288u, 2048u);
+                }
             }
             if (npu_qkv_pending) {
                 if (npu_wait_async(ctx->npu) != 0) {
@@ -3243,10 +3247,11 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
                 kv_rc = -1;
             }
             if ((size_t) seq_len > npu_q_rows) {
-                if (matmul_q8_0_prequant(in_q8 + npu_q_rows * in_q8_row,
-                                         (const uint8_t *) ctx->q_weight,
-                                         qfull + npu_q_rows * qn,
-                                         (size_t) seq_len - npu_q_rows, qn, 2048) != 0) {
+                const uint8_t *x = in_q8 + npu_q_rows * in_q8_row;
+                float *y = qfull + npu_q_rows * qn;
+                size_t rows = (size_t)seq_len - npu_q_rows;
+                if (gpu_try_input_tail(&ctx->gpu_input, NULL, x, ctx->q_weight, y, rows, qn) != 0 &&
+                    matmul_q8_0_prequant(x, ctx->q_weight, y, rows, qn, 2048) != 0) {
                     kv_rc = -1;
                 }
             }

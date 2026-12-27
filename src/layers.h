@@ -21,6 +21,13 @@
 
 struct prefill_ctx;
 
+/* Optional resident column prefix of a mixer input matrix. CPU and NPU
+ * continue to read the original GGUF rows, never an uncached GPU mapping. */
+typedef struct {
+    const uint8_t *weights;
+    size_t columns;
+} gpu_input_panel;
+
 #define QWEN4_N_BLOCKS    40
 #define QWEN4_N_EMBD      2048
 #define QWEN4_HC_STREAMS  4
@@ -171,6 +178,7 @@ void ple_cleanup(ple_ctx *ctx);
  * ============================================================================ */
 typedef struct ssm_ctx {
     int block_idx;
+    gpu_input_panel gpu_input;
     const void  *qkv_gate_weight;   /* blk.N.attn_qkv_gate.weight  [2048, 12288] */
     uint32_t     qkv_gate_type;
     const float *conv1d_weight;     /* blk.N.ssm_conv1d.weight     [4, 8192] F32 */
@@ -226,6 +234,7 @@ void ssm_cleanup(ssm_ctx *ctx);
  * ============================================================================ */
 typedef struct attention_ctx {
     int block_idx;
+    gpu_input_panel gpu_input;
     const void  *q_weight;      /* blk.N.attn_q.weight      [2048, 8192] (interleaved q|gate) */
     const void  *k_weight;      /* blk.N.attn_k.weight      [2048, 512] */
     const void  *v_weight;      /* blk.N.attn_v.weight      [2048, 512] */

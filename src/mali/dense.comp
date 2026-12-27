@@ -5,7 +5,8 @@
 // No workgroup barriers or subgroup reductions. One invocation owns four
 // adjacent outputs on four rows. Each packed quartet is dot-multiplied in
 // signed int8; apply the FP32 product of the two scales once per Q8 block.
-layout(local_size_x=16,local_size_y=4) in;
+// Constant 0 is the Y workgroup size. Host grid Y divides by 4 * local_size_y.
+layout(local_size_x=16,local_size_y_id=0) in;
 layout(std430,binding=3) readonly buffer A { uint ax[]; };
 layout(std430,binding=4) readonly buffer W { uvec4 bw[]; };
 layout(std430,binding=5) writeonly buffer C { vec4 outv[]; };
