@@ -44,7 +44,11 @@ endif
 ifeq ($(wildcard src/$(NPU_DIR)/npu_runtime.h),)
 $(error Unknown NPU_BACKEND=$(NPU_BACKEND))
 endif
-ifeq ($(GPU_BACKEND),xe)
+ifeq ($(GPU_BACKEND),mali)
+# Share the tested Vulkan command/fence and Q8 shader path. No Intel mapping or MoE hooks.
+CPPFLAGS += -Isrc/accel_none/gpu -Isrc/xe -I$(OBJDIR)
+endif
+ifneq ($(filter xe mali,$(GPU_BACKEND)),)
 CPPFLAGS += -DQWEN4_HAVE_XE $(VULKAN_INC_FLAG)
 VULKAN_LIB ?= -l:libvulkan.so.1
 LDLIBS += $(VULKAN_LIB)
@@ -80,7 +84,7 @@ CIX_CPU_CTX ?= 131072
 CORE_SRCS := src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c src/agent_tools.c
 CIX_SRCS  := src/cix/zhouyi.c src/cix/zhouyi_tec.c src/cix/npu_prefill.c
 QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_generic.o $(patsubst src/%.c,$(OBJDIR)/%.o,$(CPU_SRCS_$(CPU_ISA)))
-ifeq ($(ENABLE_XE),1)
+ifneq ($(filter xe mali,$(GPU_BACKEND)),)
 XE_OBJS := $(OBJDIR)/xe/xe_backend.o
 QUANT_OBJS += $(XE_OBJS)
 endif
@@ -121,6 +125,22 @@ $(BUILD)/engine_main: $(OBJDIR)/engine_main.tool.o $(CORE_OBJS) | $(BUILD)
 
 $(BUILD)/engine_server: $(OBJDIR)/engine_server.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+ifeq ($(GPU_BACKEND),mali)
+$(OBJDIR)/xe/xe_backend.o: $(OBJDIR)/mali_spv.inc
+$(OBJDIR)/mali_spv.inc: src/mali/dense.comp | $(OBJDIR)
+	glslc -O --target-env=vulkan1.3 $< -o $@.spv
+	spirv-val --target-env vulkan1.3 $@.spv
+	glslc -O --target-env=vulkan1.3 -mfmt=c $< -o $@
+
+$(BUILD)/mali_dense: $(OBJDIR)/mali_dense.tool.o $(QUANT_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: mali-dense hw-mali-dense
+mali-dense: $(BUILD)/mali_dense
+hw-mali-dense: $(BUILD)/mali_dense
+	$(RUN_ENV) && "$(BUILD)/mali_dense"
+endif
 
 $(BUILD)/xe_selftest: $(OBJDIR)/xe_selftest.tool.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
