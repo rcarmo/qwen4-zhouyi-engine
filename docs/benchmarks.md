@@ -72,6 +72,7 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 | `QWEN4_NPU_DENSE_PCT` | `80` | NPU row share `%` for cooperative `attn_qkv_gate` & `attn_q` prefill |
 | `QWEN4_NPU_OUT_PCT` | `75` | NPU row share `%` for cooperative `ssm_out` & `attn_output` prefill |
 | `QWEN4_NPU_MAX_TILES` | `192` | Max `>=12`-row MoE tiles dispatched to `/dev/aipu` per block |
+| `QWEN4_NPU_MOE_AUTO` | unset | `1`: adapt MoE share for batches of 256+ rows. Start at 24%, move by 2 points within 16–40% based on smoothed worker/CPU completion imbalance. Separate buckets at 512 and 1024 rows. Explicit `QWEN4_NPU_MOE_PCT` overrides. |
 | `QWEN4_NPU_MOE_PCT` | unset | Optional cap on the percentage of routed assignments sent to Zhouyi. Rounded down to bundles of four 24-row tiles and subject to the tile cap. `0` disables routed offload but retains dense offload. |
 | `QWEN4_PROFILE_MOE` | unset | Log per-layer submission (including packing), overlapping host work and exposed wait in ms. |
 | `QWEN4_NO_HEAD_REPLAY` | unset | Opt out of compact final-stream replay and use the previous one-token recomputation. |
