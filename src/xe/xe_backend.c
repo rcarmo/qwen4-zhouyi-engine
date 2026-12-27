@@ -752,19 +752,33 @@ static qwen4_xe_ctx *xe_get_ctx(void) {
 }
 
 static double xe_now_ms(void);
+static uint64_t mixer_count[VK_MIX_COUNT];
+
+uint64_t qwen4_vk_mix_count(enum vk_mixer_op op) {
+    if ((unsigned)op >= VK_MIX_COUNT) return 0;
+    return __atomic_load_n(&mixer_count[op], __ATOMIC_RELAXED);
+}
 
 int qwen4_vk_mix(enum vk_mixer_op op, const uint32_t *shader, size_t shader_bytes,
                  const void *inputs[4], const size_t bytes[5], float *out,
                  uint32_t rows, int (*work)(void *), void *arg) {
     if (!g_xe_enabled || (unsigned)op >= VK_MIX_COUNT || !rows || rows > 512 || !out ||
         !shader || !shader_bytes || !inputs || !bytes || bytes[4] % sizeof(float)) return 1;
-    const uint32_t groups = op == VK_MIX_GDN ? 2048u : rows * 16u;
+    uint32_t width = 0;
+    if (op == VK_MIX_GDN) {
+        if (!bytes[3] || bytes[3] > 32u * 65536 || bytes[3] % 65536) return 1;
+        width = (uint32_t)(bytes[3] / 512u);
+        if (bytes[0] != rows * 8192u * 4 || bytes[1] != rows * 32u * 4 || bytes[2] != bytes[1] ||
+            bytes[4] != bytes[3] + rows * width * 4u) return 1;
+    } else if (bytes[0] != rows * 8192u * 4 || bytes[1] != bytes[2] || bytes[1] % 1024u ||
+               bytes[3] != rows * 2052u * 4 || bytes[4] != rows * 4096u * 4) return 1;
+    const uint32_t groups = op == VK_MIX_GDN ? width / 2u : rows * 8u;
     int rc = 1, work_rc = 0;
     pthread_mutex_lock(&g_xe_lock);
     qwen4_xe_ctx *ctx = xe_get_ctx();
     if (!ctx || !ctx->batch_local_y || ctx->quarantined || !ctx->subgroup_shuffle ||
         ctx->limits.maxComputeWorkGroupCount[0] < groups || ctx->limits.maxComputeWorkGroupSize[0] < 128 ||
-        ctx->limits.maxComputeWorkGroupInvocations < 128 || ctx->limits.maxComputeSharedMemorySize < 9216)
+        ctx->limits.maxComputeWorkGroupInvocations < 128 || ctx->limits.maxComputeSharedMemorySize < 18432)
         goto unlock;
     size_t used = 0, offsets[5];
     const size_t cap = 160u << 20;
@@ -794,7 +808,7 @@ int qwen4_vk_mix(enum vk_mixer_op op, const uint32_t *shader, size_t shader_byte
     if (vkBeginCommandBuffer(ctx->cmd, &begin)) goto failed;
     vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->mixers[op]);
     vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout, 0, 1, &ctx->set, 0, NULL);
-    const uint32_t pc[] = {rows, 0};
+    const uint32_t pc[] = {rows, width};
     vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
     vkCmdDispatch(ctx->cmd, groups, 1, 1);
     VkMemoryBarrier mb = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
@@ -807,8 +821,20 @@ int qwen4_vk_mix(enum vk_mixer_op op, const uint32_t *shader, size_t shader_byte
     if (xe_submit_work(ctx, NULL, 0, &si, ctx->fence, work, arg, &work_rc) != VK_SUCCESS) goto failed;
     double ready = profile ? xe_now_ms() : 0;
     if (work_rc) goto unlock;
-    memcpy(out, base + offsets[4], bytes[4]);
-    for (size_t i = 0; i < bytes[4]/sizeof(float); ++i) if (!isfinite(out[i])) goto failed;
+    /* Read uncached coherent storage only once, in disjoint strips. */
+    int invalid = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:invalid) if (!omp_in_parallel())
+#endif
+    for (size_t off = 0; off < bytes[4]; off += 32768) {
+        size_t count = bytes[4] - off;
+        if (count > 32768) count = 32768;
+        float *dst = out + off / sizeof(float);
+        memcpy(dst, base + offsets[4] + off, count);
+        for (size_t i = 0; i < count / sizeof(float); ++i) if (!isfinite(dst[i])) invalid = 1;
+    }
+    if (invalid) goto failed;
+    __atomic_add_fetch(&mixer_count[op], 1, __ATOMIC_RELAXED);
     if (profile) fprintf(stderr, "vk_mix op=%d rows=%u stage_ms=%.3f overlap_ms=%.3f read_ms=%.3f\n",
                          op, rows, submit-start, ready-submit, xe_now_ms()-ready);
     rc = 0;

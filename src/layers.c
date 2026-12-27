@@ -3387,11 +3387,13 @@ static int attention_cpu_tail(void *arg) {
 }
 
 /* Keep selection on the CPU so ties, causal tails and the four-token pools
- * remain identical. The device scores a prefix while the CPU handles the rest. */
+ * remain identical. Send only the sparse suffix when a chunk crosses the
+ * first dropped pool. The CPU scores the earlier rows concurrently. */
 static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
                          int pos_offset, int seq_len, int tree_fork) {
     int count = tree_fork ? 0 : gpu_sparse_rows(pos_offset, seq_len);
     if (count && ctx->indexer_top_k == 2048 && ctx->indexer_kpool == 4) {
+        int first = seq_len - count;
         int *selection = calloc((size_t)count * 2052u, sizeof(int));
         if (selection) {
             int bad = 0;
@@ -3400,14 +3402,15 @@ static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
 #endif
             for (int t = 0; t < count; ++t) {
                 int *row = selection + (size_t)t * 2052u;
-                if (attention_indexer_select(ctx, st, (size_t)pos_offset + t,
-                                             ctx->scratch_iq + (size_t)t * 512u, row+1, row) ||
+                if (attention_indexer_select(ctx, st, (size_t)pos_offset + first + t,
+                                             ctx->scratch_iq + (size_t)(first + t) * 512u, row+1, row) ||
                     *row < 1 || *row > 2051) bad = 1;
             }
-            attention_tail tail = {ctx, st, pos_offset, seq_len, count};
-            int rc = bad ? 1 : gpu_sparse(ctx->scratch_qfull, st->k, st->v, selection, count,
-                                         (size_t)pos_offset + count, ctx->scratch_attnflat,
-                                         count < seq_len ? attention_cpu_tail : NULL, &tail);
+            attention_tail tail = {ctx, st, pos_offset, first, 0};
+            int rc = bad ? 1 : gpu_sparse(ctx->scratch_qfull + (size_t)first * 8192u,
+                                         st->k, st->v, selection, count, (size_t)pos_offset + seq_len,
+                                         ctx->scratch_attnflat + (size_t)first * 4096u,
+                                         first ? attention_cpu_tail : NULL, &tail);
             free(selection);
             if (!rc) return 0;
         }
