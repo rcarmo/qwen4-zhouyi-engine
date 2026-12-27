@@ -2,6 +2,8 @@
 
 **Single authoritative tracker.** Read [`AGENTS.md`](AGENTS.md) for operating rules and [`docs/architecture.md`](docs/architecture.md) (plus [`docs/npu-kernels.md`](docs/npu-kernels.md), [`docs/prefix-caching-and-speculation.md`](docs/prefix-caching-and-speculation.md), [`docs/benchmarks.md`](docs/benchmarks.md), and [`docs/pi-provider.md`](docs/pi-provider.md)) for the consolidated code map, exact `qwen4exp` math, Zhouyi v3 NPU launch contract, and benchmarks.
 
+**Picking this up?** Read the [CIX development handoff](docs/handoff-cix.md) for the live configuration, rollback, exact long-context fixtures and pending memory-traffic work. Continue from GitHub `main`.
+
 **Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. All implementation and optimization gates `A1–A3`, `B1–B2`, `C1–C3`, `D1–D3`, `E2–E4`, `F1–F5`, and `G1–G5` are complete.
 
 ---
@@ -311,6 +313,14 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - Deployed `GPU_BACKEND=mali NPU_BACKEND=cix`, staged SHA-256 CLI `f8f8fda70fa5a8fde3469e37c7ef23ad0df200aedae8a77985074988a51b10d2` and server `b46751b34e4f38be79bc68c2bc26bdf1659dfcbb5d044d33b29111f80c57037f`. Live 2,579-token HTTP test: all paths (6% sparse) 60.504 tok/s, 360 GDN jobs and 10 sparse jobs. Current `dev-i8.conf` uses auto routed NPU, 6% sparse, no GPU dense or GDN. 64.652 tok/s and 6.883 ms replay (2579/2579 cached); 555 NPU dense, 7047 MoE, 10 sparse GPU jobs. Both answered `/dev/aipu`, wording varied across configurations, exact replay matched within each. Active samples all 1 GHz in these two HTTP tests; GPU runtime active 16.712/2.342 s respectively. No clock change. Evidence `$PROJECT_TMP_ROOT/i8/{live-all,live-sparse,stock8,all8,qsa8,qsa6}`; Rexweb bridge and engine healthy.
 
 - `c57eda2` contains deployed code. Final default, Xe and Mali offline builds, generic/no-device offline, repair, Web UI, separate Mali ASan+UBSan offline and Mali 882-tensor shard gates passed. `git ls-files -z Makefile src tools | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum` = `64456442baa4e0eb91a7d586eb1bf699223ecbe323223a8b8156e52619867904`. See [I8 configuration and limitations](docs/mali-vulkan.md#i8-development-configuration-and-measurements). Pending: benchmark complete 8K/32K requests rather than projected attention only, and investigate differing phrasing across configurations.
+
+## I9 — Handoff and branch consolidation
+
+- Fast-forwarded GitHub `main` from `b0096d4` to `aa8a612`, then safely deleted the two fully merged local work branches. `main` is the only local branch. Remote historical refs were not deleted; the mirrored Xe tip `0c45044` is already an ancestor.
+- Confirmed `/health`, running executable hash `b46751b3…`, the exact `dev-i8.conf` override, and `aipu` refcount 1 while serving. Legacy unit remains disabled/inactive. No redeploy or service interruption for the handoff. `/tmp/llama-cpp/i8/prior/` rollback binaries existed at inspection; the [handoff](docs/handoff-cix.md) includes a rebuild fallback if tmpfs is cleared.
+- **Ready, not yet benchmarked:** two raw source slices at `c57eda2` verified by the running tokenizer: 22,898 bytes → exactly 8,192 input tokens; 94,742 bytes → exactly 32,768. See the handoff for hashes, public-source reconstruction, build/stop conditions, and the controlled no-GPU vs sparse-6% run. No long generation job is running.
+- **Next implementation:** profile/coalesce repeated KV transfers in Mali sparse attention before pursuing resident buffers; isolate GDN state staging, compare against WY and preserve CoW/fallback ownership. Diagnose cross-mode compact drift independently. Do not infer throughput from the projected 8K/32K GPU fixture or promote GPU dense/GDN based on it.
+- Handoff verification on `main`: `make -j6 GPU_BACKEND=mali NPU_BACKEND=cix all check-offline check-webui check-repair` passed without stopping the service. Re-ran the documented fixture generator against `/tokenize`; byte hashes and both exact input lengths passed. Verified tracked relative links and `bash -n` on the handoff shell blocks.
 
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 

@@ -16,10 +16,11 @@ a time with the live inference service stopped.
 
 1. **[`plan.md`](plan.md) — Single authoritative progress tracker & handoff:**
    Contains the current project state, the `A1`–`D3` implementation checklist,
-   the mandatory prior-feature reuse checklist, and the **Handoff for Next
-   Model** starting sequence. Record every phase, decision, measurement, and
-   blocker in `plan.md` before starting the next step; never report progress
-   from memory or chat alone.
+   and the mandatory prior-feature reuse checklist. Start with
+   [`docs/handoff-cix.md`](docs/handoff-cix.md) for the current CIX service,
+   rollback and next benchmarks. Record every phase, decision, measurement,
+   and blocker in `plan.md` before starting the next step; never report
+   progress from memory or chat alone.
 2. **[`docs/architecture.md`](docs/architecture.md) & [`docs/`](docs/) — Structured technical reference:**
    Maps core `src/`, CPU `src/cpu/`, CIX `src/cix/` and Xe `src/xe/`,
    all `tools/` binaries, the 3-shard `ggml-org` Q2_K checkpoint
