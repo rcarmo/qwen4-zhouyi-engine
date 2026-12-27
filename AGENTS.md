@@ -2,8 +2,9 @@
 
 This repository serves both hardware targets from one per-chipset source tree:
 - **Core (`src/`):** portable `qwen4exp` graph, GGUF v3 reader, tokenizer, generic/coarse-head quantizers, CoW prefix/speculation (`MTP2`, `tree2`, bigram/ranked N-Gram, DRY), pure-C `--mmproj` vision, and Landlock `--agent` tools.
-- **CIX P1 (`src/cix/`, `ENABLE_XE=0` default):** Arm China Zhouyi v3 NPU (`/dev/aipu`, `zhouyi*`, `npu_prefill*`) + 8× Cortex-A720 `SVE2`/`NEON` (`quant_sve.c`).
-- **Sigma (`src/xe/`, `ENABLE_XE=1`):** Intel Iris Xe unified-RAM Vulkan arenas & SPIR-V shaders (`xe_*`) + 12-core `4P + 8E` `AVX-VNNI`/`AVX2`/`F16C` (`quant_simd.*`).
+- **CPU (`src/cpu/{arm64,x86_64,generic}/`):** selected via `CPU_ISA`, independently of accelerator hardware. Keep ISA checks here, not in the shared graph.
+- **NPU (`NPU_BACKEND=cix` on CIX P1):** `src/cix/` owns Zhouyi v3 driver, TEC and prefill policy.
+- **GPU (`GPU_BACKEND=xe`, also `ENABLE_XE=1`):** `src/xe/` owns Intel Iris Xe Vulkan arenas and shaders. Disabled providers are in `src/accel_none/{gpu,npu}/`.
 
 On CIX P1, this folder lives at `/home/me/projects/qwen4-zhouyi-engine` and
 references `/home/me/llama-cpp` (`repo:` / `~/llama-cpp/`) as the numerical
@@ -20,9 +21,8 @@ a time with the live inference service stopped.
    blocker in `plan.md` before starting the next step; never report progress
    from memory or chat alone.
 2. **[`docs/architecture.md`](docs/architecture.md) & [`docs/`](docs/) — Structured technical reference:**
-   Maps core `src/`, CIX `src/cix/` (`zhouyi`, `zhouyi_tec`, `npu_prefill`,
-   `quant_sve`), Intel Xe `src/xe/` (`xe_backend`, `xe_{moe,q8_0}.comp`,
-   `quant_simd`), all `tools/` binaries, the 3-shard `ggml-org` Q2_K checkpoint
+   Maps core `src/`, CPU `src/cpu/`, CIX `src/cix/` and Xe `src/xe/`,
+   all `tools/` binaries, the 3-shard `ggml-org` Q2_K checkpoint
    (`882` tensors) + MTP `blk.40` & `--mmproj` sidecars, the Zhouyi v3 TCB +
    `q2k`/`q4m`/`q8f` contract ([`docs/npu-kernels.md`](docs/npu-kernels.md)),
    Sigma Iris Xe Vulkan arenas ([`docs/sigma-xe.md`](docs/sigma-xe.md)),

@@ -2,7 +2,8 @@
 #pragma once
 
 static inline int check_finite_f32_buf(const float *buf, size_t n) {
-    for (size_t i = 0; i < n; i++) if (!isfinite(buf[i])) return -1;
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(buf[i])) return -1;
     return 0;
 }
 
@@ -17,7 +18,7 @@ static inline int moe_madd_check_2048(float *dst, const float *eo, float w) {
 }
 
 static inline int cpu_fuse_shared(size_t n) {
-    (void) n;
+    (void)n;
     return 0;
 }
 
@@ -27,21 +28,38 @@ typedef struct {
 } cpu_shared_ws;
 
 static inline void cpu_shared_init(cpu_shared_ws *ws, const float *ffn_in, size_t n_rows) {
-    (void) ws; (void) ffn_in; (void) n_rows;
+    (void)ws;
+    (void)ffn_in;
+    (void)n_rows;
 }
 
-static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid, int nth) {
-    (void) ws; (void) blk; (void) n_rows; (void) tid; (void) nth;
+static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid,
+                                      int nth) {
+    (void)ws;
+    (void)blk;
+    (void)n_rows;
+    (void)tid;
+    (void)nth;
 }
 
-static inline int cpu_shared_mid(cpu_shared_ws *ws, const qwen4_block_ctx *blk, const float *ffn_in, size_t n_rows) {
-    (void) ws; (void) blk; (void) ffn_in; (void) n_rows;
+static inline int cpu_shared_mid(cpu_shared_ws *ws, const qwen4_block_ctx *blk, const float *ffn_in,
+                                 size_t n_rows) {
+    (void)ws;
+    (void)blk;
+    (void)ffn_in;
+    (void)n_rows;
     int fail_s = 0;
     return fail_s;
 }
 
-static inline int cpu_shared_down(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid, int nth, float *ffn_out) {
-    (void) ws; (void) blk; (void) n_rows; (void) tid; (void) nth; (void) ffn_out;
+static inline int cpu_shared_down(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid, int nth,
+                                  float *ffn_out) {
+    (void)ws;
+    (void)blk;
+    (void)n_rows;
+    (void)tid;
+    (void)nth;
+    (void)ffn_out;
     int fail_s = 0;
     return fail_s;
 }

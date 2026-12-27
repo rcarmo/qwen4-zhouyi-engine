@@ -169,8 +169,19 @@ check-prefix: $(BUILD)/check_prefix
 check-repair:
 	$(RUN_ENV) && python3 -B tools/check_repair.py
 
-.PHONY: check-qsa check-prefix check-repair
-check-offline: check-qsa check-prefix $(BUILD)/check_cpu $(BUILD)/engine_server
+.PHONY: check-qsa check-prefix check-repair check-backend-boundaries
+# Keep platform selection in the providers, including for tools that embed core .c files.
+check-backend-boundaries: $(BUILD)/engine_server $(BUILD)/engine_main
+	@if grep -nE '^\s*#\s*(if|elif).*(__x86_64__|__aarch64__|__ARM_FEATURE|__AVX|QWEN4_HAVE_XE|QWEN4_REAL_AIPU)|^\s*#\s*include.*(immintrin|arm_neon|arm_sve|xe_backend|zhouyi|npu_prefill|quant_sve|quant_simd)\.h' $(filter-out src/stb_image.h,$(wildcard src/*.c src/*.h)) tools/engine_{main,server}.c; then \
+		echo 'Move target-specific code into the selected CPU/GPU/NPU provider' >&2; exit 1; fi
+ifeq ($(NPU_BACKEND),none)
+	@symbols=$$(nm $^) && ! grep -E ' [Tt] zhouyi_' <<<"$$symbols"
+endif
+ifeq ($(GPU_BACKEND),none)
+	@symbols=$$(nm $^) && ! grep -E ' [Tt] qwen4_xe_' <<<"$$symbols"
+endif
+
+check-offline: check-qsa check-prefix check-backend-boundaries $(BUILD)/check_cpu $(BUILD)/engine_server
 	$(RUN_ENV) && "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test
 
 # CPU-only validation of the original CIX three-shard checkpoint (read-only mmap).

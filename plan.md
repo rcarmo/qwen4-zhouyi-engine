@@ -237,11 +237,11 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 ---
 
-## I5 — Xe-inspired optimization and backend split (in progress)
+## I5 — Xe-inspired optimization and backend split (CIX deployed)
 
 - Baseline `c6f7260`: 1,242 tokens (first 3,600 bytes of `src/cix/zhouyi.c`) at 50.312 tok/s; warm 16-token FNV prompt at 19.189 tok/s. Experimental two-row head samples dropped from ~11.2 to ~7.1 ms, but Blender and builds contended for CPU; no end-to-end improvement established. Recheck the tentative 288-tile cap vs 192 before promotion.
 - Intermediate build: restored exact HC accumulation with fused multiply-add after branched replay failed. Fixed packing beyond the first activation pair after compact generation failed. Offline, shard, M1 and mixed prefill gates passed before the split; sanitizer command reused normal objects and needs an isolated `BUILD=` run.
-- CPU ISA and accelerator selection must be independent. Moved SIMD files under `src/cpu/`; interfaces and portable fallback drafted. Current partial tree **does not build**: Makefile still targets `src/cix/quant_sve.c`, compact flag definitions and backend wiring incomplete. Finish selection and extraction, validate before staging or pushing. Last verified GitHub main is `c6f7260`.
+- CPU ISA and accelerator selection must be independent. Moved SIMD files under `src/cpu/`; interfaces and portable fallback drafted. The initial checkpoint did not build: Makefile still targets `src/cix/quant_sve.c`, compact flag definitions and backend wiring incomplete. Finish selection and extraction, validate before staging or pushing. Last verified GitHub main is `c6f7260`.
 
 - `782b16d` pushed to `origin/work/backend-split` as requested. Restored the previous staged service (`/health` OK, NPU and MTP ready). Follow-up: repaired CPU build paths, selected ISA objects, restored the 192-tile default and BF16 recurrent gates pending measurements. `make -j6 all check-offline` passed on Arm64. Generic and accelerator separation still in progress.
 
@@ -254,6 +254,11 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - `9940e06` pushed. Added independent `CPU_ISA`, `GPU_BACKEND`, `NPU_BACKEND` selection and separated NPU session ownership, counters, geometry and dense policy from CLI/server and graph. The Arm64/SVE2 build, generic/no-device and Arm64+Xe/no-NPU builds passed offline. A separate `BUILD=$PROJECT_TMP_ROOT/build/typed-asan` passed offline with both sanitizer libraries verified. GCC 14 cross-compiled core and CLI/server to assembly for x86-64 baseline CPU-only and AVX2+FMA with Xe hooks, not hardware-tested. Non-SVE2 Arm targets default to generic kernels.
 - Post-device-split: `check-shards`, `hw-m1`, `hw-prefill` passed, NRMSE 0.00246124, warm 5.843 ms. Matched prefill 57.927 tok/s (21.441 s), FNV decode 20.167/20.785/17.468 tok/s. Both token-ID logs matched staged I4. Intermediate CLI/server SHA-256 `d1326b97ad6d1fb0aea124bcbcf2c52bc0832472d6a34bca9ccfc08262ef1d88` / `1089f3d6b7a34aae7847ff9a64045d2463c57e01af06c58f8a8f716eb3e83d0c`.
+
+- `3b4976a` pushed. Added `check-backend-boundaries`, formatted the extracted headers, and restored AVX2 index dot and decay dispatch. Native, generic/no-device, Arm64+Xe/no-NPU, and combined CIX+Xe `all check-offline` passed; x86-64 AVX2+Xe cross syntax, `check-shards`, `check-repair`, and `check-webui` passed. The Xe hardware gate still requires Sigma.
+- Final two FNV pairs in new/old, old/new order, each cold + 2 warm decodes: median **19.529 → 20.236 tok/s** (+3.6%); ranges 19.054–19.664 vs 13.324–20.978. One slow sample retained. Final 1,242-token prefill pair **49.672 → 53.561 tok/s** (+7.8%), 25.004 → 23.189 s. All compared token IDs identical. Logs under `$PROJECT_TMP_ROOT/{old2,old3,new2,new3,oldlong2,newlong2}.compare`.
+- Staged and restarted `qwen4-zhouyi-engine.service`; `/health` reported NPU, MTP and n-gram ready; `/props` vision enabled. Legacy unit inactive. First OCR request exhausted 80 tokens without visible content; with `enable_thinking=false` and 128 tokens, both runs returned The New York Times, July 21 1969 and MEN WALK ON MOON. Replay cached 339/340 prompt tokens. Extra subheadline differed (PEAK vs PALE); not exact OCR parity. Rollback binaries: `$PROJECT_TMP_ROOT/rollback.sWqWMnXe`.
+- Staged SHA-256 `engine_main` `ad40c456869d66e6eff514ee5d96ec0d4d29133fe23a07c4fee48ae4ce6574f8`, `engine_server` `3c6df983180604348d9f4832b3d42593f930c5481acdcb1703d92db239e9b349`. Source manifest digest `6aca7d4c12931ebbcd63f5a23acb62d4a5445af5e7a3bb784e7027a454937413` via `git ls-files -z Makefile src tools | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum`.
 
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
@@ -286,7 +291,7 @@ Pinned `q4m` 24x512x2048x4 kernel assets in `assets/q4m_24x512x2048/SHA256SUMS`:
 97cb9275a80779730e314dc706efdc7c492d3e36ac6136769e1e8739594046a2  tcbs_reference.bin
 ```
 
-Engine source & vendored Llama Web UI SHA-256s (26 Dec 2026):
+Historical I4 engine source & vendored Llama Web UI SHA-256s (before CPU split; see I5 for current manifest):
 ```text
 7e8dbf0742f96a54cbf6d23e1bdbb44b0182d71b7f7350175a13fa7e9dffc1e1  src/hw_caps.h
 2e50a9d2702a9081982d3035eb9c96b037f11cfe80120b240606d8a53fe0f8e9  src/gguf.c

@@ -13,8 +13,10 @@ static ENGINE_AVX2 inline int moe_madd_check_2048_x86(float *dst, const float *e
         __m256 y1 = _mm256_add_ps(_mm256_loadu_ps(dst + d + 8), _mm256_mul_ps(vw, _mm256_loadu_ps(eo + d + 8)));
         _mm256_storeu_ps(dst + d + 0, y0);
         _mm256_storeu_ps(dst + d + 8, y1);
-        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y0), exp_mask), exp_mask));
-        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y1), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad,
+                              _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y0), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad,
+                              _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y1), exp_mask), exp_mask));
     }
     return _mm256_testz_si256(bad, bad) ? 0 : -1;
 }
@@ -30,7 +32,8 @@ static ENGINE_AVX2 inline int check_finite_f32_x86(const float *buf, size_t n) {
         bad = _mm256_or_si256(bad, _mm256_cmpeq_epi32(_mm256_and_si256(v1, exp_mask), exp_mask));
     }
     if (!_mm256_testz_si256(bad, bad)) return -1;
-    for (; i < n; i++) if (!isfinite(buf[i])) return -1;
+    for (; i < n; i++)
+        if (!isfinite(buf[i])) return -1;
     return 0;
 }
 
@@ -38,8 +41,8 @@ static __attribute__((target("avx2,fma"))) inline float engine_dot2048_x86(const
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
     __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
     for (int i = 0; i < 2048; i += 32) {
-        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i +  0), _mm256_loadu_ps(b + i +  0), s0);
-        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i +  8), _mm256_loadu_ps(b + i +  8), s1);
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 0), _mm256_loadu_ps(b + i + 0), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), s1);
         s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16), s2);
         s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24), s3);
     }
@@ -51,7 +54,8 @@ static __attribute__((target("avx2,fma"))) inline float engine_dot2048_x86(const
 }
 static inline int check_finite_f32_buf(const float *buf, size_t n) {
     if (qwen4_x86_get_kernels()->has_avx2) return check_finite_f32_x86(buf, n);
-    for (size_t i = 0; i < n; i++) if (!isfinite(buf[i])) return -1;
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(buf[i])) return -1;
     return 0;
 }
 
@@ -85,82 +89,79 @@ typedef struct {
 } cpu_shared_ws;
 
 static inline void cpu_shared_init(cpu_shared_ws *ws, const float *ffn_in, size_t n_rows) {
-        for (size_t t = 0; t < n_rows; t++) {
-            q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, ws->sh_xq8 + t * (64u * 34u), QWEN4_N_EMBD);
-        }
-        qwen4_x86_get_kernels()->q8_prep(ws->sh_xq8, 64u * 34u, n_rows, 64u, ws->sh_xad, ws->sh_xas);
+    for (size_t t = 0; t < n_rows; t++) {
+        q8_0_quant_row(ffn_in + t * QWEN4_N_EMBD, ws->sh_xq8 + t * (64u * 34u), QWEN4_N_EMBD);
+    }
+    qwen4_x86_get_kernels()->q8_prep(ws->sh_xq8, 64u * 34u, n_rows, 64u, ws->sh_xad, ws->sh_xas);
 }
 
-static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid, int nth) {
-        {
-            const uint8_t *wg = (const uint8_t *) blk->shared_expert.gate_weight;
-            const uint8_t *wu = (const uint8_t *) blk->shared_expert.up_weight;
-            size_t qb = 0, qe = 128u;
-            qwen4_omp_range(128u, tid, nth, &qb, &qe);
-            for (size_t q = qb; q < qe; q++) {
-                size_t r0 = 4u * q;
-                float g4[4][4], u4[4][4], sg4[16];
-                qwen4_x86_get_kernels()->q8_mx4(ws->sh_xq8, 64u * 34u, ws->sh_xad, ws->sh_xas,
-                             wg + (r0 + 0u) * (64u * 34u), wg + (r0 + 1u) * (64u * 34u),
-                             wg + (r0 + 2u) * (64u * 34u), wg + (r0 + 3u) * (64u * 34u),
-                             64u, n_rows,
-                             g4[0], n_rows > 1u ? g4[1] : NULL,
-                             n_rows > 2u ? g4[2] : NULL, n_rows > 3u ? g4[3] : NULL);
-                qwen4_x86_get_kernels()->q8_mx4(ws->sh_xq8, 64u * 34u, ws->sh_xad, ws->sh_xas,
-                             wu + (r0 + 0u) * (64u * 34u), wu + (r0 + 1u) * (64u * 34u),
-                             wu + (r0 + 2u) * (64u * 34u), wu + (r0 + 3u) * (64u * 34u),
-                             64u, n_rows,
-                             u4[0], n_rows > 1u ? u4[1] : NULL,
-                             n_rows > 2u ? u4[2] : NULL, n_rows > 3u ? u4[3] : NULL);
-                qwen4_x86_get_kernels()->silu_vec(sg4, &g4[0][0], n_rows * 4u);
-                for (size_t t = 0; t < n_rows; t++) {
-                    float *da = ws->sh_act + t * QWEN4_FFN_EXP + r0;
-                    const float *gs4 = sg4 + t * 4u;
-                    for (size_t c = 0; c < 4u; c++) da[c] = gs4[c] * u4[t][c];
-                }
-            }
-        }
-}
-
-static inline int cpu_shared_mid(cpu_shared_ws *ws, const qwen4_block_ctx *blk, const float *ffn_in, size_t n_rows) {
-    int fail_s = 0;
-        {
+static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid,
+                                      int nth) {
+    {
+        const uint8_t *wg = (const uint8_t *)blk->shared_expert.gate_weight;
+        const uint8_t *wu = (const uint8_t *)blk->shared_expert.up_weight;
+        size_t qb = 0, qe = 128u;
+        qwen4_omp_range(128u, tid, nth, &qb, &qe);
+        for (size_t q = qb; q < qe; q++) {
+            size_t r0 = 4u * q;
+            float g4[4][4], u4[4][4], sg4[16];
+            qwen4_x86_get_kernels()->q8_mx4(
+                ws->sh_xq8, 64u * 34u, ws->sh_xad, ws->sh_xas, wg + (r0 + 0u) * (64u * 34u),
+                wg + (r0 + 1u) * (64u * 34u), wg + (r0 + 2u) * (64u * 34u), wg + (r0 + 3u) * (64u * 34u), 64u,
+                n_rows, g4[0], n_rows > 1u ? g4[1] : NULL, n_rows > 2u ? g4[2] : NULL, n_rows > 3u ? g4[3] : NULL);
+            qwen4_x86_get_kernels()->q8_mx4(
+                ws->sh_xq8, 64u * 34u, ws->sh_xad, ws->sh_xas, wu + (r0 + 0u) * (64u * 34u),
+                wu + (r0 + 1u) * (64u * 34u), wu + (r0 + 2u) * (64u * 34u), wu + (r0 + 3u) * (64u * 34u), 64u,
+                n_rows, u4[0], n_rows > 1u ? u4[1] : NULL, n_rows > 2u ? u4[2] : NULL, n_rows > 3u ? u4[3] : NULL);
+            qwen4_x86_get_kernels()->silu_vec(sg4, &g4[0][0], n_rows * 4u);
             for (size_t t = 0; t < n_rows; t++) {
-                q8_0_quant_row(ws->sh_act + t * QWEN4_FFN_EXP, ws->sh_aq8 + t * (16u * 34u), QWEN4_FFN_EXP);
-                float dot = engine_dot2048_x86(ffn_in + t * QWEN4_N_EMBD, blk->shared_expert.gate_inp_weight);
-                ws->sh_sg[t] = 1.0f / (1.0f + expf(-dot));
-                if (!isfinite(ws->sh_sg[t])) fail_s = 1;
+                float *da = ws->sh_act + t * QWEN4_FFN_EXP + r0;
+                const float *gs4 = sg4 + t * 4u;
+                for (size_t c = 0; c < 4u; c++) da[c] = gs4[c] * u4[t][c];
             }
-            qwen4_x86_get_kernels()->q8_prep(ws->sh_aq8, 16u * 34u, n_rows, 16u, ws->sh_aad, ws->sh_aas);
         }
+    }
+}
+
+static inline int cpu_shared_mid(cpu_shared_ws *ws, const qwen4_block_ctx *blk, const float *ffn_in,
+                                 size_t n_rows) {
+    int fail_s = 0;
+    {
+        for (size_t t = 0; t < n_rows; t++) {
+            q8_0_quant_row(ws->sh_act + t * QWEN4_FFN_EXP, ws->sh_aq8 + t * (16u * 34u), QWEN4_FFN_EXP);
+            float dot = engine_dot2048_x86(ffn_in + t * QWEN4_N_EMBD, blk->shared_expert.gate_inp_weight);
+            ws->sh_sg[t] = 1.0f / (1.0f + expf(-dot));
+            if (!isfinite(ws->sh_sg[t])) fail_s = 1;
+        }
+        qwen4_x86_get_kernels()->q8_prep(ws->sh_aq8, 16u * 34u, n_rows, 16u, ws->sh_aad, ws->sh_aas);
+    }
     return fail_s;
 }
 
-static inline int cpu_shared_down(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid, int nth, float *ffn_out) {
+static inline int cpu_shared_down(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid, int nth,
+                                  float *ffn_out) {
     int fail_s = 0;
-        {
-            const uint8_t *wd = (const uint8_t *) blk->shared_expert.down_weight;
-            size_t db = 0, de = 512u;
-            qwen4_omp_range(512u, tid, nth, &db, &de);
-            for (size_t q = db; q < de; q++) {
-                size_t d0 = 4u * q;
-                float d4[4][4];
-                qwen4_x86_get_kernels()->q8_mx4(ws->sh_aq8, 16u * 34u, ws->sh_aad, ws->sh_aas,
-                             wd + (d0 + 0u) * (16u * 34u), wd + (d0 + 1u) * (16u * 34u),
-                             wd + (d0 + 2u) * (16u * 34u), wd + (d0 + 3u) * (16u * 34u),
-                             16u, n_rows,
-                             d4[0], n_rows > 1u ? d4[1] : NULL,
-                             n_rows > 2u ? d4[2] : NULL, n_rows > 3u ? d4[3] : NULL);
-                for (size_t t = 0; t < n_rows; t++) {
-                    float *yo = ffn_out + t * QWEN4_N_EMBD + d0;
-                    float sg = ws->sh_sg[t];
-                    for (size_t c = 0; c < 4u; c++) {
-                        float v = d4[t][c] * sg;
-                        yo[c] = v;
-                        if (!isfinite(v)) fail_s = 1;
-                    }
+    {
+        const uint8_t *wd = (const uint8_t *)blk->shared_expert.down_weight;
+        size_t db = 0, de = 512u;
+        qwen4_omp_range(512u, tid, nth, &db, &de);
+        for (size_t q = db; q < de; q++) {
+            size_t d0 = 4u * q;
+            float d4[4][4];
+            qwen4_x86_get_kernels()->q8_mx4(
+                ws->sh_aq8, 16u * 34u, ws->sh_aad, ws->sh_aas, wd + (d0 + 0u) * (16u * 34u),
+                wd + (d0 + 1u) * (16u * 34u), wd + (d0 + 2u) * (16u * 34u), wd + (d0 + 3u) * (16u * 34u), 16u,
+                n_rows, d4[0], n_rows > 1u ? d4[1] : NULL, n_rows > 2u ? d4[2] : NULL, n_rows > 3u ? d4[3] : NULL);
+            for (size_t t = 0; t < n_rows; t++) {
+                float *yo = ffn_out + t * QWEN4_N_EMBD + d0;
+                float sg = ws->sh_sg[t];
+                for (size_t c = 0; c < 4u; c++) {
+                    float v = d4[t][c] * sg;
+                    yo[c] = v;
+                    if (!isfinite(v)) fail_s = 1;
                 }
             }
         }
+    }
     return fail_s;
 }

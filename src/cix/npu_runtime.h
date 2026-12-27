@@ -33,8 +33,8 @@ static inline int npu_stop(npu_session *s) {
 static inline npu_stats npu_counters(const prefill_ctx *p) {
     if (!p) return (npu_stats){0};
     return (npu_stats){p->completed_jobs, p->completed_dense_jobs,
-        p->completed_gate_jobs + p->completed_up_jobs + p->completed_down_jobs,
-        p->routed_npu_rows, p->routed_cpu_rows};
+                       p->completed_gate_jobs + p->completed_up_jobs + p->completed_down_jobs, p->routed_npu_rows,
+                       p->routed_cpu_rows};
 }
 
 static inline int npu_available(const prefill_ctx *p) {
@@ -43,9 +43,15 @@ static inline int npu_available(const prefill_ctx *p) {
 static inline int npu_can_dense(const prefill_ctx *p, size_t rows) {
     return npu_available(p) && rows >= NPU_DENSE_MIN_ROWS;
 }
-static inline size_t npu_chunk_size(void) { return 1344u; }
-static inline int npu_vision_slot(int layer, int output) { return 256 + 2 * layer + output; }
-static inline int npu_mtp_slot(void) { return 82; }
+static inline size_t npu_chunk_size(void) {
+    return 1344u;
+}
+static inline int npu_vision_slot(int layer, int output) {
+    return 256 + 2 * layer + output;
+}
+static inline int npu_mtp_slot(void) {
+    return 82;
+}
 static inline size_t npu_tile_bytes(size_t assignments) {
     return (assignments / 4u + 256u) * sizeof(npu_moe_tile);
 }
