@@ -73,6 +73,7 @@ static void layers_release_tmp_ws(void *ptr, int claimed) {
 }
 
 #include "gpu_layers.h"
+#include "gpu_mixers.h"
 #include "gpu_tail.h"
 #include "npu_layers.h"
 
@@ -1709,7 +1710,8 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
     const int need_verify_conv = (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 &&
                                   seq_len > 2 && seq_len <= 128);
-    const int fuse_conv_wy = (use_wy_gdn && !need_verify_conv);
+    const int try_gpu_gdn = use_wy_gdn && !tree_fork && !need_verify_conv && gpu_wants_gdn(seq_len);
+    const int fuse_conv_wy = (use_wy_gdn && !need_verify_conv && !try_gpu_gdn);
 
     if (!fuse_conv_wy && use_wy_gdn) {
         const size_t n_groups = (size_t) seq_len * 64u; /* 64 * 128 = 8192 */
@@ -1825,7 +1827,16 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     if (gpu_wants_dense(seq_len)) fuse_core_q8 = 0;
     uint8_t core_q8[16u * (4096u / 32u) * 34u];
 
-    if (fuse_conv_wy) {
+    if (try_gpu_gdn && !gpu_gdn(conv, gates, betas, init_base, work_base, core, seq_len,
+                                n_snaps, snap_indices, snap_bases)) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (!omp_in_parallel())
+#endif
+        for (int th = 0; th < seq_len * QWEN4_SSM_V_HEADS; ++th) {
+            const float *z = qkvz + (size_t)(th / 32) * 12288u + 8192u + (size_t)(th % 32) * 128u;
+            cpu_gdn_rmsnorm128_sigmoid(core + (size_t)th * 128u, ctx->norm_weight, z, ctx->rms_eps, fast_recurrence);
+        }
+    } else if (fuse_conv_wy) {
         /* Fused `(kh, kh + 16)` K-head-paired causal conv1d + WY Chunked GDN:
          *   - Zero `32 MiB` `conv` DRAM writes/reads (conv1d runs directly into L1/L2 `Q_blk/K_blk/V_blk`).
          *   - Computes `Q_blk`, `K_blk`, `KK_mat`, and `KQ_mat` ONCE per `kh` and shares them across
@@ -3361,10 +3372,51 @@ out:
     return rc;
 }
 
-/* Score the projected queries separately from the weight projections so the
- * exact prefill, decode and tree paths can be checked with synthetic KV. */
+static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
+                               int pos_offset, int seq_len, int tree_fork, int first);
+
+typedef struct {
+    attention_ctx *ctx;
+    qwen4_attention_state *st;
+    int offset, rows, first;
+} attention_tail;
+
+static int attention_cpu_tail(void *arg) {
+    attention_tail *job = arg;
+    return attention_cpu_range(job->ctx, job->st, job->offset, job->rows, 0, job->first);
+}
+
+/* Keep selection on the CPU so ties, causal tails and the four-token pools
+ * remain identical. The device scores a prefix while the CPU handles the rest. */
 static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
                          int pos_offset, int seq_len, int tree_fork) {
+    int count = tree_fork ? 0 : gpu_sparse_rows(pos_offset, seq_len);
+    if (count && ctx->indexer_top_k == 2048 && ctx->indexer_kpool == 4) {
+        int *selection = calloc((size_t)count * 2052u, sizeof(int));
+        if (selection) {
+            int bad = 0;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(|:bad) schedule(static) if (!omp_in_parallel())
+#endif
+            for (int t = 0; t < count; ++t) {
+                int *row = selection + (size_t)t * 2052u;
+                if (attention_indexer_select(ctx, st, (size_t)pos_offset + t,
+                                             ctx->scratch_iq + (size_t)t * 512u, row+1, row) ||
+                    *row < 1 || *row > 2051) bad = 1;
+            }
+            attention_tail tail = {ctx, st, pos_offset, seq_len, count};
+            int rc = bad ? 1 : gpu_sparse(ctx->scratch_qfull, st->k, st->v, selection, count,
+                                         (size_t)pos_offset + count, ctx->scratch_attnflat,
+                                         count < seq_len ? attention_cpu_tail : NULL, &tail);
+            free(selection);
+            if (!rc) return 0;
+        }
+    }
+    return attention_cpu_range(ctx, st, pos_offset, seq_len, tree_fork, 0);
+}
+
+static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
+                               int pos_offset, int seq_len, int tree_fork, int first) {
     const size_t qn = 8192, iqn = 512, nout = 4096;
     const size_t end_tokens = (size_t) pos_offset + (size_t) seq_len;
     const float *qfull = ctx->scratch_qfull, *iq = ctx->scratch_iq;
@@ -3405,7 +3457,7 @@ static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
-                for (int t = 0; t < seq_len; t++) {
+                for (int t = first; t < seq_len; t++) {
                     size_t pos = (size_t) pos_offset + (size_t) t;
                     const float *qrow = qfull + (size_t) t * qn;
                     const float *iqrow = iq + (size_t) t * iqn;
