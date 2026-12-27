@@ -1,5 +1,7 @@
 # Measured Performance & Tuning Reference
 
+[27 Dec 2026: deployed CIX benchmark and pending improvements](benchmarks/cix-i6.md) — matched CPU/NPU prefill, draft-depth comparisons, cache replay and output stability on `5c7931d`.
+
 All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + **Arm China Zhouyi v3 NPU `/dev/aipu`**, `Qwen4-35B-A3B-Q2_K` 3-shard trunk + `mtp-Qwen4-35B-A3B-Q8_0.gguf`), **strictly after model/state/device initialization**.
 
 ---
