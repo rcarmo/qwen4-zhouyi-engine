@@ -2,6 +2,8 @@
 
 **Opt-in.** The I8 dev machine uses adaptive Zhouyi MoE offload and 6% Mali sparse attention alongside the A720 CPU. Dense and recurrent GPU paths were also deployed and measured but are now off. Single-token decode, the expert router and the K-quantized routed experts do not move to Vulkan.
 
+**Long-context follow-up:** the sparse split is not prefill-only. In the 8K test, eight n-gram proposals plus the anchor triggered a full-prefix copy for one GPU row in each QSA layer. [I11](../plan.md#i11--long-context-diagnosis-27-dec-2026) separates this decode cost from prefill and documents why the 32K runs do not establish a speedup. See the [runbook](cix-runbook.md) for reproduction and rollback.
+
 ## I8 development configuration and measurements
 
 Build with `bash scripts/project-env.sh make GPU_BACKEND=mali NPU_BACKEND=cix all check-offline mali-mixers`. Run `make GPU_BACKEND=mali hw-mali-mixers` through the same environment for the synthetic GPU/CPU comparisons. This requires PanVK hardware, not the model or the NPU. The fixture requires a successful GPU submission, checks state at interior and boundary snapshots and final output, and checks sparse attention at 8K and 32K against the CPU using 97 projected rows. A CPU fallback alone cannot pass it.
@@ -27,6 +29,12 @@ The initial full-GPU GDN took 76–79 ms warm for 355 rows; the split version re
 | Sparse only 6% | 64.300 | 2.273 s |
 
 All four produced the same eight token IDs. The 6% result is effectively tied with CPU+NPU. In a separate 2,579-token HTTP test with 6% sparse, enabling both dense and GDN gave 60.504 tok/s vs 64.652 without them. The responses differed in wording but correctly identified `/dev/aipu`; both exact replays matched within configuration. All active clock samples during both HTTP tests were at 1 GHz. This is not evidence for changing the governor. The stock service unit does not enable these experiments.
+
+### Constraints for future staging changes
+
+- Before allocating persistent buffers, measure the union of cells selected by the GPU suffix. A remap must preserve CPU selection order, ties, partial pools and causal tails. Full resident KV at 32K would cost 640 MiB for ten layers, excluding MTP and scratch. Invalidate by session, layer and state version on rollback, tree commits, cancelled pre-encode or image/RoPE changes.
+- Compare any GDN state reuse against fused CPU WY. Export every required snapshot and preserve the original slab until all segments succeed. Never commit partial GPU results.
+- Keep the 160 MiB scratch cap, 64 KiB allocation rounding, finite-output checks and serialized command/descriptor ownership. A second queue does not guarantee safe reuse. Test negative shapes, incomplete coverage and CPU fallback; quarantine unresolved work. Gate arithmetic changes on shard parity, cold/replay IDs and end-to-end measurements, not clock samples.
 
 ## Orion O6N evidence
 

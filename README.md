@@ -96,7 +96,7 @@ XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user status qwen4-zhouyi-engine
 
 ## Documentation
 
-- [CIX development handoff](docs/handoff-cix.md): live build, rollback, verified 8K/32K benchmark inputs and next work.
+- [CIX P1 runbook](docs/cix-runbook.md): service, rollback and verified 8K/32K fixtures. See [the plan](plan.md#i12--cix-p1-review-and-next-experiments) for next experiments.
 
 - **[Prefill & Quantization Pipelines (Mermaid Diagrams)](docs/prefill-and-quantization-pipelines.md)** — End-to-end hybrid `qwen4exp` prefill graph, cooperative NPU/Xe + CPU scheduling, and `Q2_K`/`Q4_K`/`Q8_0`/`I8MM`/`output_q2h` pipelines.
 - **[Architecture & Math Spec](docs/architecture.md)** — Per-chipset module map (`src/`, `src/cix/`, `src/xe/`), 3-shard GGUF layout, `output_q2h` head, and `qwen4exp` equations.
