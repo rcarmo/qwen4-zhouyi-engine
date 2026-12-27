@@ -41,13 +41,17 @@ No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime 
 
 ---
 
-## Per-Chipset Source Layout
+## CPU and accelerator layout
+
+Select `CPU_ISA`, `GPU_BACKEND`, and `NPU_BACKEND` independently. A CPU does not imply a particular GPU or NPU. See the [provider interface and build matrix](docs/architecture.md#backend-selection).
 
 | Directory | Contents |
 |---|---|
 | `src/` | Portable core engine: GGUF v3 reader (`gguf.*`), BPE tokenizer (`tokenizer.*`), generic/coarse-head quantizers (`quant.*`, `quant_generic.c`), `qwen4exp` layers (`layers.*`: 4-stream HC, `4,096`-entry PLE/Engram, 30× CoW WY GDN, 10× Flash/Sparse QSA), 40-block graph (`engine.*`), `MTP2`/`tree2`/N-Gram/DRY session (`speculative.*`), 27-layer ViT (`vision.*`), and Landlock `--agent` tools (`agent_tools.*`) |
-| `src/cix/` | **CIX P1 (`aarch64`):** `/dev/aipu` v3 driver & quarantine layer (`zhouyi.*`), pure-C Zhouyi X2 VLIW TEC assembler (`zhouyi_tec.*`), 13-task `q2k`/`q4m`/`q8f` cooperative NPU prefill (`npu_prefill.*`), and Armv9.2 `SVE2`/`NEON` kernels (`quant_sve.c`) |
-| `src/xe/` | **Intel Xe (`x86_64`):** Persistent unified-RAM `HOST_CACHED` Vulkan compute backend (`xe_backend.*`), `subgroupAdd` SPIR-V shaders (`xe_moe.comp`, `xe_q8_0.comp`), and `4P + 8E` `AVX-VNNI`/`AVX2`/`F16C` kernels (`quant_simd.*`) |
+| `src/cpu/{arm64,x86_64,generic}/` | CPU quantization, HC, recurrent/attention math, shared experts, sampling and vision. Arm SVE2/NEON/I8MM and x86 AVX-VNNI/AVX2/F16C are independent of device drivers. |
+| `src/cix/` | Zhouyi NPU session, `/dev/aipu` driver and quarantine, X2 TEC assembler and cooperative `q2k`/`q4m`/`q8f` prefill. |
+| `src/xe/` | Iris Xe GPU mapping, Vulkan compute arenas, shaders and cooperative scheduling. |
+| `src/accel_none/{gpu,npu}/` | Independent no-device providers. No Vulkan or Zhouyi runtime is needed for CPU-only inference. |
 | `tools/` | `engine_server` (OpenAI `/v1/chat/completions` + Web UI + `--agent` + `Pi` XML/token-replay), `engine_main` CLI, offline unit/shard/prefix/QSA suites, and opt-in NPU/Xe hardware harnesses |
 
 ---
@@ -57,6 +61,9 @@ No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime 
 ### Build & Offline Verification
 
 ```bash
+# Portable CPU-only build, including mock tests
+bash ./scripts/project-env.sh make CPU_ISA=generic GPU_BACKEND=none NPU_BACKEND=none check-offline
+
 # CIX P1 (Armv9.2 SVE2 + Zhouyi NPU, default ENABLE_XE=0)
 bash ./scripts/project-env.sh make -j8 all check-offline check-repair check-webui
 bash ./scripts/project-env.sh make check-shards

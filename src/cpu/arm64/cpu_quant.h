@@ -1,9 +1,10 @@
 /* Private arm64 implementation; included by the shared module. */
 #pragma once
 
-static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t ldc, size_t nb, size_t row_bytes, size_t K, size_t *done) {
+static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t ldc,
+                              size_t nb, size_t row_bytes, size_t K, size_t *done) {
     size_t tail = 0;
-    (void) K;
+    (void)K;
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (tail == 0u && qwen4_compact_hc_enabled() && M >= 2u && (N & 3u) == 0u && nb <= 256u) {
         const size_t quads = N / 4u;
@@ -11,7 +12,7 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
         cix_q8_pack2_blk pk_stk[32 * 256];
         for (size_t m0 = 0; m0 < M; m0 += bm_step) {
             const size_t m_len = (m0 + bm_step <= M) ? bm_step : (M - m0);
-            const size_t n_mp  = (m_len + 1u) / 2u;
+            const size_t n_mp = (m_len + 1u) / 2u;
             for (size_t mp = 0; mp < n_mp; mp++) {
                 size_t rm = m0 + 2u * mp;
                 size_t vm = (rm + 2u <= m0 + m_len) ? 2u : 1u;
@@ -37,12 +38,12 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
                     const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
                     size_t m = 0;
                     for (; m + 7u < m_len; m += 8u) {
-                        cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, 8u,
-                                             b0, b1, b2, b3, nb, &C[(m0 + m) * ldc + nn], ldc);
+                        cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, 8u, b0, b1, b2, b3, nb,
+                                             &C[(m0 + m) * ldc + nn], ldc);
                     }
                     if (m < m_len) {
-                        cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, m_len - m,
-                                             b0, b1, b2, b3, nb, &C[(m0 + m) * ldc + nn], ldc);
+                        cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, m_len - m, b0, b1, b2, b3, nb,
+                                             &C[(m0 + m) * ldc + nn], ldc);
                     }
                 }
             }
@@ -66,17 +67,13 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
             for (size_t q = 0; q < quads; q++) {
                 const size_t nn = 4u * q;
                 if (q + 2u < quads) __builtin_prefetch(B_q8 + (nn + 8u) * row_bytes, 0, 0);
-                q8_0_q8_0_dot_quad_sve128(aq,
-                                          B_q8 + (nn + 0u) * row_bytes,
-                                          B_q8 + (nn + 1u) * row_bytes,
-                                          B_q8 + (nn + 2u) * row_bytes,
-                                          B_q8 + (nn + 3u) * row_bytes,
-                                          nb, &C[nn]);
+                q8_0_q8_0_dot_quad_sve128(aq, B_q8 + (nn + 0u) * row_bytes, B_q8 + (nn + 1u) * row_bytes,
+                                          B_q8 + (nn + 2u) * row_bytes, B_q8 + (nn + 3u) * row_bytes, nb, &C[nn]);
             }
             tail = quads * 4u;
             if ((N - tail) >= 2u) {
-                q8_0_q8_0_dot_pair_sve128(aq, B_q8 + tail * row_bytes, B_q8 + (tail + 1u) * row_bytes,
-                                          nb, &C[tail], &C[tail + 1u]);
+                q8_0_q8_0_dot_pair_sve128(aq, B_q8 + tail * row_bytes, B_q8 + (tail + 1u) * row_bytes, nb,
+                                          &C[tail], &C[tail + 1u]);
                 tail += 2u;
             }
         } else {
@@ -94,23 +91,22 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
                     const uint8_t *b1 = B_q8 + (nn + 1) * row_bytes;
                     size_t m = m0;
                     for (; m + 3 < m_end; m += 4) {
-                        q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                                 &C[(m + 0) * ldc + nn], &C[(m + 1) * ldc + nn],
-                                                 &C[(m + 2) * ldc + nn], &C[(m + 3) * ldc + nn], 1);
+                        q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb, &C[(m + 0) * ldc + nn],
+                                                 &C[(m + 1) * ldc + nn], &C[(m + 2) * ldc + nn],
+                                                 &C[(m + 3) * ldc + nn], 1);
                     }
                     if (m + 3 == m_end) {
-                        q8_0_q8_0_dot_3x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                                 &C[(m + 0) * ldc + nn], &C[(m + 1) * ldc + nn],
-                                                 &C[(m + 2) * ldc + nn], 1);
+                        q8_0_q8_0_dot_3x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb, &C[(m + 0) * ldc + nn],
+                                                 &C[(m + 1) * ldc + nn], &C[(m + 2) * ldc + nn], 1);
                         m += 3;
                     }
                     for (; m + 1 < m_end; m += 2) {
-                        q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                                 &C[(m + 0) * ldc + nn], &C[(m + 1) * ldc + nn], 1);
+                        q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb, &C[(m + 0) * ldc + nn],
+                                                 &C[(m + 1) * ldc + nn], 1);
                     }
                     for (; m < m_end; m++) {
-                        q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb,
-                                                  &C[m * ldc + nn], &C[m * ldc + nn + 1]);
+                        q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb, &C[m * ldc + nn],
+                                                  &C[m * ldc + nn + 1]);
                     }
                 }
             }
@@ -122,7 +118,8 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
     return 0;
 }
 
-static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8_t *const *B_list, const size_t *N_list, float *const *C_list, size_t M, size_t K) {
+static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8_t *const *B_list,
+                                   const size_t *N_list, float *const *C_list, size_t M, size_t K) {
 #if defined(__ARM_FEATURE_SVE)
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (qwen4_compact_hc_enabled() && M >= 2u && (K / 32u) <= 256u) {
@@ -144,14 +141,14 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
             int nonfinite = 0;
             for (size_t m0 = 0; m0 < M; m0 += bm_step) {
                 const size_t m_len = (m0 + bm_step <= M) ? bm_step : (M - m0);
-                const size_t n_mp  = (m_len + 1u) / 2u;
+                const size_t n_mp = (m_len + 1u) / 2u;
                 for (size_t mp = 0; mp < n_mp; mp++) {
                     size_t rm = m0 + 2u * mp;
                     size_t vm = (rm + 2u <= m0 + m_len) ? 2u : 1u;
                     cix_q8_pack2(aq + rm * row_bytes, row_bytes, vm, nb, pk_stk + mp * nb);
                 }
 #ifdef _OPENMP
-#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(total_quads * 4u, K))
+#pragma omp parallel reduction(| : nonfinite) if (QUANT_CAN_OMP(total_quads * 4u, K))
 #endif
                 {
 #ifdef _OPENMP
@@ -164,7 +161,7 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
                     size_t mi = 0;
                     for (size_t q = q_beg; q < q_end; q++) {
                         while (mi + 1u < n_mats && q >= q_offs[mi + 1u]) mi++;
-                        const size_t nn  = 4u * (q - q_offs[mi]);
+                        const size_t nn = 4u * (q - q_offs[mi]);
                         const size_t ldc = N_list[mi];
                         const uint8_t *B_q8 = B_list[mi];
                         float *C = C_list[mi];
@@ -174,12 +171,12 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
                         const uint8_t *b3 = B_q8 + (nn + 3u) * row_bytes;
                         size_t m = 0;
                         for (; m + 7u < m_len; m += 8u) {
-                            cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, 8u,
-                                                 b0, b1, b2, b3, nb, &C[(m0 + m) * ldc + nn], ldc);
+                            cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, 8u, b0, b1, b2, b3, nb,
+                                                 &C[(m0 + m) * ldc + nn], ldc);
                         }
                         if (m < m_len) {
-                            cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, m_len - m,
-                                                 b0, b1, b2, b3, nb, &C[(m0 + m) * ldc + nn], ldc);
+                            cix_q8_pack_mx4_i8mm(pk_stk + (m / 2u) * nb, nb, m_len - m, b0, b1, b2, b3, nb,
+                                                 &C[(m0 + m) * ldc + nn], ldc);
                         }
                         for (size_t r = 0; r < m_len; r++) {
                             for (size_t c = 0; c < 4u; c++) {
@@ -209,7 +206,7 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
             const size_t row_bytes = nb * 34u;
             int nonfinite = 0;
 #ifdef _OPENMP
-#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(total_pairs * 2u, K))
+#pragma omp parallel reduction(| : nonfinite) if (QUANT_CAN_OMP(total_pairs * 2u, K))
 #endif
             {
 #ifdef _OPENMP
@@ -222,7 +219,7 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
                 size_t mi = 0;
                 for (size_t p = p_beg; p < p_end; p++) {
                     while (mi + 1u < n_mats && p >= p_offs[mi + 1u]) mi++;
-                    const size_t nn  = 2u * (p - p_offs[mi]);
+                    const size_t nn = 2u * (p - p_offs[mi]);
                     const size_t ldc = N_list[mi];
                     const uint8_t *b0 = B_list[mi] + (nn + 0u) * row_bytes;
                     const uint8_t *b1 = B_list[mi] + (nn + 1u) * row_bytes;
@@ -251,8 +248,8 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
                         q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
                                                  &C[(m + 0u) * ldc + nn], &C[(m + 1u) * ldc + nn], 1u);
                     } else if (M - m == 1u) {
-                        q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb,
-                                                  &C[m * ldc + nn + 0u], &C[m * ldc + nn + 1u]);
+                        q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb, &C[m * ldc + nn + 0u],
+                                                  &C[m * ldc + nn + 1u]);
                     }
                     for (size_t r = 0; r < M; r++) {
                         if (!isfinite(C[r * ldc + nn]) || !isfinite(C[r * ldc + nn + 1u])) nonfinite = 1;
@@ -266,13 +263,21 @@ static inline int cpu_try_multi_q8(const uint8_t *aq, size_t n_mats, const uint8
     return 1;
 }
 
-static inline int cpu_try_argmax_cols(const float *A, const uint8_t *B_sub, size_t M, size_t K, size_t col_beg, size_t N, float *out_vals, int *out_ids) {
-    (void) A; (void) B_sub; (void) M; (void) K; (void) col_beg; (void) N; (void) out_vals; (void) out_ids;
+static inline int cpu_try_argmax_cols(const float *A, const uint8_t *B_sub, size_t M, size_t K, size_t col_beg,
+                                      size_t N, float *out_vals, int *out_ids) {
+    (void)A;
+    (void)B_sub;
+    (void)M;
+    (void)K;
+    (void)col_beg;
+    (void)N;
+    (void)out_vals;
+    (void)out_ids;
     return 1;
 }
 
-static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, size_t N, size_t K, int *out_argmax) {
-
+static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, size_t N, size_t K,
+                                 int *out_argmax) {
 
 #ifdef __ARM_FEATURE_SVE
     if (svcntb() == 16 && (N % 2) == 0) {
@@ -291,14 +296,14 @@ static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, 
         const int max_th = 1;
 #endif
         float thr_vals[16 * 32];
-        int   thr_ids[16 * 32];
-        const size_t n_slots = (size_t) max_th * M;
+        int thr_ids[16 * 32];
+        const size_t n_slots = (size_t)max_th * M;
         float *tvals = n_slots <= 512u ? thr_vals : malloc(n_slots * sizeof(float));
-        int   *tids  = n_slots <= 512u ? thr_ids  : malloc(n_slots * sizeof(int));
+        int *tids = n_slots <= 512u ? thr_ids : malloc(n_slots * sizeof(int));
         if (!tvals || !tids) {
             if (tvals != thr_vals) free(tvals);
-            if (tids  != thr_ids)  free(tids);
-            if (aq    != stack_buf) free(aq);
+            if (tids != thr_ids) free(tids);
+            if (aq != stack_buf) free(aq);
             return -1;
         }
         for (size_t i = 0; i < n_slots; i++) {
@@ -309,7 +314,7 @@ static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, 
         const size_t pairs = N / 2;
         int any_nonfinite = 0;
 #ifdef _OPENMP
-#pragma omp parallel reduction(|:any_nonfinite) if (!omp_in_parallel() && pairs >= 256)
+#pragma omp parallel reduction(| : any_nonfinite) if (!omp_in_parallel() && pairs >= 256)
 #endif
         {
 #ifdef _OPENMP
@@ -318,10 +323,10 @@ static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, 
 #else
             int tid = 0, nth = 1;
 #endif
-            size_t p_beg = (pairs * (size_t) tid) / (size_t) nth;
-            size_t p_end = (pairs * (size_t) (tid + 1)) / (size_t) nth;
-            float *my_val = tvals + (size_t) tid * M;
-            int   *my_id  = tids  + (size_t) tid * M;
+            size_t p_beg = (pairs * (size_t)tid) / (size_t)nth;
+            size_t p_end = (pairs * (size_t)(tid + 1)) / (size_t)nth;
+            float *my_val = tvals + (size_t)tid * M;
+            int *my_id = tids + (size_t)tid * M;
 
             for (size_t p = p_beg; p < p_end; p++) {
                 size_t nn = 2 * p;
@@ -331,44 +336,77 @@ static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, 
                 size_t m = 0;
                 for (; m + 3 < M; m += 4) {
                     float c[4][2];
-                    q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                             c[0], c[1], c[2], c[3], 1);
+                    q8_0_q8_0_dot_4x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb, c[0], c[1], c[2], c[3], 1);
                     for (size_t r = 0; r < 4; r++) {
                         float v0 = c[r][0], v1 = c[r][1];
-                        if (!isfinite(v0) || !isfinite(v1)) { any_nonfinite = 1; continue; }
-                        if (v0 > my_val[m + r]) { my_val[m + r] = v0; my_id[m + r] = (int) nn; }
-                        if (v1 > my_val[m + r]) { my_val[m + r] = v1; my_id[m + r] = (int) (nn + 1); }
+                        if (!isfinite(v0) || !isfinite(v1)) {
+                            any_nonfinite = 1;
+                            continue;
+                        }
+                        if (v0 > my_val[m + r]) {
+                            my_val[m + r] = v0;
+                            my_id[m + r] = (int)nn;
+                        }
+                        if (v1 > my_val[m + r]) {
+                            my_val[m + r] = v1;
+                            my_id[m + r] = (int)(nn + 1);
+                        }
                     }
                 }
                 if (m + 3 == M) {
                     float c[3][2];
-                    q8_0_q8_0_dot_3x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                             c[0], c[1], c[2], 1);
+                    q8_0_q8_0_dot_3x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb, c[0], c[1], c[2], 1);
                     for (size_t r = 0; r < 3; r++) {
                         float v0 = c[r][0], v1 = c[r][1];
-                        if (!isfinite(v0) || !isfinite(v1)) { any_nonfinite = 1; continue; }
-                        if (v0 > my_val[m + r]) { my_val[m + r] = v0; my_id[m + r] = (int) nn; }
-                        if (v1 > my_val[m + r]) { my_val[m + r] = v1; my_id[m + r] = (int) (nn + 1); }
+                        if (!isfinite(v0) || !isfinite(v1)) {
+                            any_nonfinite = 1;
+                            continue;
+                        }
+                        if (v0 > my_val[m + r]) {
+                            my_val[m + r] = v0;
+                            my_id[m + r] = (int)nn;
+                        }
+                        if (v1 > my_val[m + r]) {
+                            my_val[m + r] = v1;
+                            my_id[m + r] = (int)(nn + 1);
+                        }
                     }
                     m += 3;
                 }
                 for (; m + 1 < M; m += 2) {
                     float c[2][2];
-                    q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb,
-                                             c[0], c[1], 1);
+                    q8_0_q8_0_dot_2x2_sve128(aq + m * row_bytes, row_bytes, b0, b1, nb, c[0], c[1], 1);
                     for (size_t r = 0; r < 2; r++) {
                         float v0 = c[r][0], v1 = c[r][1];
-                        if (!isfinite(v0) || !isfinite(v1)) { any_nonfinite = 1; continue; }
-                        if (v0 > my_val[m + r]) { my_val[m + r] = v0; my_id[m + r] = (int) nn; }
-                        if (v1 > my_val[m + r]) { my_val[m + r] = v1; my_id[m + r] = (int) (nn + 1); }
+                        if (!isfinite(v0) || !isfinite(v1)) {
+                            any_nonfinite = 1;
+                            continue;
+                        }
+                        if (v0 > my_val[m + r]) {
+                            my_val[m + r] = v0;
+                            my_id[m + r] = (int)nn;
+                        }
+                        if (v1 > my_val[m + r]) {
+                            my_val[m + r] = v1;
+                            my_id[m + r] = (int)(nn + 1);
+                        }
                     }
                 }
                 for (; m < M; m++) {
                     float v0, v1;
                     q8_0_q8_0_dot_pair_sve128(aq + m * row_bytes, b0, b1, nb, &v0, &v1);
-                    if (!isfinite(v0) || !isfinite(v1)) { any_nonfinite = 1; continue; }
-                    if (v0 > my_val[m]) { my_val[m] = v0; my_id[m] = (int) nn; }
-                    if (v1 > my_val[m]) { my_val[m] = v1; my_id[m] = (int) (nn + 1); }
+                    if (!isfinite(v0) || !isfinite(v1)) {
+                        any_nonfinite = 1;
+                        continue;
+                    }
+                    if (v0 > my_val[m]) {
+                        my_val[m] = v0;
+                        my_id[m] = (int)nn;
+                    }
+                    if (v1 > my_val[m]) {
+                        my_val[m] = v1;
+                        my_id[m] = (int)(nn + 1);
+                    }
                 }
             }
         }
@@ -378,8 +416,8 @@ static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, 
                 float best_v = -INFINITY;
                 int best_i = 0;
                 for (int t = 0; t < max_th; t++) {
-                    int id = tids[(size_t) t * M + m];
-                    float v = tvals[(size_t) t * M + m];
+                    int id = tids[(size_t)t * M + m];
+                    float v = tvals[(size_t)t * M + m];
                     if (id >= 0 && v > best_v) {
                         best_v = v;
                         best_i = id;
@@ -390,31 +428,31 @@ static inline int cpu_try_argmax(const float *A, const uint8_t *B_q8, size_t M, 
         }
 
         if (tvals != thr_vals) free(tvals);
-        if (tids  != thr_ids)  free(tids);
-        if (aq    != stack_buf) free(aq);
+        if (tids != thr_ids) free(tids);
+        if (aq != stack_buf) free(aq);
         return any_nonfinite ? -1 : 0;
     }
 #endif
     return 1;
 }
 
-static inline int cpu_try_dual_q2k(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1, float *C0, float *C1, size_t M, size_t N, size_t K) {
+static inline int cpu_try_dual_q2k(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1, float *C0,
+                                   float *C1, size_t M, size_t N, size_t K) {
 #if defined(__ARM_FEATURE_SVE)
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (qwen4_compact_hc_enabled() && M >= 2u && (N & 1u) == 0u && (K / 256u) <= 8u) {
         return cix_q2k_dual_mm_i8mm(A_q8k, B0, B1, C0, C1, M, N, K / 256u);
     }
 #endif
-    if (svcntb() == 16 && M >= 1u && M <= 4u && (N & 1u) == 0u &&
-        (!qwen4_compact_hc_enabled() || M == 1u)) {
-        const size_t nb  = K / 256u;
-        const size_t np  = N / 2u;
+    if (svcntb() == 16 && M >= 1u && M <= 4u && (N & 1u) == 0u && (!qwen4_compact_hc_enabled() || M == 1u)) {
+        const size_t nb = K / 256u;
+        const size_t np = N / 2u;
         const size_t tot = np * 2u;
-        const size_t rb  = nb * 84u;
+        const size_t rb = nb * 84u;
         const size_t rba = nb * 292u;
         int nonfinite = 0;
 #ifdef _OPENMP
-#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(N * 2u, K))
+#pragma omp parallel reduction(| : nonfinite) if (QUANT_CAN_OMP(N * 2u, K))
 #endif
         {
 #ifdef _OPENMP
@@ -436,16 +474,20 @@ static inline int cpu_try_dual_q2k(const uint8_t *A_q8k, const uint8_t *B0, cons
                     float o0[2], o1[2];
                     q2k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
                     q2k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
-                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
-                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
+                    Cm[0u * N + n + 0u] = o0[0];
+                    Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1];
+                    Cm[1u * N + n + 1u] = o1[1];
                 } else if (M == 3u) {
                     float o0[2], o1[2];
                     q2k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
                     q2k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
-                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
-                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
-                    q2k_q8k_dot_pair_sve128(b0, b1, A_q8k + 2u * rba, nb,
-                                            &Cm[2u * N + n + 0u], &Cm[2u * N + n + 1u]);
+                    Cm[0u * N + n + 0u] = o0[0];
+                    Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1];
+                    Cm[1u * N + n + 1u] = o1[1];
+                    q2k_q8k_dot_pair_sve128(b0, b1, A_q8k + 2u * rba, nb, &Cm[2u * N + n + 0u],
+                                            &Cm[2u * N + n + 1u]);
                 } else {
                     float o0[4], o1[4];
                     q2k_q8k_dot_4x1_sve128(b0, A_q8k, rba, nb, o0);
@@ -466,18 +508,18 @@ static inline int cpu_try_dual_q2k(const uint8_t *A_q8k, const uint8_t *B0, cons
     return 1;
 }
 
-static inline int cpu_try_dual_q4k(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1, float *C0, float *C1, size_t M, size_t N, size_t K) {
+static inline int cpu_try_dual_q4k(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1, float *C0,
+                                   float *C1, size_t M, size_t N, size_t K) {
 #if defined(__ARM_FEATURE_SVE)
-    if (svcntb() == 16 && M >= 1u && M <= 4u && (N & 1u) == 0u &&
-        (!qwen4_compact_hc_enabled() || M == 1u)) {
-        const size_t nb  = K / 256u;
-        const size_t np  = N / 2u;
+    if (svcntb() == 16 && M >= 1u && M <= 4u && (N & 1u) == 0u && (!qwen4_compact_hc_enabled() || M == 1u)) {
+        const size_t nb = K / 256u;
+        const size_t np = N / 2u;
         const size_t tot = np * 2u;
-        const size_t rb  = nb * 144u;
+        const size_t rb = nb * 144u;
         const size_t rba = nb * 292u;
         int nonfinite = 0;
 #ifdef _OPENMP
-#pragma omp parallel reduction(|:nonfinite) if (QUANT_CAN_OMP(N * 2u, K))
+#pragma omp parallel reduction(| : nonfinite) if (QUANT_CAN_OMP(N * 2u, K))
 #endif
         {
 #ifdef _OPENMP
@@ -499,16 +541,20 @@ static inline int cpu_try_dual_q4k(const uint8_t *A_q8k, const uint8_t *B0, cons
                     float o0[2], o1[2];
                     q4k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
                     q4k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
-                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
-                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
+                    Cm[0u * N + n + 0u] = o0[0];
+                    Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1];
+                    Cm[1u * N + n + 1u] = o1[1];
                 } else if (M == 3u) {
                     float o0[2], o1[2];
                     q4k_q8k_dot_2x1_sve128(b0, A_q8k, rba, nb, o0);
                     q4k_q8k_dot_2x1_sve128(b1, A_q8k, rba, nb, o1);
-                    Cm[0u * N + n + 0u] = o0[0]; Cm[0u * N + n + 1u] = o1[0];
-                    Cm[1u * N + n + 0u] = o0[1]; Cm[1u * N + n + 1u] = o1[1];
-                    q4k_q8k_dot_pair_sve128(b0, b1, A_q8k + 2u * rba, nb,
-                                            &Cm[2u * N + n + 0u], &Cm[2u * N + n + 1u]);
+                    Cm[0u * N + n + 0u] = o0[0];
+                    Cm[0u * N + n + 1u] = o1[0];
+                    Cm[1u * N + n + 0u] = o0[1];
+                    Cm[1u * N + n + 1u] = o1[1];
+                    q4k_q8k_dot_pair_sve128(b0, b1, A_q8k + 2u * rba, nb, &Cm[2u * N + n + 0u],
+                                            &Cm[2u * N + n + 1u]);
                 } else {
                     float o0[4], o1[4];
                     q4k_q8k_dot_4x1_sve128(b0, A_q8k, rba, nb, o0);
@@ -529,8 +575,10 @@ static inline int cpu_try_dual_q4k(const uint8_t *A_q8k, const uint8_t *B0, cons
     return 1;
 }
 
-static inline int cpu_try_q2k(const uint8_t *A_q8k, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t nb) {
-    const size_t K = nb * 256u; (void) K;
+static inline int cpu_try_q2k(const uint8_t *A_q8k, const uint8_t *B_q2k, float *C, size_t M, size_t N,
+                              size_t nb) {
+    const size_t K = nb * 256u;
+    (void)K;
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (qwen4_compact_hc_enabled() && M >= 2u && (N & 1u) == 0u && nb <= 8u) {
         return cix_q2k_mm_i8mm(A_q8k, B_q2k, C, M, N, N, nb);
@@ -546,8 +594,7 @@ static inline int cpu_try_q2k(const uint8_t *A_q8k, const uint8_t *B_q2k, float 
             const size_t n = 4u * q;
             if (q + 2u < nq) __builtin_prefetch(B_q2k + (n + 8u) * nb * 84u, 0, 0);
             q2k_q8k_dot_quad_sve128(B_q2k + (n + 0u) * nb * 84u, B_q2k + (n + 1u) * nb * 84u,
-                                    B_q2k + (n + 2u) * nb * 84u, B_q2k + (n + 3u) * nb * 84u,
-                                    A_q8k, nb, &C[n]);
+                                    B_q2k + (n + 2u) * nb * 84u, B_q2k + (n + 3u) * nb * 84u, A_q8k, nb, &C[n]);
         }
         return 0;
     }
@@ -559,8 +606,8 @@ static inline int cpu_try_q2k(const uint8_t *A_q8k, const uint8_t *B_q2k, float 
         for (size_t p = 0; p < np; p++) {
             const size_t n = 2u * p;
             if (p + 2u < np) __builtin_prefetch(B_q2k + (n + 4u) * nb * 84u, 0, 0);
-            q2k_q8k_dot_pair_sve128(B_q2k + n * nb * 84u, B_q2k + (n + 1u) * nb * 84u,
-                                    A_q8k, nb, &C[n], &C[n + 1u]);
+            q2k_q8k_dot_pair_sve128(B_q2k + n * nb * 84u, B_q2k + (n + 1u) * nb * 84u, A_q8k, nb, &C[n],
+                                    &C[n + 1u]);
         }
         return 0;
     }
@@ -568,31 +615,34 @@ static inline int cpu_try_q2k(const uint8_t *A_q8k, const uint8_t *B_q2k, float 
     return 1;
 }
 
-static inline size_t cpu_q2k_rows(const uint8_t *A_q8k, const uint8_t *brow, float *C, size_t M, size_t N, size_t nb) {
+static inline size_t cpu_q2k_rows(const uint8_t *A_q8k, const uint8_t *brow, float *C, size_t M, size_t N,
+                                  size_t nb) {
     size_t m = 0;
 #ifdef __ARM_FEATURE_SVE
-        if (svcntb() == 16) {
-            for (; m + 3 < M; m += 4) {
-                float out4[4];
-                q2k_q8k_dot_4x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out4);
-                C[(m + 0) * N] = out4[0];
-                C[(m + 1) * N] = out4[1];
-                C[(m + 2) * N] = out4[2];
-                C[(m + 3) * N] = out4[3];
-            }
-            for (; m + 1 < M; m += 2) {
-                float out2[2];
-                q2k_q8k_dot_2x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out2);
-                C[(m + 0) * N] = out2[0];
-                C[(m + 1) * N] = out2[1];
-            }
+    if (svcntb() == 16) {
+        for (; m + 3 < M; m += 4) {
+            float out4[4];
+            q2k_q8k_dot_4x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out4);
+            C[(m + 0) * N] = out4[0];
+            C[(m + 1) * N] = out4[1];
+            C[(m + 2) * N] = out4[2];
+            C[(m + 3) * N] = out4[3];
         }
+        for (; m + 1 < M; m += 2) {
+            float out2[2];
+            q2k_q8k_dot_2x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out2);
+            C[(m + 0) * N] = out2[0];
+            C[(m + 1) * N] = out2[1];
+        }
+    }
 #endif
     return m;
 }
 
-static inline int cpu_try_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices, const uint8_t *B_q2k, float *C, size_t M, size_t N, size_t nb) {
-    const size_t K = nb * 256u; (void) K;
+static inline int cpu_try_indexed(const uint8_t *A_q8k_pool, const size_t *row_indices, const uint8_t *B_q2k,
+                                  float *C, size_t M, size_t N, size_t nb) {
+    const size_t K = nb * 256u;
+    (void)K;
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (qwen4_compact_hc_enabled() && M >= 2u && (N & 1u) == 0u && nb <= 8u) {
         return cix_q2k_mm_i8mm_ex(A_q8k_pool, row_indices, B_q2k, C, M, N, N, nb);
@@ -601,40 +651,39 @@ static inline int cpu_try_indexed(const uint8_t *A_q8k_pool, const size_t *row_i
     return 1;
 }
 
-static inline size_t cpu_indexed_rows(const uint8_t *A_q8k_pool, const size_t *row_indices, const uint8_t *brow, float *C, size_t M, size_t N, size_t nb) {
+static inline size_t cpu_indexed_rows(const uint8_t *A_q8k_pool, const size_t *row_indices, const uint8_t *brow,
+                                      float *C, size_t M, size_t N, size_t nb) {
     size_t m = 0;
     const size_t row_stride = nb * 292u;
 #ifdef __ARM_FEATURE_SVE
-        if (svcntb() == 16) {
-            for (; m + 3 < M; m += 4) {
-                float out4[4];
-                q2k_q8k_dot_4ptrs_sve128(brow,
-                                         A_q8k_pool + row_indices[m + 0] * row_stride,
-                                         A_q8k_pool + row_indices[m + 1] * row_stride,
-                                         A_q8k_pool + row_indices[m + 2] * row_stride,
-                                         A_q8k_pool + row_indices[m + 3] * row_stride,
-                                         nb, out4);
-                C[(m + 0) * N] = out4[0];
-                C[(m + 1) * N] = out4[1];
-                C[(m + 2) * N] = out4[2];
-                C[(m + 3) * N] = out4[3];
-            }
-            for (; m + 1 < M; m += 2) {
-                float out2[2];
-                q2k_q8k_dot_2ptrs_sve128(brow,
-                                         A_q8k_pool + row_indices[m + 0] * row_stride,
-                                         A_q8k_pool + row_indices[m + 1] * row_stride,
-                                         nb, out2);
-                C[(m + 0) * N] = out2[0];
-                C[(m + 1) * N] = out2[1];
-            }
+    if (svcntb() == 16) {
+        for (; m + 3 < M; m += 4) {
+            float out4[4];
+            q2k_q8k_dot_4ptrs_sve128(brow, A_q8k_pool + row_indices[m + 0] * row_stride,
+                                     A_q8k_pool + row_indices[m + 1] * row_stride,
+                                     A_q8k_pool + row_indices[m + 2] * row_stride,
+                                     A_q8k_pool + row_indices[m + 3] * row_stride, nb, out4);
+            C[(m + 0) * N] = out4[0];
+            C[(m + 1) * N] = out4[1];
+            C[(m + 2) * N] = out4[2];
+            C[(m + 3) * N] = out4[3];
         }
+        for (; m + 1 < M; m += 2) {
+            float out2[2];
+            q2k_q8k_dot_2ptrs_sve128(brow, A_q8k_pool + row_indices[m + 0] * row_stride,
+                                     A_q8k_pool + row_indices[m + 1] * row_stride, nb, out2);
+            C[(m + 0) * N] = out2[0];
+            C[(m + 1) * N] = out2[1];
+        }
+    }
 #endif
     return m;
 }
 
-static inline int cpu_try_q4k(const uint8_t *A_q8k, const uint8_t *B_q4k, float *C, size_t M, size_t N, size_t nb) {
-    const size_t K = nb * 256u; (void) K;
+static inline int cpu_try_q4k(const uint8_t *A_q8k, const uint8_t *B_q4k, float *C, size_t M, size_t N,
+                              size_t nb) {
+    const size_t K = nb * 256u;
+    (void)K;
 #ifdef __ARM_FEATURE_MATMUL_INT8
     if (qwen4_compact_hc_enabled() && M >= 2u && (N & 1u) == 0u && nb <= 8u) {
         return cix_q4k_mm_i8mm(A_q8k, B_q4k, C, M, N, N, nb);
@@ -650,8 +699,7 @@ static inline int cpu_try_q4k(const uint8_t *A_q8k, const uint8_t *B_q4k, float 
             const size_t n = 4u * q;
             if (q + 2u < nq) __builtin_prefetch(B_q4k + (n + 8u) * nb * 144u, 0, 0);
             q4k_q8k_dot_quad_sve128(B_q4k + (n + 0u) * nb * 144u, B_q4k + (n + 1u) * nb * 144u,
-                                    B_q4k + (n + 2u) * nb * 144u, B_q4k + (n + 3u) * nb * 144u,
-                                    A_q8k, nb, &C[n]);
+                                    B_q4k + (n + 2u) * nb * 144u, B_q4k + (n + 3u) * nb * 144u, A_q8k, nb, &C[n]);
         }
         return 0;
     }
@@ -663,8 +711,8 @@ static inline int cpu_try_q4k(const uint8_t *A_q8k, const uint8_t *B_q4k, float 
         for (size_t p = 0; p < np; p++) {
             const size_t n = 2u * p;
             if (p + 2u < np) __builtin_prefetch(B_q4k + (n + 4u) * nb * 144u, 0, 0);
-            q4k_q8k_dot_pair_sve128(B_q4k + n * nb * 144u, B_q4k + (n + 1u) * nb * 144u,
-                                    A_q8k, nb, &C[n], &C[n + 1u]);
+            q4k_q8k_dot_pair_sve128(B_q4k + n * nb * 144u, B_q4k + (n + 1u) * nb * 144u, A_q8k, nb, &C[n],
+                                    &C[n + 1u]);
         }
         return 0;
     }
@@ -672,30 +720,32 @@ static inline int cpu_try_q4k(const uint8_t *A_q8k, const uint8_t *B_q4k, float 
     return 1;
 }
 
-static inline size_t cpu_q4k_rows(const uint8_t *A_q8k, const uint8_t *brow, float *C, size_t M, size_t N, size_t nb) {
+static inline size_t cpu_q4k_rows(const uint8_t *A_q8k, const uint8_t *brow, float *C, size_t M, size_t N,
+                                  size_t nb) {
     size_t m = 0;
 #ifdef __ARM_FEATURE_SVE
-        if (svcntb() == 16) {
-            for (; m + 3 < M; m += 4) {
-                float out4[4];
-                q4k_q8k_dot_4x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out4);
-                C[(m + 0) * N] = out4[0];
-                C[(m + 1) * N] = out4[1];
-                C[(m + 2) * N] = out4[2];
-                C[(m + 3) * N] = out4[3];
-            }
-            for (; m + 1 < M; m += 2) {
-                float out2[2];
-                q4k_q8k_dot_2x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out2);
-                C[(m + 0) * N] = out2[0];
-                C[(m + 1) * N] = out2[1];
-            }
+    if (svcntb() == 16) {
+        for (; m + 3 < M; m += 4) {
+            float out4[4];
+            q4k_q8k_dot_4x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out4);
+            C[(m + 0) * N] = out4[0];
+            C[(m + 1) * N] = out4[1];
+            C[(m + 2) * N] = out4[2];
+            C[(m + 3) * N] = out4[3];
         }
+        for (; m + 1 < M; m += 2) {
+            float out2[2];
+            q4k_q8k_dot_2x1_sve128(brow, A_q8k + m * nb * 292, nb * 292, nb, out2);
+            C[(m + 0) * N] = out2[0];
+            C[(m + 1) * N] = out2[1];
+        }
+    }
 #endif
     return m;
 }
 
-static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, float *C, size_t M, size_t N, size_t K) {
+static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, float *C, size_t M, size_t N,
+                               size_t K) {
 #ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
     if (qwen4_compact_hc_enabled() && M >= 2u && (N & 1u) == 0u && (K & 7u) == 0u) {
         int rc = cix_bf16_mm_2d(abf, B_bf16, C, M, N, K);
@@ -741,13 +791,16 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                     const float32x4_t y0f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy0), 16));
                     const float32x4_t y1f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy1), 16));
                     const float32x4_t y1f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy1), 16));
-#define BF16_PAIR_ACC(APTR, C0A, C0B, C1A, C1B) do { \
-                        const uint16x8_t vx = vld1q_u16((APTR) + k); \
-                        const float32x4_t xf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16)); \
-                        const float32x4_t xf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16)); \
-                        C0A = vfmaq_f32(C0A, xf0, y0f0); C0B = vfmaq_f32(C0B, xf1, y0f1); \
-                        C1A = vfmaq_f32(C1A, xf0, y1f0); C1B = vfmaq_f32(C1B, xf1, y1f1); \
-                    } while (0)
+#define BF16_PAIR_ACC(APTR, C0A, C0B, C1A, C1B)                                                                   \
+    do {                                                                                                          \
+        const uint16x8_t vx = vld1q_u16((APTR) + k);                                                              \
+        const float32x4_t xf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16));                         \
+        const float32x4_t xf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16));                        \
+        C0A = vfmaq_f32(C0A, xf0, y0f0);                                                                          \
+        C0B = vfmaq_f32(C0B, xf1, y0f1);                                                                          \
+        C1A = vfmaq_f32(C1A, xf0, y1f0);                                                                          \
+        C1B = vfmaq_f32(C1B, xf1, y1f1);                                                                          \
+    } while (0)
                     BF16_PAIR_ACC(a0, c00a, c00b, c01a, c01b);
                     BF16_PAIR_ACC(a1, c10a, c10b, c11a, c11b);
                     BF16_PAIR_ACC(a2, c20a, c20b, c21a, c21b);
@@ -762,15 +815,23 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                     float y0 = bf16_to_f32_fast(b0[k]), y1 = bf16_to_f32_fast(b1[k]);
                     float x0 = bf16_to_f32_fast(a0[k]), x1 = bf16_to_f32_fast(a1[k]);
                     float x2 = bf16_to_f32_fast(a2[k]), x3 = bf16_to_f32_fast(a3[k]);
-                    s00 += x0 * y0; s01 += x0 * y1;
-                    s10 += x1 * y0; s11 += x1 * y1;
-                    s20 += x2 * y0; s21 += x2 * y1;
-                    s30 += x3 * y0; s31 += x3 * y1;
+                    s00 += x0 * y0;
+                    s01 += x0 * y1;
+                    s10 += x1 * y0;
+                    s11 += x1 * y1;
+                    s20 += x2 * y0;
+                    s21 += x2 * y1;
+                    s30 += x3 * y0;
+                    s31 += x3 * y1;
                 }
-                C[(m + 0u) * N + n] = s00; C[(m + 0u) * N + n + 1u] = s01;
-                C[(m + 1u) * N + n] = s10; C[(m + 1u) * N + n + 1u] = s11;
-                C[(m + 2u) * N + n] = s20; C[(m + 2u) * N + n + 1u] = s21;
-                C[(m + 3u) * N + n] = s30; C[(m + 3u) * N + n + 1u] = s31;
+                C[(m + 0u) * N + n] = s00;
+                C[(m + 0u) * N + n + 1u] = s01;
+                C[(m + 1u) * N + n] = s10;
+                C[(m + 1u) * N + n + 1u] = s11;
+                C[(m + 2u) * N + n] = s20;
+                C[(m + 2u) * N + n + 1u] = s21;
+                C[(m + 3u) * N + n] = s30;
+                C[(m + 3u) * N + n + 1u] = s31;
             }
             if (m + 3u == m_end) {
                 const uint16_t *a0 = abf + (m + 0u) * K;
@@ -799,12 +860,18 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                     const float32x4_t x1f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx1), 16));
                     const float32x4_t x2f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx2), 16));
                     const float32x4_t x2f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx2), 16));
-                    c00a = vfmaq_f32(c00a, x0f0, y0f0); c00b = vfmaq_f32(c00b, x0f1, y0f1);
-                    c01a = vfmaq_f32(c01a, x0f0, y1f0); c01b = vfmaq_f32(c01b, x0f1, y1f1);
-                    c10a = vfmaq_f32(c10a, x1f0, y0f0); c10b = vfmaq_f32(c10b, x1f1, y0f1);
-                    c11a = vfmaq_f32(c11a, x1f0, y1f0); c11b = vfmaq_f32(c11b, x1f1, y1f1);
-                    c20a = vfmaq_f32(c20a, x2f0, y0f0); c20b = vfmaq_f32(c20b, x2f1, y0f1);
-                    c21a = vfmaq_f32(c21a, x2f0, y1f0); c21b = vfmaq_f32(c21b, x2f1, y1f1);
+                    c00a = vfmaq_f32(c00a, x0f0, y0f0);
+                    c00b = vfmaq_f32(c00b, x0f1, y0f1);
+                    c01a = vfmaq_f32(c01a, x0f0, y1f0);
+                    c01b = vfmaq_f32(c01b, x0f1, y1f1);
+                    c10a = vfmaq_f32(c10a, x1f0, y0f0);
+                    c10b = vfmaq_f32(c10b, x1f1, y0f1);
+                    c11a = vfmaq_f32(c11a, x1f0, y1f0);
+                    c11b = vfmaq_f32(c11b, x1f1, y1f1);
+                    c20a = vfmaq_f32(c20a, x2f0, y0f0);
+                    c20b = vfmaq_f32(c20b, x2f1, y0f1);
+                    c21a = vfmaq_f32(c21a, x2f0, y1f0);
+                    c21b = vfmaq_f32(c21b, x2f1, y1f1);
                 }
                 float s00 = vaddvq_f32(vaddq_f32(c00a, c00b)), s01 = vaddvq_f32(vaddq_f32(c01a, c01b));
                 float s10 = vaddvq_f32(vaddq_f32(c10a, c10b)), s11 = vaddvq_f32(vaddq_f32(c11a, c11b));
@@ -812,13 +879,19 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                 for (; k < K; k++) {
                     float y0 = bf16_to_f32_fast(b0[k]), y1 = bf16_to_f32_fast(b1[k]);
                     float x0 = bf16_to_f32_fast(a0[k]), x1 = bf16_to_f32_fast(a1[k]), x2 = bf16_to_f32_fast(a2[k]);
-                    s00 += x0 * y0; s01 += x0 * y1;
-                    s10 += x1 * y0; s11 += x1 * y1;
-                    s20 += x2 * y0; s21 += x2 * y1;
+                    s00 += x0 * y0;
+                    s01 += x0 * y1;
+                    s10 += x1 * y0;
+                    s11 += x1 * y1;
+                    s20 += x2 * y0;
+                    s21 += x2 * y1;
                 }
-                C[(m + 0u) * N + n] = s00; C[(m + 0u) * N + n + 1u] = s01;
-                C[(m + 1u) * N + n] = s10; C[(m + 1u) * N + n + 1u] = s11;
-                C[(m + 2u) * N + n] = s20; C[(m + 2u) * N + n + 1u] = s21;
+                C[(m + 0u) * N + n] = s00;
+                C[(m + 0u) * N + n + 1u] = s01;
+                C[(m + 1u) * N + n] = s10;
+                C[(m + 1u) * N + n + 1u] = s11;
+                C[(m + 2u) * N + n] = s20;
+                C[(m + 2u) * N + n + 1u] = s21;
                 m += 3u;
             }
             for (; m + 1u < m_end; m += 2u) {
@@ -842,21 +915,29 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                     const float32x4_t x0f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx0), 16));
                     const float32x4_t x1f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx1), 16));
                     const float32x4_t x1f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx1), 16));
-                    c00a = vfmaq_f32(c00a, x0f0, y0f0); c00b = vfmaq_f32(c00b, x0f1, y0f1);
-                    c01a = vfmaq_f32(c01a, x0f0, y1f0); c01b = vfmaq_f32(c01b, x0f1, y1f1);
-                    c10a = vfmaq_f32(c10a, x1f0, y0f0); c10b = vfmaq_f32(c10b, x1f1, y0f1);
-                    c11a = vfmaq_f32(c11a, x1f0, y1f0); c11b = vfmaq_f32(c11b, x1f1, y1f1);
+                    c00a = vfmaq_f32(c00a, x0f0, y0f0);
+                    c00b = vfmaq_f32(c00b, x0f1, y0f1);
+                    c01a = vfmaq_f32(c01a, x0f0, y1f0);
+                    c01b = vfmaq_f32(c01b, x0f1, y1f1);
+                    c10a = vfmaq_f32(c10a, x1f0, y0f0);
+                    c10b = vfmaq_f32(c10b, x1f1, y0f1);
+                    c11a = vfmaq_f32(c11a, x1f0, y1f0);
+                    c11b = vfmaq_f32(c11b, x1f1, y1f1);
                 }
                 float s00 = vaddvq_f32(vaddq_f32(c00a, c00b)), s01 = vaddvq_f32(vaddq_f32(c01a, c01b));
                 float s10 = vaddvq_f32(vaddq_f32(c10a, c10b)), s11 = vaddvq_f32(vaddq_f32(c11a, c11b));
                 for (; k < K; k++) {
                     float y0 = bf16_to_f32_fast(b0[k]), y1 = bf16_to_f32_fast(b1[k]);
                     float x0 = bf16_to_f32_fast(a0[k]), x1 = bf16_to_f32_fast(a1[k]);
-                    s00 += x0 * y0; s01 += x0 * y1;
-                    s10 += x1 * y0; s11 += x1 * y1;
+                    s00 += x0 * y0;
+                    s01 += x0 * y1;
+                    s10 += x1 * y0;
+                    s11 += x1 * y1;
                 }
-                C[(m + 0u) * N + n] = s00; C[(m + 0u) * N + n + 1u] = s01;
-                C[(m + 1u) * N + n] = s10; C[(m + 1u) * N + n + 1u] = s11;
+                C[(m + 0u) * N + n] = s00;
+                C[(m + 0u) * N + n + 1u] = s01;
+                C[(m + 1u) * N + n] = s10;
+                C[(m + 1u) * N + n + 1u] = s11;
             }
             for (; m < m_end; m++) {
                 const uint16_t *arow = abf + m * K;
@@ -864,17 +945,19 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                 float32x4_t c1a = vdupq_n_f32(0.0f), c1b = vdupq_n_f32(0.0f);
                 size_t k = 0;
                 for (; k + 8u <= K; k += 8u) {
-                    const uint16x8_t vx  = vld1q_u16(arow + k);
+                    const uint16x8_t vx = vld1q_u16(arow + k);
                     const uint16x8_t vy0 = vld1q_u16(b0 + k);
                     const uint16x8_t vy1 = vld1q_u16(b1 + k);
-                    const float32x4_t xf0  = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16));
-                    const float32x4_t xf1  = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16));
+                    const float32x4_t xf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16));
+                    const float32x4_t xf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16));
                     const float32x4_t y0f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy0), 16));
                     const float32x4_t y0f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy0), 16));
                     const float32x4_t y1f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy1), 16));
                     const float32x4_t y1f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy1), 16));
-                    c0a = vfmaq_f32(c0a, xf0, y0f0); c0b = vfmaq_f32(c0b, xf1, y0f1);
-                    c1a = vfmaq_f32(c1a, xf0, y1f0); c1b = vfmaq_f32(c1b, xf1, y1f1);
+                    c0a = vfmaq_f32(c0a, xf0, y0f0);
+                    c0b = vfmaq_f32(c0b, xf1, y0f1);
+                    c1a = vfmaq_f32(c1a, xf0, y1f0);
+                    c1b = vfmaq_f32(c1b, xf1, y1f1);
                 }
                 float s0 = vaddvq_f32(vaddq_f32(c0a, c0b));
                 float s1 = vaddvq_f32(vaddq_f32(c1a, c1b));
@@ -883,7 +966,7 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                     s0 += xv * bf16_to_f32_fast(b0[k]);
                     s1 += xv * bf16_to_f32_fast(b1[k]);
                 }
-                C[m * N + n]      = s0;
+                C[m * N + n] = s0;
                 C[m * N + n + 1u] = s1;
             }
         }
@@ -898,9 +981,9 @@ static inline int cpu_try_bf16(const uint16_t *abf, const uint16_t *B_bf16, floa
                     const uint16x8_t vx = vld1q_u16(arow + k);
                     const uint16x8_t vy = vld1q_u16(brow + k);
                     c1 = vfmaq_f32(c1, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vx), 16)),
-                                       vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy), 16)));
+                                   vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vy), 16)));
                     c2 = vfmaq_f32(c2, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vx), 16)),
-                                       vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy), 16)));
+                                   vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vy), 16)));
                 }
                 float sum = vaddvq_f32(vaddq_f32(c1, c2));
                 for (; k < K; k++) sum += bf16_to_f32_fast(arow[k]) * bf16_to_f32_fast(brow[k]);

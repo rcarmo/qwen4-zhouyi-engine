@@ -91,7 +91,7 @@ sequenceDiagram
 | **Dense Mixer, Shared Exp, ViT** | `Q8_0` (`8`) | `34 B` / `32` wts (`FP16 d` + `32B` `int8 qs`) | **Zhouyi `ZHOUYI_KERN_Q8F`** (`168+` resident ASID0 slots, `nrb=2..28`) + **`I8MM` `vmmlaq_s32` `8×4`** | `M=1`: SVE2 `SDOT` pair<br>`M>=2`: **`cix_q8_pack2` `I8MM` `vmmlaq_s32` (`0` hsums)** | Iris Xe `dp4a` `xe_q8_0.comp` + `1.02 TFLOP/s` `q8_pack8x8_vnni` |
 | **Hyper-Connections & `beta_alpha`** | `BF16` (`30`) $\to$ `Q8_0` | `2 B` / wt (`--compact-hc` packs HC `BF16 -> Q8_0` at load, `-169 MiB` RSS) | **`vbfmmlaq_f32` 2D single-team** (`beta_alpha`) + `I8MM` `Q8_0` (`hc_mix`) | Single-team **0-heap stack SVE2 `hc_mix`** (`-164` barriers/pass) | Single-team `bf16_mm_avx2` + fused `hc_mix` |
 | **Block-1 PLE Table** | `IQ4_NL` (`20`) / `--ple BF16` | `18 B` / `32` wts (`FP16 d` + `16B` 4b non-linear codebook indices) | `MADV_RANDOM` + async `MADV_WILLNEED` + `QD=12` gather + `4,096`-entry Engram cache | Hit (`0.2 ms`): NEON `ple_conv1d_8192` + `cix_silu_vec_neon` | Same (`QD=12` NVMe overlap + AVX2 `ple_conv1d`) |
-| **Trunk + `blk.40` MTP LM Head** | `Q8_0` (`8`) + **`output_q2h`** | `248,320 × 2,048`: `540.3 MiB` `Q8_0` + **`151.5 MiB` `q2h` (`20 B` / `64` wts)** | Skipped on intermediate chunks & `max_tokens=0` `preEncode`; evaluated on final row | **`q2h_quad_sve128` (`M=1`) / `q2h_mx4_sve128` (`M=2..8`)** $\to$ Top-`384` exact `Q8_0` rescore | `q2h_oct_vnni` / `q2h_mx4_vnni` $\to$ Top-`384` exact `Q8_0` rescore |
+| **Trunk + `blk.40` MTP LM Head** | `Q8_0` (`8`) + **`output_q2h`** | `248,320 × 2,048`: `540.3 MiB` `Q8_0` + **`151.5 MiB` `q2h` (`20 B` / `64` wts)** | Skipped on intermediate chunks & `max_tokens=0` `preEncode`; evaluated on final row | `q2h_oct_sve128` (`M=1`) / `cix_q2h_mx4_i8mm` (`M=2..8`), up to 32 exact `Q8_0` rescoring candidates per worker | `q2h_oct_vnni` / `q2h_mx4_vnni` $\to$ Top-`384` exact `Q8_0` rescore |
 
 ---
 
@@ -160,11 +160,11 @@ Evaluating all `248,320` vocabulary rows in `Q8_0` (`540.3 MiB`) on every trunk 
 ```mermaid
 flowchart LR
     H["Hidden State last_norm[M, 2048]\n(M = 1..4 Verify Rows)"] --> QA["q8_0_quant_row -> aq[M][64 x 34B]\nPrecompute per-block:\na2[m][b] = 2 * ad\nabias[m][b] = -3 * ad * sum(qs[0..31])"]
-    W2["Shared output_q2h [248,320 x 640 B] (151.5 MiB)\nPer 64 weights (20 B): FP16 d0, d1 + 16B packed 2-bit crumbs u in {0..3}\nRepresents symmetric {-3d, -1d, +1d, +3d} = (2*u - 3)*d"] --> MX4["q2h_mx4_sve128 (M>=2) / q2h_quad_sve128 (M=1)\nUnpack 4 vocab rows ONCE in registers across all M tokens\ndot(aq, (2u - 3)d) = a2*d*SDOT(aq, u) + abias*d"]
+    W2["Shared output_q2h [248,320 x 640 B] (151.5 MiB)\nPer 64 weights (20 B): FP16 d0, d1 + 16B packed 2-bit crumbs u in {0..3}\nRepresents symmetric {-3d, -1d, +1d, +3d} = (2*u - 3)*d"] --> MX4["cix_q2h_mx4_i8mm (M>=2) / q2h_oct_sve128 (M=1)\nFour vocab rows per activation pair, eight for single-row decode\ndot(aq, (2u - 3)d) = a2*d*dot(aq, u) + abias*d"]
     QA --> MX4
-    MX4 --> HEAP["Per-Thread 32-Entry Min-Heap per Row m\n(8 threads x 32 = 256..384 top candidates,\n99.85% of vocab pruned in L1!)"]
-    HEAP --> EX["In-Thread Exact Q8_0 Rescore\nq8_0_q8_0_dot_sve128 against mmap'd output.weight\n(Only 384 x 2,176 B = 816 KiB exact Q8_0 read!)"]
-    EX --> OUT["Exact Rescored Logits & Argmax\n(< 5.9 ms for M=2 across 248,320 vocab!)"]
+    MX4 --> HEAP["Per-Thread 32-Entry Min-Heap per Row m\n8 workers: up to 256 candidates; 12 workers: up to 384"]
+    HEAP --> EX["In-Thread Exact Q8_0 Rescore\nq8_0_q8_0_dot_sve128 against mmap'd output.weight\n544 KiB for 256 rows; 816 KiB for 384 rows"]
+    EX --> OUT["Rescored candidates and argmax; non-candidate logits remain coarse"]
 ```
 
 ### Summary of Measured Impact on CIX P1 (`8× Cortex-A720 + Zhouyi v3 NPU`)

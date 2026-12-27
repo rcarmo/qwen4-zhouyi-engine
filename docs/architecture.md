@@ -6,17 +6,33 @@ This document maps all C modules, GGUF v3 tensor layouts, and `qwen4exp` mathema
 
 ## 1. Source Module Map
 
-Runtime C sources are organized into portable core modules under `src/` and per-chipset backends under `src/cix/` (CIX P1 Armv9.2 SVE2 + Zhouyi v3 NPU) and `src/xe/` (Intel 4P+8E AVX-VNNI/AVX2 + Iris Xe Vulkan); CLI, server, and verification tools live under `tools/`. Build artifacts are emitted out-of-tree under `$PROJECT_TMP_ROOT`.
+Runtime graph and model code live in `src/`. Tools live in `tools/`. Build artifacts stay under `$PROJECT_TMP_ROOT`.
+
+### Backend selection
+
+Make selects one implementation of each header family by include path. A CPU target does not select an accelerator. Building a provider makes it available; it does not prove device compatibility or enable simultaneous scheduling on two accelerators.
+
+| Selection | Provider | Examples |
+|---|---|---|
+| `CPU_ISA` | `src/cpu/<isa>/cpu_*.h` plus ISA kernel objects | `arm64` (SVE2), `x86_64`, `generic` (portable fallback) |
+| `GPU_BACKEND` | `gpu_*.h` and optional GPU objects | `xe` (`ENABLE_XE=1` legacy alias), `none` (default) |
+| `NPU_BACKEND` | `npu_runtime.h`, `npu_layers.h`, `npu_moe.h` | `cix` on detected A720/SVE2, `none` otherwise |
+
+Use `bash scripts/project-env.sh make GPU_BACKEND=none NPU_BACKEND=none check-offline` for a native CPU-only build. `CPU_ISA=generic` also disables handwritten SIMD. The driver mocks still link CIX test objects; the no-NPU CLI and server do not. `check-backend-boundaries` guards core sources and checks runtime symbols. Only run full-model or hardware gates with the service stopped.
+
+To add a GPU or NPU, start with its disabled headers in `src/accel_none/`, implement only the supported operations in a dedicated provider directory and wire its objects and libraries in `Makefile`. Keep device-specific thresholds, arena layout and lifecycle there. The shared graph owns the CPU fallback and waits for submitted work before reusing host buffers. `npu_submit_input` returns the submitted row count (zero on decline); `npu_submit_moe` reports whether work is pending. GPU mixer hooks return true when output is complete, while `*_try_*` matrix hooks use zero for success and one to decline. Do not infer one contract from another.
+
+### Source map
 
 | Path | Role |
 |---|---|
 | `src/hw_caps.h` | Dynamic CPU heterogeneity (`cpu_capacity` / `cpuinfo_max_freq`, hybrid P+E auto-discovery), OpenMP affinity & `GOMP_SPINCOUNT` setup, `2 MiB` THP (`MADV_HUGEPAGE`) helpers, and physical-RAM cache budget discovery |
 | `src/cix/zhouyi.{h,c}` | `/dev/aipu` v3 driver layer (`QUERY_CAP`, `REQ_BUF`/`FREE_BUF`, `BUF_CACHE_FLUSH`/`INVALID`, ASID0 validation, 128-B TCB chain builder, cross-thread polling, quarantine & timeout pinning) |
 | `src/cix/zhouyi_tec.{h,c}` | Pure-C Zhouyi X2 VLIW 128-bit TEC machine-code assembler & 32-B DMA descriptor generator (`ZHOUYI_KERN_F16`, `ZHOUYI_KERN_Q2K`, `ZHOUYI_KERN_Q8F`) |
-| `src/cix/npu_prefill.{h,c}` | 13-task `q4m`/`q2k`/`q8f` launch planners (`4/4/4/1`), zero-copy ASID0 `720`-bundle expert arena, `256` resident dense `Q8_0` slots, L2-group burst C-unpacker, and async `pthread` NPU worker |
-| `src/cix/quant_sve.c` | Armv9.2 Cortex-A720 `SVE2`/`NEON` `4x2`/`3x2`/`2x2` `Q8_0`, `4x1`/`2x1`/`pair` `Q2_K` & `Q4_K`, and `q2h_dot_pair_sve128` kernels |
+| `src/cix/npu_prefill.{h,c}` | 13-task `q4m`/`q2k`/`q8f` launch planners (`4/4/4/1`), zero-copy ASID0 `720`-bundle expert arena, `384` dense `Q8_0` slots, L2-group burst C-unpacker, and async `pthread` NPU worker |
+| `src/cpu/arm64/quant_sve.c` | Armv9.2 Cortex-A720 `SVE2`/`NEON` `4x2`/`3x2`/`2x2` `Q8_0`, `4x1`/`2x1`/`pair` `Q2_K` & `Q4_K`, and `q2h_dot_pair_sve128` kernels |
 | `src/xe/xe_backend.{h,c}`, `src/xe/xe_{moe,q8_0}.comp` | Opt-in Iris Xe Vulkan backend (`ENABLE_XE=1`): persistent unified-RAM `HOST_CACHED` MoE & dense `Q8_0` arenas, `subgroupAdd` (`GL_KHR_shader_subgroup_arithmetic`) phase-specialised SPIR-V shaders, descriptor delta caching, and GT-L3-aware hybrid `N`-col / `M`-row cooperative execution |
-| `src/xe/quant_simd.{h,c}` | x86_64 `AVX-VNNI`/`AVX2`/`F16C` kernels (`q8_pack8x8_vnni`, `q8_pack4x8_vnni`, `q2k_mm_dual_vnni_fast`, `q4k_mm_dual_vnni_fast`, `q2h_mx4_vnni`, `4x4` `F16`, `2D` `BF16`, `exp256_ps`) |
+| `src/cpu/x86_64/quant_simd.{h,c}` | x86_64 `AVX-VNNI`/`AVX2`/`F16C` kernels (`q8_pack8x8_vnni`, `q8_pack4x8_vnni`, `q2k_mm_dual_vnni_fast`, `q4k_mm_dual_vnni_fast`, `q2h_mx4_vnni`, `4x4` `F16`, `2D` `BF16`, `exp256_ps`) |
 | `src/gguf.{h,c}` | Multi-shard GGUF v3 `MAP_SHARED` reader, `MADV_RANDOM` PLE loader, optional Btrfs `FICLONE` reflink helper, canonical GGML type table, alignment/bounds validator, and `gguf_model_set` name resolver |
 | `src/quant.{h,c}`, `src/quant_generic.c`, `src/quant_iq_tables.h` | Portable quantizers, NPU packers, polymorphic `Q2_K..Q6_K`/`IQ1..IQ4_XS` dispatch, capacity-weighted `qwen4_omp_range`, and shared `151.5 MiB` `output_q2h` 2-bit coarse + exact-`Q8_0` top-`384` rescored head |
 | `src/tokenizer.{h,c}` | Standalone GPT-2/Qwen4 BPE tokenizer (`parse_special=false` anti-injection + control-token lookup) |
