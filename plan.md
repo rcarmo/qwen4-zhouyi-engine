@@ -278,6 +278,10 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - Compact final-stream checkpoint implemented (opt-out `QWEN4_NO_HEAD_REPLAY=1`); no sampled token is reused. With service stopped and refcnt zero, matched 64-token code and prose outputs cold vs exact replay in all four target/MTP2 cells. Replay evaluated 0 prompt rows; 11.508/12.090 ms target and 6.995/7.157 ms MTP2. Code matched across modes, prose still differed between target and MTP. Service restored healthy. Evidence `$PROJECT_TMP_ROOT/i7/replay.*`.
 
+- `26764e7` pushed. Initial GPU-only synthetic `234×2048 @ 12288×2048` trial on PanVK using Xe phase 1 and native buffers: 256/512/1024 GPU columns warm ~78/108/211 ms, CPU-only ~33 ms, NRMSE 1.6e-7. First 256-column run included ~59 s pipeline preparation. Larger dispatch returned an error with no device-loss, timeout or unresolved-fence report. Do not promote Xe shader on Mali. Next: K=2048-only shader, split M into workgroups and remove cross-subgroup barriers, test full output and CPU overlap.
+
+- First 16-lane kernel reduced 512-column time to ~40 ms but reproduced nonfinite output at 2,048 columns. Replaced it with a 4×4 register tile, block-transposed weights and no subgroup barriers. Copying uncached results once before validation removed ~7 ms at 1,024 columns. A failed readback at row 233, column 1459 in the last partial page disappeared after rounding Mali scratch capacity to 64 KiB. Three synthetic sweeps passed (60 dispatches total, zero relative error vs CPU on fixture); root cause not proven. Keep Mali opt-in, fail closed on nonfinite output and test more shapes before promotion. Next: attach GPU column split only to pending NPU tail rows.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.

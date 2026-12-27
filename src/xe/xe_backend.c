@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#include <vk_profile.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #define XE_HOST_AVX2 __attribute__((target("avx2")))
@@ -150,6 +151,7 @@ static int round_aligned(size_t n, size_t alignment, size_t *rounded) {
 
 static int xe_import_host(qwen4_xe_ctx *ctx, const void *ptr, size_t nbytes,
                          const void *mapped_base, size_t mapped_bytes, xe_import *out) {
+    if (!VK_ENGINE_IMPORT_HOST || !ctx->host_props) return 1;
     uintptr_t p = (uintptr_t) ptr, mapping = (uintptr_t) mapped_base;
     uintptr_t base = p & ~(uintptr_t)(ctx->alignment - 1);
     size_t prefix = p - base, size;
@@ -299,7 +301,8 @@ static int xe_alloc_coherent(qwen4_xe_ctx *ctx, size_t bytes, VkBuffer *out_buf,
 
 static int xe_moe_scratch_ensure(qwen4_xe_ctx *ctx, size_t needed) {
     if (needed <= ctx->moe_cap) return 0;
-    if (needed > ctx->limits.maxStorageBufferRange) return 1;
+    if (VK_BATCH_TILE_ROWS && round_aligned(needed, 65536u, &needed)) return 1;
+    if (needed > ctx->limits.maxStorageBufferRange || needed > ctx->max_buffer) return 1;
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void *ptr = NULL;
@@ -350,7 +353,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
         }
     }
     free(exts);
-    if (!found) return -1;
+    if (VK_ENGINE_IMPORT_HOST && !found) return -1;
 
     /* On Raptor Lake i915, EXECBUFFER2 needs writable host pages. Require
      * explicit reflink opt-in here and check each mapping before submitting. */
@@ -366,7 +369,9 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
                  (long long)drm.renderMajor, (long long)drm.renderMinor);
         len = readlink(path, driver, sizeof(driver) - 1);
     }
-    if (len <= 0 || (size_t)len >= sizeof(driver) - 1) {
+    if (!VK_ENGINE_IMPORT_HOST) {
+        len = 0; /* No userptr imports, including for fallback paths. */
+    } else if (len <= 0 || (size_t)len >= sizeof(driver) - 1) {
         fprintf(stderr, "xe: cannot identify the render driver for read-only GGUF imports; using CPU\n");
         return -1;
     }
@@ -381,11 +386,13 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT, .pNext = &m4,
     };
-    VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host };
+    VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = VK_ENGINE_IMPORT_HOST ? (void *)&host : (void *)&m4 };
     vkGetPhysicalDeviceProperties2(ctx->physical, &p);
     ctx->limits = p.properties.limits;
     const VkSubgroupFeatureFlags req_sg = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-    if (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX ||
+    if ((VK_ENGINE_IMPORT_HOST && (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX)) ||
+        v11.subgroupSize < 8u || (VK_BATCH_TILE_ROWS && v11.subgroupSize != 16u) ||
         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
         ctx->limits.maxComputeSharedMemorySize < (4u * 4u * 4u + 32u) * sizeof(float) ||
         !(v11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
@@ -394,6 +401,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     ctx->alignment = host.minImportedHostPointerAlignment > page ? host.minImportedHostPointerAlignment : page;
     ctx->max_buffer = m4.maxBufferSize;
     vkGetPhysicalDeviceMemoryProperties(ctx->physical, &ctx->memory_props);
+    if (!VK_ENGINE_IMPORT_HOST) return 0;
     VkPhysicalDeviceExternalBufferInfo info = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, .handleType = XE_HOST_HANDLE,
@@ -439,7 +447,7 @@ static qwen4_xe_ctx *xe_create(void) {
     for (uint32_t i = 0; i < ndev; i++) {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(devices[i], &props);
-        if (props.vendorID == 0x8086 && props.deviceID == 0xa7a0 && props.apiVersion >= VK_API_VERSION_1_3) { ctx->physical = devices[i]; break; }
+        if (props.vendorID == VK_ENGINE_VENDOR && props.deviceID == VK_ENGINE_DEVICE && props.apiVersion >= VK_API_VERSION_1_3) { ctx->physical = devices[i]; break; }
     }
     free(devices);
     long page = sysconf(_SC_PAGESIZE);
@@ -477,12 +485,12 @@ static qwen4_xe_ctx *xe_create(void) {
     f16i8.shaderFloat16 = VK_FALSE;
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                .pNext = &enabled, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-                               .enabledExtensionCount = sizeof(exts)/sizeof(exts[0]), .ppEnabledExtensionNames = exts };
+                               .enabledExtensionCount = VK_ENGINE_IMPORT_HOST ? 1u : 0u, .ppEnabledExtensionNames = exts };
     if (vkCreateDevice(ctx->physical, &dci, NULL, &ctx->device) != VK_SUCCESS) goto fail;
     vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->queue);
     ctx->host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)
         vkGetDeviceProcAddr(ctx->device, "vkGetMemoryHostPointerPropertiesEXT");
-    if (!ctx->host_props) goto fail;
+    if (VK_ENGINE_IMPORT_HOST && !ctx->host_props) goto fail;
 
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -499,7 +507,8 @@ static qwen4_xe_ctx *xe_create(void) {
                                         .pushConstantRangeCount=1, .pPushConstantRanges=&pcr };
     if (vkCreatePipelineLayout(ctx->device, &plci, NULL, &ctx->pipeline_layout) != VK_SUCCESS) goto fail;
 
-    if (xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv), &ctx->pipeline, NULL) != VK_SUCCESS) goto fail;
+    if (VK_ENGINE_IMPORT_HOST &&
+        xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv), &ctx->pipeline, NULL) != VK_SUCCESS) goto fail;
 
     VkDescriptorPoolSize psz = { .type=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount=8 };
     VkDescriptorPoolCreateInfo dpci = { .sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1088,7 +1097,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     const size_t w_row_bytes = npairs * 68u;
     if (n > SIZE_MAX / w_row_bytes || m > SIZE_MAX / (npairs * 72u) || m > SIZE_MAX / (n * sizeof(float)))
         return 1;
-    const size_t w_bytes = n * w_row_bytes;
+    const size_t w_bytes = n * npairs * VK_BATCH_WEIGHT_PAIR_BYTES;
     const size_t a_bytes = m * npairs * 72u;
     const size_t c_bytes = m * n * sizeof(float);
 
@@ -1106,8 +1115,12 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
                             : (npairs <  32u) ? 4u
                             : (npairs >  64u && npairs <= 96u) ? 5u
                             : 3u;
-    const uint32_t wg_x = (q8_phase == 2u || q8_phase == 5u) ? (uint32_t)(n / 2u) : (uint32_t)(n / 4u);
-    const uint32_t wg_y = (q8_phase != 3u) ? 1u : (uint32_t)((m + 31u) / 32u);
+    const uint32_t wg_x = (q8_phase == 2u || q8_phase == 5u) ? (uint32_t)(n / 2u)
+                       : (uint32_t)((n + VK_BATCH_TILE_COLS - 1u) / VK_BATCH_TILE_COLS);
+    const uint32_t tile_rows = VK_BATCH_TILE_ROWS;
+    if (tile_rows && k != 2048u) goto unlock;
+    const uint32_t wg_y = tile_rows ? (uint32_t)((m + tile_rows - 1) / tile_rows)
+                                   : (q8_phase != 3u) ? 1u : (uint32_t)((m + 31u) / 32u);
     if (wg_x > ctx->limits.maxComputeWorkGroupCount[0] ||
         wg_y > ctx->limits.maxComputeWorkGroupCount[1] ||
         n > 65535u || npairs > 65535u ||
@@ -1133,8 +1146,8 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(q8_phase) };
         VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
                                       .dataSize = sizeof(q8_phase), .pData = &q8_phase };
-        status = xe_pipeline(ctx, qwen4_xe_q8_0_spv, sizeof(qwen4_xe_q8_0_spv),
-                             &ctx->q8_batch_pipeline[pipe_idx], &spec);
+        status = xe_pipeline(ctx, VK_BATCH_SHADER, sizeof(VK_BATCH_SHADER),
+                             &ctx->q8_batch_pipeline[pipe_idx], tile_rows ? NULL : &spec);
         if (status != VK_SUCCESS) goto done;
     }
 
@@ -1238,6 +1251,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     int work_rc = 0;
     status = xe_submit_work(ctx, map ? &map : NULL, map ? 1u : 0u, &si, ctx->fence, work, arg, &work_rc);
     if (ctx->unresolved) goto unlock;
+    if (work_rc) fprintf(stderr, "Vulkan Q8 CPU tail failed: %d\n", work_rc);
     if (status != VK_SUCCESS || work_rc != 0) goto done;
 
     const float *res = (const float *)((const uint8_t *) ctx->moe_host + a_aln);
@@ -1268,13 +1282,23 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
 #if defined(__x86_64__)
             if (copy_avx2) { bad |= xe_copy_check_row_avx2(c + r * ldc, sr, n); continue; }
 #endif
+            /* PanVK coherent memory is uncached. Burst copy once and validate
+             * the cacheable destination rather than reading each float twice. */
+            float *dst = c + r * ldc;
+            memcpy(dst, sr, n * sizeof(float));
             for (size_t j = 0; j < n; j++) {
-                if (!isfinite(sr[j])) { bad = 1; break; }
+                if (!isfinite(dst[j])) { bad = 1; break; }
             }
-            if (!bad) memcpy(c + r * ldc, sr, n * sizeof(float));
         }
     }
-    if (bad) goto done;
+    if (bad) {
+        fprintf(stderr, "Vulkan Q8 nonfinite result: %zu x %zu\n", m, n);
+        if (!is_argmax) for (size_t i = 0; i < m*n; ++i) if (!isfinite(c[(i/n)*ldc+i%n])) {
+            fprintf(stderr, "first bad row=%zu column=%zu offset=%zu\n", i/n, i%n, a_aln + i*4);
+            break;
+        }
+        goto done;
+    }
     g_q8b_successes++;
     rc = 0;
 

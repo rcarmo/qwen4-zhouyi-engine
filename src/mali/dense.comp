@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+// No workgroup barriers or subgroup reductions. One invocation owns four
+// adjacent outputs on four rows. Each packed quartet is dot-multiplied in
+// signed int8; apply the FP32 product of the two scales once per Q8 block.
+layout(local_size_x=16,local_size_y=4) in;
+layout(std430,binding=3) readonly buffer A { uint ax[]; };
+layout(std430,binding=4) readonly buffer W { uvec4 bw[]; };
+layout(std430,binding=5) writeonly buffer C { vec4 outv[]; };
+layout(push_constant) uniform Params { uint rows; uint blocks; } pc;
+
+void main() {
+    uint cols = (pc.blocks & 65535u) / 4u;
+    uint row = gl_GlobalInvocationID.y * 4u;
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= cols || row >= pc.rows) return;
+    vec4 sums[4];
+    [[unroll]] for (int r=0; r<4; ++r) sums[r]=vec4(0);
+    for (uint block=0u; block<64u; ++block) {
+        uint wi = block*9u*cols+col;
+        uint ai = (block/2u)*18u;
+        vec4 wd = uintBitsToFloat(bw[wi]);
+        ivec4 dotv[4];
+        [[unroll]] for (int r=0;r<4;r++) dotv[r]=ivec4(0);
+        [[unroll]] for (uint j=0u; j<8u; ++j) {
+            ivec4 w = ivec4(bw[wi+(j+1u)*cols]);
+            [[unroll]] for (uint r=0u;r<4u;++r) {
+                uint offset=min(row+r,pc.rows-1u)*576u + ai;
+                int a=int(ax[offset+2u+8u*(block%2u)+j]);
+                [[unroll]] for (int c=0;c<4;c++) dotv[r][c]+=dotPacked4x8EXT(w[c],a);
+            }
+        }
+        [[unroll]] for (uint r=0u;r<4u;++r) {
+            uint offset=min(row+r,pc.rows-1u)*576u + ai;
+            sums[r]+=uintBitsToFloat(ax[offset+(block%2u)])*wd*vec4(dotv[r]);
+        }
+    }
+    [[unroll]] for (uint r=0u;r<4u;++r) {
+        if (row+r<pc.rows) outv[(row+r)*cols+col]=sums[r];
+    }
+}
