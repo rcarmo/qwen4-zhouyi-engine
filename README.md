@@ -11,13 +11,15 @@ A standalone, zero-dependency pure-C inference engine, multimodal vision encoder
 - **CIX P1 (`src/cix/`, `aarch64`):** 8× Armv9.2 Cortex-A720 `SVE2` + Arm China **Zhouyi v3 NPU** (`/dev/aipu`, native 2-bit `Q2_K`, 4-bit `Q4_K`, and resident `Q8_0` VLIW TEC kernels).
 - **Intel Raptor Lake / Sigma (`src/xe/`, `x86_64`):** 12-core `4P + 8E` `AVX-VNNI`/`AVX2`/`F16C` + **Intel Iris Xe** (`ENABLE_XE=1`, persistent unified-RAM `HOST_CACHED` Vulkan `subgroupAdd` compute arenas).
 
-No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, and the target accelerator (`/dev/aipu` ioctls on CIX P1 or `libvulkan.so.1` under `ENABLE_XE=1` on Intel Xe).
+No `llama.cpp`, `ggml`, Python, or external ML frameworks are linked at runtime — only `libc`, `libm`, `pthread`, `libgomp`, `MAP_SHARED` GGUF v3 `mmap`s, and the selected accelerators (`/dev/aipu` ioctls for `NPU_BACKEND=cix` and `libvulkan.so.1` for `GPU_BACKEND=xe` or `mali`).
 
 <br clear="right" />
 
 ---
 
 ## Post-Load Throughput
+
+These are historical baseline comparisons. For the current development build, see the [I8 measurements](docs/mali-vulkan.md#i8-development-configuration-and-measurements).
 
 ### 1. CIX P1 (`8× Cortex-A720 SVE2 + Zhouyi v3 NPU`, `ggml-org` `Q2_K` + `Q8_0` `MTP2`)
 
@@ -93,6 +95,8 @@ XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user status qwen4-zhouyi-engine
 ---
 
 ## Documentation
+
+- [CIX development handoff](docs/handoff-cix.md): live build, rollback, verified 8K/32K benchmark inputs and next work.
 
 - **[Prefill & Quantization Pipelines (Mermaid Diagrams)](docs/prefill-and-quantization-pipelines.md)** — End-to-end hybrid `qwen4exp` prefill graph, cooperative NPU/Xe + CPU scheduling, and `Q2_K`/`Q4_K`/`Q8_0`/`I8MM`/`output_q2h` pipelines.
 - **[Architecture & Math Spec](docs/architecture.md)** — Per-chipset module map (`src/`, `src/cix/`, `src/xe/`), 3-shard GGUF layout, `output_q2h` head, and `qwen4exp` equations.
