@@ -1,6 +1,8 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+static inline uint64_t gpu_gdn_jobs(void) { return 0; }
+static inline uint64_t gpu_sparse_jobs(void) { return 0; }
 
 static inline int gpu_default_enabled(void) {
     return 0;

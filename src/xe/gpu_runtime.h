@@ -1,5 +1,7 @@
 #pragma once
 #include "xe_backend.h"
+static inline uint64_t gpu_gdn_jobs(void) { return 0; }
+static inline uint64_t gpu_sparse_jobs(void) { return 0; }
 #include <stdlib.h>
 #include <string.h>
 

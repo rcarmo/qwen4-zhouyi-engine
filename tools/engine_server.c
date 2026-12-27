@@ -3319,6 +3319,7 @@ static void handle_health(server_ctx *srv, int client_fd) {
                 ",\"webui\":%s,\"mtp_ready\":%s,\"ngram_enabled\":%s,\"ngram_rank\":%s,"
                 "\"ngram_adaptive\":%s,\"npu_prefill\":%s,\"npu_dense_jobs\":%" PRIu64 ","
                 "\"npu_moe_jobs\":%" PRIu64 ",\"npu_routed_rows\":%" PRIu64 ","
+                "\"gpu_gdn_jobs\":%" PRIu64 ",\"gpu_sparse_jobs\":%" PRIu64 ","
                 "\"cached_tokens\":%zu,\"engram_hits\":%" PRIu64 ",\"engram_misses\":%" PRIu64 "}",
                 srv->webui_enabled ? "true" : "false",
                 (srv->enable_mtp && srv->mtp_ready) ? "true" : "false",
@@ -3326,7 +3327,7 @@ static void handle_health(server_ctx *srv, int client_fd) {
                 srv->ngram_cfg.rank ? "true" : "false",
                 srv->ngram_cfg.adaptive ? "true" : "false",
                 srv->npu_ready ? "true" : "false",
-                m.dense_jobs, m.moe_jobs, m.routed_rows,
+                m.dense_jobs, m.moe_jobs, m.routed_rows, gpu_gdn_jobs(), gpu_sparse_jobs(),
                 m.cached, m.engram_hits, m.engram_misses);
     if (b.data) send_json_response(client_fd, 200, "OK", b.data, b.len);
     jbuf_free(&b);

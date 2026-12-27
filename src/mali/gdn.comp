@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 // One 16-lane subgroup, two independent state rows, 16 FP32 values per lane.
 layout(local_size_x=16) in;
@@ -8,7 +9,7 @@ layout(std430,binding=1) readonly buffer Gates { float g[]; };
 layout(std430,binding=2) readonly buffer Betas { float beta[]; };
 layout(std430,binding=3) readonly buffer Initial { vec4 initial[]; };
 layout(std430,binding=4) writeonly buffer Result { float result[]; };
-layout(push_constant) uniform Params { uint rows; uint reserved; } pc;
+layout(push_constant) uniform Params { uint rows; uint width; } pc;
 
 float sum8(float s) {
     s += subgroupShuffleXor(s,4u);
@@ -20,13 +21,13 @@ void main() {
     uint row = gl_WorkGroupID.x*2u + gl_SubgroupInvocationID/8u;
     uint h = row/128u;
     vec4 state[4];
-    for (uint i=0; i<4; ++i) state[i]=initial[row*32u+i*8u+lane];
+    [[unroll]] for (uint i=0; i<4; ++i) state[i]=initial[row*32u+i*8u+lane];
     for (uint t=0; t<pc.rows; ++t) {
         uint a=t*32u+h;
         uint q=t*2048u+(h%16u)*32u+lane;
         vec4 k[4];
         float proj=0.0;
-        for (uint i=0; i<4; ++i) {
+        [[unroll]] for (uint i=0; i<4; ++i) {
             k[i]=x[q+512u+i*8u];
             state[i]*=g[a];
             proj+=dot(state[i],k[i]);
@@ -34,13 +35,13 @@ void main() {
         float v=x[t*2048u+1024u+row/4u][row%4u];
         float delta=(v-sum8(proj))*beta[a];
         float attention=0.0;
-        for (uint i=0; i<4; ++i) {
+        [[unroll]] for (uint i=0; i<4; ++i) {
             state[i]=fma(vec4(delta),k[i],state[i]);
             attention+=dot(state[i],x[q+i*8u]);
         }
         float value=sum8(attention)*inversesqrt(128.0);
-        if(lane==0u) result[t*4096u+row]=value;
+        if(lane==0u) result[t*pc.width+row]=value;
     }
-    for (uint i=0; i<4; ++i) for (uint j=0; j<4; ++j)
-        result[pc.rows*4096u+row*128u+(i*8u+lane)*4u+j]=state[i][j];
+    [[unroll]] for (uint i=0; i<4; ++i) for (uint j=0; j<4; ++j)
+        result[pc.rows*pc.width+row*128u+(i*8u+lane)*4u+j]=state[i][j];
 }

@@ -61,7 +61,9 @@ static int check_gdn(void) {
 }
 
 static int check_sparse(int pos) {
-    enum { rows=97, split=48 };
+    enum { rows=97 };
+    int split = gpu_sparse_rows(pos, rows);
+    REQUIRE(split > 0 && split <= rows);
     attention_ctx ctx={.indexer_kpool=4,.indexer_top_k=2048,.indexer_dim=128,.indexer_heads=4};
     int cells=pos+rows;
     qwen4_attention_state *st=qwen4_attention_state_create(cells);
@@ -74,7 +76,7 @@ static int check_sparse(int pos) {
     for(int i=0;i<rows*512;i++) ctx.scratch_iq[i]=i<512 ? 0 : sample();
     for(int i=0;i<rows*8192;i++) ctx.scratch_qfull[i]=sample()*2;
     static float ref[rows*4096];
-    static int selection[split][2052];
+    static int selection[rows][2052];
     double start=omp_get_wtime();
     REQUIRE(!attention_cpu_range(&ctx,st,pos,rows,0,0));
     printf("QSA pos=%d rows=%d CPU %.3f ms\n",pos,rows,1000*(omp_get_wtime()-start));
@@ -95,6 +97,11 @@ static int check_sparse(int pos) {
         printf("QSA pos=%d split=%d pass=%d %.3f ms\n",pos,split,pass,1000*(omp_get_wtime()-start));
         REQUIRE(!compare(ctx.scratch_attnflat,ref,rows*4096,"sparse"));
     }
+    uint64_t before = qwen4_vk_mix_count(VK_MIX_SPARSE);
+    memset(ctx.scratch_attnflat,0xff,sizeof(ref));
+    REQUIRE(!attention_mix(&ctx, st, pos, rows, 0));
+    REQUIRE(qwen4_vk_mix_count(VK_MIX_SPARSE) == before + 1);
+    REQUIRE(!compare(ctx.scratch_attnflat,ref,rows*4096,"integrated sparse"));
     attention_cleanup(&ctx);
     qwen4_attention_state_free(st);
     return 0;
@@ -105,9 +112,12 @@ int main(int argc, char **argv) {
     qwen4_setup_omp_topology(argv,"300000");
     setenv("QWEN4_COMPACT_HC","1",1);
     qwen4_refresh_compact_hc();
+    setenv("QWEN4_MALI_QSA","1",1);
     REQUIRE(!qwen4_xe_enable());
     REQUIRE(!check_gdn());
     REQUIRE(!check_sparse(8192));
+    REQUIRE(gpu_sparse_rows(2044, 8) == 1);
+    REQUIRE(gpu_sparse_rows(2043, 8) == 0);
     REQUIRE(!check_sparse(32768));
     puts("PASS: Mali GDN and 8K/32K sparse attention");
     return 0;
