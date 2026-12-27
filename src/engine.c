@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "engine.h"
+#include "npu_prefill.h"
 #include "hw_caps.h"
 #include "quant.h"
 #include "quant_simd.h"
@@ -649,7 +650,7 @@ void forward_pass_cleanup(forward_pass_ctx *ctx) {
     free(ctx->moe_assign_tok);
     free(ctx->moe_assign_slot);
     free(ctx->moe_all_exp_out);
-    free(ctx->moe_npu_tiles);
+    free(ctx->moe_accel_tiles);
     memset(ctx, 0, sizeof(*ctx));
 }
 
@@ -702,9 +703,9 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     size_t       *at  = realloc(ctx->moe_assign_tok,  total_assign * sizeof(size_t));
     int          *as  = realloc(ctx->moe_assign_slot, total_assign * sizeof(int));
     float        *aeo = realloc(ctx->moe_all_exp_out, total_assign * QWEN4_N_EMBD * sizeof(float));
-    npu_moe_tile *ntl = max_tiles > ctx->moe_tiles_cap
-                        ? realloc(ctx->moe_npu_tiles, max_tiles * sizeof(npu_moe_tile))
-                        : ctx->moe_npu_tiles;
+    const size_t tile_bytes = max_tiles * sizeof(npu_moe_tile);
+    void *ntl = tile_bytes > ctx->moe_accel_bytes
+              ? realloc(ctx->moe_accel_tiles, tile_bytes) : ctx->moe_accel_tiles;
 
     if (sc)  ctx->moe_scores      = sc;
     if (sid) ctx->moe_sel_ids     = sid;
@@ -718,8 +719,8 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     if (as)  ctx->moe_assign_slot = as;
     if (aeo) ctx->moe_all_exp_out = aeo;
     if (ntl) {
-        ctx->moe_npu_tiles = ntl;
-        if (max_tiles > ctx->moe_tiles_cap) ctx->moe_tiles_cap = max_tiles;
+        ctx->moe_accel_tiles = ntl;
+        if (tile_bytes > ctx->moe_accel_bytes) ctx->moe_accel_bytes = tile_bytes;
     }
     if (!sc || !sid || !sw || !sho || !npa || !aq || !aa || !acq || !at || !as || !aeo || !ntl) {
         return -1;
@@ -1842,7 +1843,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             long v = strtol(emr, NULL, 10);
             if (v >= 4 && v <= 24) moe_min_rows = (size_t) v;
         }
-        size_t max_npu_tiles = 288u;
+        size_t max_npu_tiles = 192u;
         const char *emt = getenv("QWEN4_NPU_MAX_TILES");
         if (emt && *emt) {
             long v = strtol(emt, NULL, 10);
@@ -1867,7 +1868,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             u_order[j] = key;
         }
 
-        npu_moe_tile *tiles = ctx->moe_npu_tiles;
+        npu_moe_tile *tiles = ctx->moe_accel_tiles;
         for (size_t ci = 0; ci < n_cand && n_npu_tiles < max_npu_tiles; ci++) {
             size_t u = u_order[ci];
             size_t cnt_tot = cpu_cnt[u];

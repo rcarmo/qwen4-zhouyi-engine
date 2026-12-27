@@ -19,6 +19,13 @@ ARCH_CFLAGS ?= $(shell $(CC) -march=native -E -x c /dev/null >/dev/null 2>&1 && 
 endif
 AIPU_INC_FLAG := $(shell [ -n "$(AIPU_INCLUDE)" ] && [ -d "$(AIPU_INCLUDE)" ] && printf '%s' "-I$(AIPU_INCLUDE)")
 VULKAN_INC_FLAG = $(shell [ -n "$(VULKAN_INCLUDE)" ] && [ -d "$(VULKAN_INCLUDE)/vulkan" ] && printf '%s' "-I$(VULKAN_INCLUDE)")
+CPU_ISA ?= $(if $(filter aarch64 arm64,$(shell uname -m)),arm64,$(if $(filter 1,$(HOST_IS_X86_64)),x86_64,generic))
+CPU_SRCS_arm64 := src/cpu/arm64/quant_sve.c
+CPU_SRCS_x86_64 := src/cpu/x86_64/quant_simd.c
+ifeq ($(filter $(CPU_ISA),arm64 x86_64 generic),)
+$(error Unknown CPU_ISA=$(CPU_ISA))
+endif
+CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/cpu/x86_64
 EXTRA_CFLAGS ?=
 CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -Isrc/cix -Isrc/xe $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
 LDLIBS := -lm -fopenmp -pthread
@@ -34,6 +41,9 @@ BUILD ?= $(shell source "$(ENV_SH)" >/dev/null && qwen4_init_paths && printf '%s
 # Keep feature variants separate, including the final links.
 ifeq ($(ENABLE_XE),1)
 override BUILD := $(BUILD)-xe
+endif
+ifeq ($(CPU_ISA),generic)
+override BUILD := $(BUILD)-generic
 endif
 OBJDIR := $(BUILD)/obj
 
@@ -52,7 +62,7 @@ CIX_CPU_CTX ?= 131072
 
 CORE_SRCS := src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c src/agent_tools.c
 CIX_SRCS  := src/cix/zhouyi.c src/cix/zhouyi_tec.c src/cix/npu_prefill.c
-QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_generic.o $(OBJDIR)/cix/quant_sve.o $(OBJDIR)/xe/quant_simd.o
+QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_generic.o $(patsubst src/%.c,$(OBJDIR)/%.o,$(CPU_SRCS_$(CPU_ISA)))
 ifeq ($(ENABLE_XE),1)
 XE_OBJS := $(OBJDIR)/xe/xe_backend.o
 QUANT_OBJS += $(XE_OBJS)
@@ -229,7 +239,7 @@ clean:
 		*) echo "Refusing to clean unsafe BUILD='$(BUILD)' outside $(PROJECT_TMP_ROOT)/build/" >&2; exit 1 ;; \
 	esac
 
--include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d
+-include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d $(OBJDIR)/cpu/$(CPU_ISA)/*.d
 
 .PHONY: all paths validate-paths check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill hw-xe stage-runtime install-service clean
 
