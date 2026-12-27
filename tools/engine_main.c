@@ -707,7 +707,7 @@ int main(int argc, char **argv) {
             use_spec_cli = 1;
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
-        } else if (strcmp(argv[i], "--xe") == 0) {
+        } else if (strcmp(argv[i], "--xe") == 0 || strcmp(argv[i], "--gpu") == 0) {
             use_xe = 1;
         } else if (strcmp(argv[i], "--no-npu") == 0) {
             use_npu = 0;
@@ -721,7 +721,7 @@ int main(int argc, char **argv) {
             printf("usage:\n"
                    "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
                    "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
-                   "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
+                   "     [--npu] [--gpu | --xe] [--cpu-only] [--compact-hc]\n"
                    "     [--mmproj <mmproj.gguf>] [--image <img.jpg>] [--compact-mmproj] [--ple <engram.gguf>]\n"
                    "     [--temp F] [--top-k N] [--top-p F] [--presence-penalty F] [--dry-multiplier F]\n"
                    "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
@@ -760,7 +760,7 @@ int main(int argc, char **argv) {
         if (cpu_only) use_npu = use_xe = 0;
         if (getenv("QWEN4_NO_NPU")) use_npu = 0;
         if (use_xe && gpu_enable() != 0)
-            fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
+            fprintf(stderr, "GPU backend unavailable in this build; using CPU for GPU operations\n");
         int rc = use_spec_cli
                ? generate_speculative(prompt, max_tokens, paths, npaths, use_npu, &sopts)
                : generate(prompt, max_tokens, paths, npaths, use_npu);
@@ -773,7 +773,7 @@ int main(int argc, char **argv) {
             "usage:\n"
             "  %s --check-model <shard1.gguf> <shard2.gguf> <shard3.gguf>\n"
             "  %s --prompt \"text\" [--prompt-file <path>] [--max-tokens N] [--repeat-warm K]\n"
-            "     [--npu | --xe | --cpu-only] [--compact-hc]\n"
+            "     [--npu] [--gpu | --xe] [--cpu-only] [--compact-hc]\n"
             "     [--mtp-model <mtp.gguf>] [--mtp-draft-max N] [--spec-type ngram-simple,draft-mtp]\n"
             "     [--ngram-n N] [--ngram-m M] [--no-ngram-adaptive] [--no-ngram-rank]\n"
             "     <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",

@@ -67,7 +67,7 @@ struct qwen4_xe_ctx {
     VkPhysicalDevice physical;
     VkDevice device;
     VkQueue queue;
-    uint32_t queue_family;
+    uint32_t queue_family, batch_local_y;
     VkCommandPool command_pool;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
@@ -301,7 +301,8 @@ static int xe_alloc_coherent(qwen4_xe_ctx *ctx, size_t bytes, VkBuffer *out_buf,
 
 static int xe_moe_scratch_ensure(qwen4_xe_ctx *ctx, size_t needed) {
     if (needed <= ctx->moe_cap) return 0;
-    if (VK_BATCH_TILE_ROWS && round_aligned(needed, 65536u, &needed)) return 1;
+    /* Avoid a partial last page for uncached PanVK readback. */
+    if (ctx->batch_local_y && round_aligned(needed, 65536u, &needed)) return 1;
     if (needed > ctx->limits.maxStorageBufferRange || needed > ctx->max_buffer) return 1;
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -392,7 +393,9 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
     ctx->limits = p.properties.limits;
     const VkSubgroupFeatureFlags req_sg = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     if ((VK_ENGINE_IMPORT_HOST && (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX)) ||
-        v11.subgroupSize < 8u || (VK_BATCH_TILE_ROWS && v11.subgroupSize != 16u) ||
+        v11.subgroupSize < 8u || (ctx->batch_local_y && (v11.subgroupSize != 16u ||
+            ctx->limits.maxComputeWorkGroupSize[1] < ctx->batch_local_y ||
+            ctx->limits.maxComputeWorkGroupInvocations < 16u * ctx->batch_local_y)) ||
         ctx->limits.maxComputeWorkGroupSize[0] < 32 || ctx->limits.maxComputeWorkGroupInvocations < 32 ||
         ctx->limits.maxComputeSharedMemorySize < (4u * 4u * 4u + 32u) * sizeof(float) ||
         !(v11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
@@ -451,6 +454,7 @@ static qwen4_xe_ctx *xe_create(void) {
     }
     free(devices);
     long page = sysconf(_SC_PAGESIZE);
+    ctx->batch_local_y = vk_batch_local_y();
     if (!ctx->physical || page <= 0 || xe_check_device(ctx, (size_t)page) != 0) goto fail;
 
     VkQueueFamilyProperties qf[16]; uint32_t nq = 16;
@@ -467,8 +471,14 @@ static qwen4_xe_ctx *xe_create(void) {
                                     .queueFamilyIndex = ctx->queue_family, .queueCount = 1,
                                     .pQueuePriorities = &prio };
     const char *exts[] = { VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME };
+    /* The Mali SPIR-V uses LocalSizeId to keep the host grid and workgroup
+     * specialization in lockstep. Vulkan 1.3 still requires feature opt-in. */
+    VkPhysicalDeviceMaintenance4Features maintenance4 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
+    };
     VkPhysicalDeviceShaderIntegerDotProductFeatures dot = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+        .pNext = ctx->batch_local_y ? &maintenance4 : NULL,
     };
     VkPhysicalDeviceShaderFloat16Int8Features f16i8 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .pNext = &dot,
@@ -478,7 +488,8 @@ static qwen4_xe_ctx *xe_create(void) {
     };
     VkPhysicalDeviceFeatures2 enabled = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s8 };
     vkGetPhysicalDeviceFeatures2(ctx->physical, &enabled);
-    if (!s8.storageBuffer8BitAccess || !f16i8.shaderInt8 || !dot.shaderIntegerDotProduct) goto fail;
+    if (!s8.storageBuffer8BitAccess || !f16i8.shaderInt8 || !dot.shaderIntegerDotProduct ||
+        (ctx->batch_local_y && !maintenance4.maintenance4)) goto fail;
     ctx->packed_dot = dot.shaderIntegerDotProduct;
     enabled.features = (VkPhysicalDeviceFeatures){0};
     s8.uniformAndStorageBuffer8BitAccess = s8.storagePushConstant8 = VK_FALSE;
@@ -1117,8 +1128,8 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
                             : 3u;
     const uint32_t wg_x = (q8_phase == 2u || q8_phase == 5u) ? (uint32_t)(n / 2u)
                        : (uint32_t)((n + VK_BATCH_TILE_COLS - 1u) / VK_BATCH_TILE_COLS);
-    const uint32_t tile_rows = VK_BATCH_TILE_ROWS;
-    if (tile_rows && k != 2048u) goto unlock;
+    const uint32_t tile_rows = ctx->batch_local_y * 4u;
+    if (tile_rows && (k != 2048u || n % VK_BATCH_TILE_COLS)) goto unlock;
     const uint32_t wg_y = tile_rows ? (uint32_t)((m + tile_rows - 1) / tile_rows)
                                    : (q8_phase != 3u) ? 1u : (uint32_t)((m + 31u) / 32u);
     if (wg_x > ctx->limits.maxComputeWorkGroupCount[0] ||
@@ -1146,8 +1157,9 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(q8_phase) };
         VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
                                       .dataSize = sizeof(q8_phase), .pData = &q8_phase };
+        if (tile_rows) spec.pData = &ctx->batch_local_y;
         status = xe_pipeline(ctx, VK_BATCH_SHADER, sizeof(VK_BATCH_SHADER),
-                             &ctx->q8_batch_pipeline[pipe_idx], tile_rows ? NULL : &spec);
+                             &ctx->q8_batch_pipeline[pipe_idx], &spec);
         if (status != VK_SUCCESS) goto done;
     }
 
@@ -1292,6 +1304,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         }
     }
     if (bad) {
+        if (ctx->batch_local_y) ctx->quarantined = 1;
         fprintf(stderr, "Vulkan Q8 nonfinite result: %zu x %zu\n", m, n);
         if (!is_argmax) for (size_t i = 0; i < m*n; ++i) if (!isfinite(c[(i/n)*ldc+i%n])) {
             fprintf(stderr, "first bad row=%zu column=%zu offset=%zu\n", i/n, i%n, a_aln + i*4);

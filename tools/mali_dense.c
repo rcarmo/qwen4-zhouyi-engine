@@ -45,10 +45,31 @@ int main(int argc, char **argv) {
     }
     if (matmul_q8_0_prequant_cpu(a, w, ref, M, N, K)) return 1;
 
-    const unsigned sizes[] = {0, 256, 512, 1024, 2048, 4096};
+    if (mali_pack_input_weights(w, 1028)) return 1; /* reject partial column groups */
+    const unsigned sizes[] = {0, 256, 512, 1024, 1088, 2048, 4096};
     for (size_t i = 0; i < sizeof(sizes)/sizeof(*sizes); ++i) {
         const uint8_t *arena = sizes[i] ? mali_pack_input_weights(w, sizes[i]) : NULL;
         if (sizes[i] && !arena) return 1;
+        if (arena) {
+            /* Isolate the device path, including packing, fence, and readback.
+             * Poison all rows and check both the partial tile and untouched columns. */
+            for (int run = 0; run < 6; ++run) {
+                memset(out, 0xff, sizeof(out));
+                double begin = now_ms();
+                if (qwen4_xe_dense_q8_0_ncol_coop(a, arena, out, M, sizes[i], N, K, NULL, NULL)) return 1;
+                double elapsed = now_ms() - begin;
+                for (int r = 0; r < M; ++r) {
+                    for (unsigned c = 0; c < N; ++c) {
+                        int j = r * N + c;
+                        if (c >= sizes[i] ? !isnan(out[j]) : (!isfinite(out[j]) || out[j] != ref[j])) {
+                            fprintf(stderr, "mismatch row=%d col=%u split=%u\n", r, c, sizes[i]);
+                            return 1;
+                        }
+                    }
+                }
+                printf("gpu_columns=%u run=%d wall=%.3f\n", sizes[i], run, elapsed);
+            }
+        }
         for (int run = 0; run < 4; ++run) {
             memset(out, 0xff, sizeof(out));
             struct tail job = {.split = sizes[i]};

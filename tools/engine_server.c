@@ -4715,7 +4715,7 @@ int main(int argc, char **argv) {
             setenv("QWEN4_CTX_SIZE", argv[++i], 1);
         } else if (strcmp(argv[i], "--npu") == 0) {
             use_npu = 1;
-        } else if (strcmp(argv[i], "--xe") == 0) {
+        } else if (strcmp(argv[i], "--xe") == 0 || strcmp(argv[i], "--gpu") == 0) {
             use_xe = 1;
         } else if (strcmp(argv[i], "--no-xe") == 0) {
             use_xe = 0;
@@ -4738,7 +4738,7 @@ int main(int argc, char **argv) {
                    "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                    "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                    "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
-                   "          [--xe | --no-xe | --npu | --cpu-only] [--compact-hc | --no-compact-hc]\n"
+                   "          [--gpu | --xe | --no-xe] [--npu] [--cpu-only] [--compact-hc | --no-compact-hc]\n"
                    "          <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
                    argv[0]);
             return 0;
@@ -4764,7 +4764,7 @@ int main(int argc, char **argv) {
                 "          [--default-temp F] [--presence-penalty F] [--dry-multiplier F] [--no-think-loop-break]\n"
                 "          [--spec-type ngram-simple,draft-mtp] [--ngram-n N] [--ngram-m M]\n"
                 "          [--no-ngram-adaptive] [--no-ngram-rank]\n"
-                "          [--npu | --xe | --cpu-only] [--compact-hc]\n"
+                "          [--npu] [--gpu | --xe] [--cpu-only] [--compact-hc]\n"
                 "          <shard1.gguf> <shard2.gguf> <shard3.gguf>\n",
                 argv[0]);
         return 2;
@@ -4800,7 +4800,7 @@ int main(int argc, char **argv) {
     if (getenv("QWEN4_NO_NPU")) use_npu = 0;
     if (getenv("QWEN4_NO_XE"))  use_xe  = 0;
     if (use_xe && gpu_enable() != 0)
-        fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
+        fprintf(stderr, "GPU backend unavailable in this build; using CPU for GPU operations\n");
     server_ctx *srv = calloc(1, sizeof(*srv));
     if (!srv) return 1;
     struct timespec started = {0};

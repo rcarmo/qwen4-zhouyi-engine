@@ -4,7 +4,7 @@
 
 /* [64 Q8 blocks][scale,8 packed words][columns], CPU reads stay on GGUF. */
 static inline const uint8_t *mali_pack_input_weights(const uint8_t *w, size_t cols) {
-    if (!w || cols < 64 || cols > 12288 || cols % 4) return NULL;
+    if (!w || cols < 64 || cols > 12288 || cols % 64) return NULL;
     const size_t bytes = cols * 64 * 9 * sizeof(uint32_t);
     uint32_t *buf = malloc(bytes);
     if (!buf) return NULL;

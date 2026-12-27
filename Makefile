@@ -37,7 +37,7 @@ NPU_BACKEND ?= $(DEFAULT_NPU)
 override ENABLE_XE := $(if $(filter xe,$(GPU_BACKEND)),1,0)
 GPU_DIR := $(if $(filter none,$(GPU_BACKEND)),accel_none/gpu,$(GPU_BACKEND))
 NPU_DIR := $(if $(filter none,$(NPU_BACKEND)),accel_none/npu,$(NPU_BACKEND))
-CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/$(GPU_DIR) -Isrc/$(NPU_DIR)
+CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/$(GPU_DIR) -Isrc/$(NPU_DIR) -Isrc/accel_none/gpu
 ifeq ($(wildcard src/$(GPU_DIR)/gpu_runtime.h),)
 $(error Unknown GPU_BACKEND=$(GPU_BACKEND))
 endif
@@ -46,7 +46,7 @@ $(error Unknown NPU_BACKEND=$(NPU_BACKEND))
 endif
 ifeq ($(GPU_BACKEND),mali)
 # Share the tested Vulkan command/fence and Q8 shader path. No Intel mapping or MoE hooks.
-CPPFLAGS += -Isrc/accel_none/gpu -Isrc/xe -I$(OBJDIR)
+CPPFLAGS += -Isrc/xe -I$(OBJDIR)
 endif
 ifneq ($(filter xe mali,$(GPU_BACKEND)),)
 CPPFLAGS += -DQWEN4_HAVE_XE $(VULKAN_INC_FLAG)
