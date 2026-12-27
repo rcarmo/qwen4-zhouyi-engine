@@ -18,10 +18,14 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include "cpu_simd.h"
+
+extern int g_qwen4_compact_hc;
+int qwen4_refresh_compact_hc(void);
 
 static inline int qwen4_compact_hc_enabled(void) {
-    const char *v = getenv("QWEN4_COMPACT_HC");
-    return v && (*v == '1' || *v == 'y' || *v == 'Y' || *v == 't' || *v == 'T');
+    int v = __atomic_load_n(&g_qwen4_compact_hc, __ATOMIC_RELAXED);
+    return v >= 0 ? v : qwen4_refresh_compact_hc();
 }
 
 /* IEEE-754 half / bfloat16 conversions (exact subnormals, round-to-nearest-even, NaN preserving) */
@@ -31,13 +35,11 @@ float    bf16_to_f32(uint16_t b);
 uint16_t f32_to_bf16(float f);
 
 static inline float f16_to_f32_fast(uint16_t h) {
-#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
-    __fp16 x;
-    memcpy(&x, &h, 2);
-    return (float) x;
-#else
-    return q4k_f16_to_f32(h);
-#endif
+    return cpu_f16_to_f32(h, q4k_f16_to_f32);
+}
+
+static inline uint16_t f32_to_f16_fast(float f) {
+    return cpu_f32_to_f16(f, q4k_f32_to_f16);
 }
 
 static inline float bf16_to_f32_fast(uint16_t b) {
@@ -156,44 +158,5 @@ int    bf16_SmoothQuant_to_q8_0(const uint16_t *B_bf16, uint8_t *B_q8, float *ou
                                 size_t N, size_t K, float alpha);
 int    q8_0_requant_q2k(const uint8_t *src_q8, uint8_t *dst_q2k, size_t n_rows, size_t K);
 int    q8_0_requant_q4k(const uint8_t *src_q8, uint8_t *dst_q4k, size_t n_rows, size_t K);
-
-#ifdef __ARM_FEATURE_SVE
-void  q2h_dot_pair_sve128(const uint8_t *aq, const float *a2, const float *abias,
-                          const uint8_t *r0, const uint8_t *r1, size_t npairs,
-                          float *out0, float *out1);
-float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);
-void  q2k_q8k_dot_pair_sve128(const uint8_t *q2_0, const uint8_t *q2_1,
-                              const uint8_t *q8, size_t blocks, float *out0, float *out1);
-void  q2k_q8k_dot_2x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
-                             size_t blocks, float *out2);
-void  q2k_q8k_dot_2ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
-                               size_t blocks, float *out2);
-void  q2k_q8k_dot_4x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
-                             size_t blocks, float *out4);
-void  q2k_q8k_dot_4ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
-                               const uint8_t *q8_2, const uint8_t *q8_3,
-                               size_t blocks, float *out4);
-float q4k_q8k_dot_sve128(const uint8_t *q4, const uint8_t *q8, size_t blocks);
-void  q4k_q8k_dot_pair_sve128(const uint8_t *q4_0, const uint8_t *q4_1,
-                              const uint8_t *q8, size_t blocks, float *out0, float *out1);
-void  q4k_q8k_dot_2x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
-                             size_t blocks, float *out2);
-void  q4k_q8k_dot_4x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
-                             size_t blocks, float *out4);
-float q8_0_q8_0_dot_sve128(const uint8_t *aq, const uint8_t *bq, size_t blocks);
-void q8_0_q8_0_dot_pair_sve128(const uint8_t *aq, const uint8_t *bq0,
-                               const uint8_t *bq1, size_t blocks, float *out0, float *out1);
-void q8_0_q8_0_dot_2x2_sve128(const uint8_t *aq, size_t aq_stride,
-                              const uint8_t *bq0, const uint8_t *bq1,
-                              size_t blocks, float *c0, float *c1, size_t c_col1_off);
-void q8_0_q8_0_dot_3x2_sve128(const uint8_t *aq, size_t aq_stride,
-                              const uint8_t *bq0, const uint8_t *bq1,
-                              size_t blocks, float *c0, float *c1, float *c2,
-                              size_t c_col1_off);
-void q8_0_q8_0_dot_4x2_sve128(const uint8_t *aq, size_t aq_stride,
-                              const uint8_t *bq0, const uint8_t *bq1,
-                              size_t blocks, float *c0, float *c1, float *c2, float *c3,
-                              size_t c_col1_off);
-#endif
 
 #endif /* ZHOUYI_QUANT_H */

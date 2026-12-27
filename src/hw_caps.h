@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cpu_simd.h"
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h>
@@ -128,10 +129,9 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
 
         if (out_total_allowed) *out_total_allowed = n_all;
         if (n_all > 0) {
-#if defined(__x86_64__)
-            if (!getenv("QWEN4_PERF_ONLY") && max_freq > 0 && min_freq > 0 &&
+            if (CPU_HYBRID_ORDER_P_FIRST && !getenv("QWEN4_PERF_ONLY") && max_freq > 0 && min_freq > 0 &&
                 min_freq * 100L >= max_freq * 60L) {
-                /* Hybrid x86_64 (P+E cores sharing AVX2/AVX-VNNI): order P-cores first, E-cores second */
+                /* Hybrid P+E cores sharing SIMD ISA: order P-cores first, E-cores second */
                 int order[QWEN4_MAX_DETECTED_CPUS];
                 for (int i = 0; i < n_all; i++) order[i] = i;
                 for (int i = 1; i < n_all; i++) {
@@ -147,7 +147,6 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
                 for (int i = 0; i < n_copy; i++) out_cpus[i] = cand[order[i]];
                 return n_copy;
             }
-#endif
             int n_perf = 0;
             /* Prefer architectural cpu_capacity when heterogeneous; otherwise max_freq */
             if (max_cap > 0 && min_cap > 0 && min_cap * 100L < max_cap * 65L) {

@@ -1,8 +1,9 @@
-#ifndef ZHOUYI_CIX_QUANT_SVE_H
-#define ZHOUYI_CIX_QUANT_SVE_H
+#ifndef QWEN4_ARM64_QUANT_SVE_H
+#define QWEN4_ARM64_QUANT_SVE_H
 
 /*
- * Cortex-A720 Armv9.2 (`SVE2 + I8MM + BF16 + FP16 + NEON`) SIMD primitives for CIX P1.
+ * Arm64 (`SVE2 + I8MM + BF16 + FP16 + NEON`) low-level quantized kernels
+ * (`src/cpu/arm64/quant_sve.{h,c}`).
  */
 
 #include <math.h>
@@ -126,20 +127,71 @@ static inline void cix_ple_conv1d_8192_neon(float *dst,
     }
 }
 
-/* Pre-packed 2-row Q8_0 block for Armv8.6 I8MM (`vmmlaq_s32`: 32 int8 MACs/instruction). */
 typedef struct {
     float  d0, d1;
-    int8_t qs[4][16]; /* [k_chunk = 0..3][row0(8B) | row1(8B)] */
+    int8_t qs[4][16];
 } cix_q8_pack2_blk;
 
 #ifdef __ARM_FEATURE_SVE
-void q2h_quad_sve128(const uint8_t *aq, const float *a2, const float *abias,
-                     const uint8_t *w4, size_t q2h_stride, size_t npairs,
-                     float out4[4]);
-void q2h_mx4_sve128(const uint8_t *aq_base, size_t aq_stride,
-                    const float *a2_base, size_t a_stride, const float *abias_base,
-                    size_t M, const uint8_t *w4, size_t q2h_stride, size_t npairs,
-                    float *out_m4);
+void  q2h_dot_pair_sve128(const uint8_t *aq, const float *a2, const float *abias,
+                          const uint8_t *r0, const uint8_t *r1, size_t npairs,
+                          float *out0, float *out1);
+void  q2h_quad_sve128(const uint8_t *aq, const float *a2, const float *abias,
+                      const uint8_t *w4, size_t q2h_stride, size_t npairs,
+                      float out4[4]);
+void  q2h_oct_sve128(const uint8_t *aq, const float *a2, const float *abias,
+                     const uint8_t *w8, size_t q2h_stride, size_t npairs,
+                     float out8[8]);
+void  q2h_mx4_sve128(const uint8_t *aq_base, size_t aq_stride,
+                     const float *a2_base, size_t a_stride, const float *abias_base,
+                     size_t M, const uint8_t *w4, size_t q2h_stride, size_t npairs,
+                     float *out_m4);
+
+float q2k_q8k_dot_sve128(const uint8_t *q2, const uint8_t *q8, size_t blocks);
+void  q2k_q8k_dot_pair_sve128(const uint8_t *q2_0, const uint8_t *q2_1,
+                              const uint8_t *q8, size_t blocks, float *out0, float *out1);
+void  q2k_q8k_dot_quad_sve128(const uint8_t *w0, const uint8_t *w1,
+                              const uint8_t *w2, const uint8_t *w3,
+                              const uint8_t *q8_all, size_t nb, float out4[4]);
+void  q2k_q8k_dot_2x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out2);
+void  q2k_q8k_dot_2ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
+                               size_t blocks, float *out2);
+void  q2k_q8k_dot_4x1_sve128(const uint8_t *q2, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out4);
+void  q2k_q8k_dot_4ptrs_sve128(const uint8_t *q2, const uint8_t *q8_0, const uint8_t *q8_1,
+                               const uint8_t *q8_2, const uint8_t *q8_3,
+                               size_t blocks, float *out4);
+
+float q4k_q8k_dot_sve128(const uint8_t *q4, const uint8_t *q8, size_t blocks);
+void  q4k_q8k_dot_pair_sve128(const uint8_t *q4_0, const uint8_t *q4_1,
+                              const uint8_t *q8, size_t blocks, float *out0, float *out1);
+void  q4k_q8k_dot_quad_sve128(const uint8_t *w0, const uint8_t *w1,
+                              const uint8_t *w2, const uint8_t *w3,
+                              const uint8_t *q8_all, size_t nb, float out4[4]);
+void  q4k_q8k_dot_2x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out2);
+void  q4k_q8k_dot_4x1_sve128(const uint8_t *q4, const uint8_t *q8, size_t q8_stride,
+                             size_t blocks, float *out4);
+
+float q8_0_q8_0_dot_sve128(const uint8_t *aq, const uint8_t *bq, size_t blocks);
+void  q8_0_q8_0_dot_pair_sve128(const uint8_t *aq, const uint8_t *bq0,
+                                const uint8_t *bq1, size_t blocks, float *out0, float *out1);
+void  q8_0_q8_0_dot_quad_sve128(const uint8_t *aq_all,
+                                const uint8_t *bq0_all, const uint8_t *bq1_all,
+                                const uint8_t *bq2_all, const uint8_t *bq3_all,
+                                size_t nb, float out4[4]);
+void  q8_0_q8_0_dot_2x2_sve128(const uint8_t *aq, size_t aq_stride,
+                               const uint8_t *bq0, const uint8_t *bq1,
+                               size_t blocks, float *c0, float *c1, size_t c_col1_off);
+void  q8_0_q8_0_dot_3x2_sve128(const uint8_t *aq, size_t aq_stride,
+                               const uint8_t *bq0, const uint8_t *bq1,
+                               size_t blocks, float *c0, float *c1, float *c2,
+                               size_t c_col1_off);
+void  q8_0_q8_0_dot_4x2_sve128(const uint8_t *aq, size_t aq_stride,
+                               const uint8_t *bq0, const uint8_t *bq1,
+                               size_t blocks, float *c0, float *c1, float *c2, float *c3,
+                               size_t c_col1_off);
 #endif
 
 #ifdef __ARM_FEATURE_MATMUL_INT8
@@ -150,10 +202,20 @@ void cix_q8_pack_mx4_i8mm(const cix_q8_pack2_blk *pk, size_t nb_stride,
                           const uint8_t *b0, const uint8_t *b1,
                           const uint8_t *b2, const uint8_t *b3,
                           size_t nb, float *out_c, size_t ldc);
+void cix_q2h_mx4_i8mm(const cix_q8_pack2_blk *pk, size_t nb_stride,
+                      const float *a2_base, size_t a_stride, const float *abias_base,
+                      size_t valid_m, const uint8_t *w4, size_t q2h_stride, size_t npairs,
+                      float *out_m4);
+int  cix_q4k_mm_i8mm_ex(const uint8_t *A_q8k, const size_t *row_indices, const uint8_t *B_q4k,
+                        float *C, size_t M, size_t N, size_t ldc, size_t nb);
+int  cix_q2k_mm_i8mm_ex(const uint8_t *A_q8k, const size_t *row_indices, const uint8_t *B_q2k,
+                        float *C, size_t M, size_t N, size_t ldc, size_t nb);
 int  cix_q4k_mm_i8mm(const uint8_t *A_q8k, const uint8_t *B_q4k,
                      float *C, size_t M, size_t N, size_t ldc, size_t nb);
 int  cix_q2k_mm_i8mm(const uint8_t *A_q8k, const uint8_t *B_q2k,
                      float *C, size_t M, size_t N, size_t ldc, size_t nb);
+int  cix_q2k_dual_mm_i8mm(const uint8_t *A_q8k, const uint8_t *B0, const uint8_t *B1,
+                          float *C0, float *C1, size_t M, size_t N, size_t nb);
 #endif
 
 #ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
@@ -161,6 +223,9 @@ int  cix_bf16_mm_2d(const uint16_t *A_bf16, const uint16_t *B_bf16,
                     float *C, size_t M, size_t N, size_t K);
 #endif
 
+int  cix_f32_mm_neon(const float *A, const float *B, float *C,
+                     size_t M, size_t N, size_t K);
+
 #endif /* __aarch64__ */
 
-#endif /* ZHOUYI_CIX_QUANT_SVE_H */
+#endif /* QWEN4_ARM64_QUANT_SVE_H */

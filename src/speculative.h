@@ -40,7 +40,7 @@ typedef enum {
 /* ============================================================================
  * 1. MTP (`blk.40` NextN) Draft Context
  * ============================================================================ */
-typedef struct {
+typedef struct qwen4_mtp_ctx {
     int               ready;
     int               owns_set;
     gguf_model_set    own_set;

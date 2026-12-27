@@ -4780,6 +4780,7 @@ int main(int argc, char **argv) {
 
     if (compact_hc) setenv("QWEN4_COMPACT_HC", "1", 1);
     else unsetenv("QWEN4_COMPACT_HC");
+    (void) qwen4_refresh_compact_hc();
 
     /* Auto-discover sibling `mtp-Qwen4-35B-A3B-Q8_0.gguf` & `mmproj-Qwen4-35B-A3B-Q8_0.gguf`
      * next to the primary shard when omitted on the CLI (`--no-mtp` / `--no-mmproj` opt out). */

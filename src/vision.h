@@ -46,7 +46,7 @@ typedef struct {
     const float *ffn_down_b;
 } qwen4_vis_block_t;
 
-typedef struct {
+typedef struct qwen4_vision_ctx {
     gguf_model_set gguf_set;
     int            loaded;
     int            compact_q2k;
