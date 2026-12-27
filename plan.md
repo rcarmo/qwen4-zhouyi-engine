@@ -247,6 +247,8 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - `2c6fbe3` restores the Arm build. Moved the CPU quantization dispatch, format-specific paths, and Q2H scans into ISA-selected private headers. Native offline checks passed, and the x86-64 AVX2/Xe sources passed a GCC 14 cross syntax check (not a Sigma runtime test). Next: separate device hooks and remaining model SIMD.
 
+- `9e61384` pushed. Extracted GPU mapping, weight arenas, cooperative dense/vision/MTP, routed MoE and LM-head operations into build-selected `gpu_*.h` providers. CPU sampler, ViT and shared expert implementations now follow the CPU selector. Split Zhouyi tile submission into `src/cix/npu_moe.h`. Arm64 `all check-offline` passed with `ENABLE_XE=0` and `1`; AVX2+Xe GCC cross syntax passed. No GPU hardware claims. Next: layer math and CPU-only/device separation.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.

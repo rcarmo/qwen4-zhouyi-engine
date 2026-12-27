@@ -1,7 +1,0 @@
-#ifndef QWEN4_ACCEL_CHIP_H
-#define QWEN4_ACCEL_CHIP_H
-
-#define ACCEL_BACKEND_NAME          "none"
-#define ACCEL_CPU_PREFILL_CHUNK_MAX 256u
-
-#endif /* QWEN4_ACCEL_CHIP_H */

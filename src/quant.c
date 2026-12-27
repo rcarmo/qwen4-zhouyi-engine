@@ -1,7 +1,5 @@
 #include "quant.h"
-#if defined(QWEN4_HAVE_XE)
-#include "xe_backend.h"
-#endif
+#include "gpu_runtime.h"
 
 #include <limits.h>
 #include <math.h>
@@ -648,12 +646,7 @@ int matmul_q8_0_prequant(const uint8_t *aq, const uint8_t *B_q8, float *C,
                          size_t M, size_t N, size_t K) {
     if (!aq || !B_q8 || !C || M == 0 || N == 0 || K == 0 || K % 32 || M > SIZE_MAX / sizeof(float) / N ||
         K/32 > SIZE_MAX/34 || M > SIZE_MAX/(K/32*34) || N > SIZE_MAX/(K/32*34)) return -1;
-#if defined(QWEN4_HAVE_XE)
-    /* Single-row userptr dispatches are ~10x slower than AVX-VNNI CPU; keep
-     * m=1 Vulkan Q8_0 opt-in via QWEN4_XE_Q8_DECODE=1 while batched MoE uses Xe. */
-    const char *xe_q8 = getenv("QWEN4_XE_Q8_DECODE");
-    if (xe_q8 && strcmp(xe_q8, "1") == 0 && qwen4_xe_global_q8_0_prequant(aq, B_q8, C, M, N, K) == 0) return 0;
-#endif
+    if (gpu_try_q8(aq, B_q8, C, M, N, K) == 0) return 0;
     return matmul_q8_0_prequant_cpu(aq, B_q8, C, M, N, K);
 }
 
