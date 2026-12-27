@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "speculative.h"
+#include <limits.h>
 #include "npu.h"
 #include "hw_caps.h"
 #include "quant.h"
@@ -2466,7 +2467,11 @@ static int session_restore_branched_checkpoint(qwen4_session *sess, int slot, in
 
 size_t qwen4_session_longest_prefix_hit(const qwen4_session *sess,
                                         const int *prompt_tokens, size_t n_prompt) {
-    if (!sess || !prompt_tokens || n_prompt <= 1u) return 0;
+    if (!sess || !prompt_tokens || n_prompt == 0u) return 0;
+    if (qwen4_compact_hc_enabled() && !getenv("QWEN4_NO_HEAD_REPLAY") && n_prompt <= INT_MAX) {
+        int slot = session_find_exact_ckpt(sess, prompt_tokens, (int)n_prompt);
+        if (slot >= 0 && sess->ckpts[slot]->has_head_streams) return n_prompt;
+    }
     const size_t max_reuse = n_prompt - 1u;
     size_t best = 0;
 
@@ -2586,6 +2591,8 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                  memcmp(prompt_tokens, sess->lineage_full_tokens,
                                         sess->lineage_full_len * sizeof(int)) == 0);
     size_t reuse_pos = 0;
+    const int cache_head = qwen4_compact_hc_enabled() && !getenv("QWEN4_NO_HEAD_REPLAY");
+    int head_slot = -1;
     /* Sibling checkpoints are keyed by token IDs, not image contents. Never
      * leave old image checkpoints available after switching visual input. */
     if (!params->use_prefix_cache || !same_vis) {
@@ -2603,7 +2610,9 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         int best_pos  = -1;
         for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
             const qwen4_state_checkpoint *c = sess->ckpts[i];
-            if (!c || !c->valid || c->pos <= 0 || (size_t) c->pos > max_reuse) continue;
+            if (!c || !c->valid || c->pos <= 0) continue;
+            if ((size_t)c->pos > max_reuse &&
+                !(cache_head && c->has_head_streams && (size_t)c->pos == n_prompt)) continue;
             if (use_mtp && !c->kv_has_mtp) continue;
             if (c->pos > best_pos &&
                 memcmp(c->tokens, prompt_tokens, (size_t) c->pos * sizeof(int)) == 0) {
@@ -2620,6 +2629,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         } else if (best_slot >= 0 && best_pos > 0) {
             if (session_restore_branched_checkpoint(sess, best_slot, use_mtp) == 0) {
                 reuse_pos = (size_t) best_pos;
+                if (!prefill_only && reuse_pos == n_prompt) head_slot = best_slot;
             } else {
                 qwen4_session_reset(sess);
             }
@@ -2679,9 +2689,13 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     const double t_prefill_start = spec_now_ms();
     const double c_prefill_start = spec_cpu_ms();
     int prefill_argmax = 0;
-    int req_prompt_slot = -1;
+    int req_prompt_slot = head_slot;
     size_t cursor = reuse_pos;
-    if (params->use_prefix_cache && cursor > 0 && cursor == n_prompt - 1u) {
+    /* Replaying the last row as a single token changes compact-mode arithmetic.
+     * Score the original batched streams instead, before request-specific sampling. */
+    if (head_slot >= 0 && forward_pass_score_checkpoint(sess->engine, sess->ckpts[head_slot],
+                                                       logits_buf, fast_greedy ? &prefill_argmax : NULL)) goto cleanup;
+    if (!cache_head && params->use_prefix_cache && cursor > 0 && cursor == n_prompt - 1u) {
         req_prompt_slot = session_save_checkpoint_ex(sess, CKPT_ROLE_PROMPT, 1);
     }
     if (sess->on_prefill_progress && cursor < n_prompt) {
@@ -2718,7 +2732,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         /* Select ascending in-pass checkpoint offsets inside `[cursor .. cursor + chunk)` (`vllm#75424`):
          *   (a) 256-token full-block boundaries strictly `< n_prompt`,
          *   (b) 64-token `QWEN4_PREFIX_MATCH_UNIT` fallback strictly before trailing suffix/template,
-         *   (c) fine-grained `n_prompt - 1` prompt state (`chunk - 2`) on the final chunk! */
+         *   (c) final streams at N for compact replay, otherwise the N-1 reference state. */
         int n_snaps = 0;
         int snap_indices[QWEN4_MAX_INLINE_SNAPS];
         int snap_slots[QWEN4_MAX_INLINE_SNAPS];
@@ -2756,8 +2770,8 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     }
                 }
             }
-            if (is_last_chunk && chunk >= 2u) {
-                size_t fine_pos = n_prompt - 1u;
+            if (is_last_chunk && (cache_head || chunk >= 2u)) {
+                size_t fine_pos = cache_head ? n_prompt : n_prompt - 1u;
                 int dup_idx = -1;
                 for (int k = 0; k < n_cand; k++) if (cand_pos[k] == fine_pos) dup_idx = k;
                 if (dup_idx >= 0) {
