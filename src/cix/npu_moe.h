@@ -26,6 +26,19 @@ static inline int npu_submit_moe(forward_pass_ctx *ctx, const qwen4_block_ctx *b
             if (v >= 0 && v <= 1024) max_npu_tiles = (size_t)v;
         }
 
+        /* Bound offload by the current routing load, in full four-tile launch
+         * groups. A partially filled tile can only reduce the assigned share. */
+        const char *budget = getenv("QWEN4_NPU_MOE_PCT");
+        if (budget && *budget) {
+            char *end;
+            long pct = strtol(budget, &end, 10);
+            if (!*end && pct >= 0 && pct <= 100) {
+                size_t bundles = exp_offs[n_active] * (size_t)pct / (100u * 24u * 4u);
+                if (4u * bundles < max_npu_tiles) max_npu_tiles = 4u * bundles;
+            }
+        }
+        if (max_npu_tiles < 4u) return 0;
+
         size_t u_order[QWEN4_N_EXPERTS];
         size_t n_cand = 0;
         for (size_t u = 0; u < n_active; u++) {

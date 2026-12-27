@@ -21,7 +21,7 @@ Adapted from [`vllm-project/vllm#75424`](https://github.com/vllm-project/vllm/pu
    - Instead, `qwen4_session_generate()` runs wide unsplit `1,344`-token NPU chunks and passes ascending intra-chunk offsets `snap_indices[]` into `forward_pass_run_{greedy_}multi_ex()` (`ple_run_multi_ex()` + `ssm_run_multi_ex()`), exporting in **one pass**:
      - Every `256`-token full-block boundary (`QWEN4_CHECKPOINT_STRIDE`),
      - A `64`-token prefix-match-unit fallback (`(n_prompt - 16) & ~63`, `QWEN4_PREFIX_MATCH_UNIT`) strictly before trailing prompt/template edits, and
-     - The fine-grained `n_prompt - 1` prompt state (`1`-token exact replay).
+     - In compact mode, the final `n_prompt` state, including the last four-stream hidden row. On an exact hit, restore the recurrent and KV state and rescore that row with the output head before applying request-specific penalties or sampling. This avoids running the final prompt row through a different batch shape. Only in-pass snapshots marked `has_head_streams` qualify. Noncompact mode and `QWEN4_NO_HEAD_REPLAY=1` retain the `n_prompt - 1` state and evaluate one token.
 2. **Lazy Divergent-Tail QSA + MTP KV Preservation (`A -> Sibling B -> Replay A -> Replay B`):**
    - While a checkpoint `C` lies on the active live KV trunk (`in_live_kv == 1`), it stores **`0 B`** of QSA/MTP KV.
    - When a sibling request `B` branches at `cut_pos < C->pos`, `session_preserve_divergent_kv_above()` lazily packs **only** `C`'s divergent suffix `[cut_pos & ~3 .. C->pos)` (**`~28.9 KiB/token`** with IEEE `FP16` `st->k`/`st->v` across 10 trunk + 1 MTP QSA layers) into `C->kv_tail_blob` instead of invalidating `C`.

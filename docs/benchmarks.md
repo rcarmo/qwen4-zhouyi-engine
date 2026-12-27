@@ -72,6 +72,9 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 | `QWEN4_NPU_DENSE_PCT` | `80` | NPU row share `%` for cooperative `attn_qkv_gate` & `attn_q` prefill |
 | `QWEN4_NPU_OUT_PCT` | `75` | NPU row share `%` for cooperative `ssm_out` & `attn_output` prefill |
 | `QWEN4_NPU_MAX_TILES` | `192` | Max `>=12`-row MoE tiles dispatched to `/dev/aipu` per block |
+| `QWEN4_NPU_MOE_PCT` | unset | Optional cap on the percentage of routed assignments sent to Zhouyi. Rounded down to bundles of four 24-row tiles and subject to the tile cap. `0` disables routed offload but retains dense offload. |
+| `QWEN4_PROFILE_MOE` | unset | Log per-layer submission (including packing), overlapping host work and exposed wait in ms. |
+| `QWEN4_NO_HEAD_REPLAY` | unset | Opt out of compact final-stream replay and use the previous one-token recomputation. |
 | `QWEN4_PREFILL_CHUNK` | `1344` (`--npu`) / `1024` (`--xe`) / `256` (CPU) | Unsplit prefill chunk size in tokens |
 | `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 probability threshold (`0.0` disables gating) |
 | `QWEN4_MTP_CHAIN_PMIN` | `0.96` | Step-1+ MTP chaining probability threshold (`mtp_draft_max = 2`) |
