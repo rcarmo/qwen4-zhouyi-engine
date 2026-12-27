@@ -197,6 +197,7 @@ void qwen4_checkpoint_release(qwen4_state_checkpoint *ckpt) {
     ckpt->in_live_kv     = 0;
     ckpt->kv_tail_from   = 0;
     ckpt->kv_has_mtp     = 0;
+    ckpt->has_head_streams = 0;
     ckpt->priority       = 0;
     ckpt->role           = 0;
     ckpt->valid          = 0;
@@ -1252,6 +1253,9 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 }
 
 
+static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_t logit_rows,
+                         float *last_norm, float *output_logits, int *out_argmax_ids);
+
 static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                  int seq_len, int tree_fork, int head_all, float *output_logits,
                                  int *out_argmax_ids, float *out_h_nextn,
@@ -1405,6 +1409,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         int sidx = eff_indices[s];
         memcpy(eff_ckpts[s]->mtp_pending_h, streams + (size_t) sidx * QWEN4_HC_DIM,
                QWEN4_HC_DIM * sizeof(float));
+        eff_ckpts[s]->has_head_streams = 1;
         eff_ckpts[s]->pos = ctx->pos + sidx + 1;
         eff_ckpts[s]->in_live_kv = 1;
         eff_ckpts[s]->valid = 1;
@@ -1414,56 +1419,72 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     if (logit_rows > 0) {
         tb = profile_now_ms();
         const float *head_streams = head_all ? streams : (streams + (T - 1) * QWEN4_HC_DIM);
-        if (hc_mix(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL) != 0) goto cleanup;
-        int head_done = gpu_head(ctx, last_norm, logit_rows, output_logits, out_argmax_ids);
-        if (head_done < 0) goto cleanup;
-        if (!head_done && ctx->output_q2h && ctx->output_type == GGML_T_Q8_0 &&
-            logit_rows >= 1u && logit_rows <= 8u
-            && cpu_has_q2h_fast()
-            ) {
-            if (matmul_q2h_trunk_q8_0_rows(last_norm, ctx->output_q2h, ctx->output_weight,
-                                           logit_rows, (size_t) ctx->vocab_size, QWEN4_N_EMBD,
-                                           output_logits, out_argmax_ids) == 0) {
-                head_done = 1;
-            }
-        }
-        if (!head_done && output_logits) {
-            if (matmul_any_f32(last_norm, ctx->output_weight, ctx->output_type,
-                               output_logits, logit_rows,
-                               (size_t) ctx->vocab_size, QWEN4_N_EMBD) != 0) {
-                goto cleanup;
-            }
-            if (check_finite_f32_buf(output_logits, logit_rows * (size_t) ctx->vocab_size) != 0)
-                goto cleanup;
-            if (out_argmax_ids) {
-                for (size_t r = 0; r < logit_rows; r++) {
-                    const float *row = output_logits + r * (size_t) ctx->vocab_size;
-                    int best = 0; float best_v = row[0];
-                    for (int v = 1; v < ctx->vocab_size; v++) {
-                        if (row[v] > best_v) { best_v = row[v]; best = v; }
-                    }
-                    out_argmax_ids[r] = best;
-                }
-            }
-        } else if (!head_done && out_argmax_ids) {
-            if (matmul_any_argmax_rows(last_norm, ctx->output_weight, ctx->output_type,
-                                       logit_rows, (size_t) ctx->vocab_size,
-                                       QWEN4_N_EMBD, out_argmax_ids) != 0) {
-                goto cleanup;
-            }
-        }
+        if (score_streams(ctx, head_streams, logit_rows, last_norm, output_logits, out_argmax_ids)) goto cleanup;
         if (do_profile) t_head += profile_now_ms() - tb;
     }
-
     if (do_profile) {
         fprintf(stderr, "profile forward(T=%d): HC=%.3fms GDN=%.3fms QSA=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
                 seq_len, t_hc, t_ssm, t_qsa, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
     }
     ctx->pos += tree_fork ? 2 : seq_len;
     rc = 0;
-
 cleanup:
     return rc;
+}
+
+int forward_pass_score_checkpoint(forward_pass_ctx *ctx, const qwen4_state_checkpoint *ckpt,
+                                  float *logits, int *argmax) {
+    if (!ctx || !ckpt || !ckpt->valid || !ckpt->has_head_streams || ckpt->pos != ctx->pos ||
+        (!logits && !argmax)) return -1;
+    float norm[QWEN4_N_EMBD];
+    return score_streams(ctx, ckpt->mtp_pending_h, 1, norm, logits, argmax);
+}
+
+static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_t logit_rows, float *last_norm,
+                         float *output_logits, int *out_argmax_ids) {
+    if (hc_mix(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL) != 0)
+        goto cleanup;
+    int head_done = gpu_head(ctx, last_norm, logit_rows, output_logits, out_argmax_ids);
+    if (head_done < 0)
+        goto cleanup;
+    if (!head_done && ctx->output_q2h && ctx->output_type == GGML_T_Q8_0 && logit_rows >= 1u && logit_rows <= 8u &&
+        cpu_has_q2h_fast()) {
+        if (matmul_q2h_trunk_q8_0_rows(last_norm, ctx->output_q2h, ctx->output_weight, logit_rows,
+                                       (size_t)ctx->vocab_size, QWEN4_N_EMBD, output_logits,
+                                       out_argmax_ids) == 0) {
+            head_done = 1;
+        }
+    }
+    if (!head_done && output_logits) {
+        if (matmul_any_f32(last_norm, ctx->output_weight, ctx->output_type, output_logits, logit_rows,
+                           (size_t)ctx->vocab_size, QWEN4_N_EMBD) != 0) {
+            goto cleanup;
+        }
+        if (check_finite_f32_buf(output_logits, logit_rows * (size_t)ctx->vocab_size) != 0)
+            goto cleanup;
+        if (out_argmax_ids) {
+            for (size_t r = 0; r < logit_rows; r++) {
+                const float *row = output_logits + r * (size_t)ctx->vocab_size;
+                int best = 0;
+                float best_v = row[0];
+                for (int v = 1; v < ctx->vocab_size; v++) {
+                    if (row[v] > best_v) {
+                        best_v = row[v];
+                        best = v;
+                    }
+                }
+                out_argmax_ids[r] = best;
+            }
+        }
+    } else if (!head_done && out_argmax_ids) {
+        if (matmul_any_argmax_rows(last_norm, ctx->output_weight, ctx->output_type, logit_rows,
+                                   (size_t)ctx->vocab_size, QWEN4_N_EMBD, out_argmax_ids) != 0) {
+            goto cleanup;
+        }
+    }
+    return 0;
+cleanup:
+    return -1;
 }
 
 int forward_pass_run_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,

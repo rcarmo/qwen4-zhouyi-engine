@@ -136,6 +136,7 @@ typedef struct {
     qwen4_ssm_snapshot ssm[QWEN4_N_SSM_BLOCKS];
     qwen4_ple_snapshot ple;
     float              mtp_pending_h[QWEN4_HC_DIM];
+    int                has_head_streams; /* in-pass final streams, also valid without MTP */
 } qwen4_state_checkpoint;
 
 int  forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
@@ -143,6 +144,8 @@ int  forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
 void forward_pass_reset(forward_pass_ctx *ctx);
 int  forward_pass_truncate_kv(forward_pass_ctx *ctx, int new_pos);
 void qwen4_checkpoint_release(qwen4_state_checkpoint *ckpt);
+int forward_pass_score_checkpoint(forward_pass_ctx *ctx, const qwen4_state_checkpoint *ckpt,
+                                  float *logits, int *argmax);
 int  qwen4_checkpoint_save(const forward_pass_ctx *ctx, const float *mtp_pending_h,
                            qwen4_state_checkpoint *ckpt);
 int  qwen4_checkpoint_restore(forward_pass_ctx *ctx, float *mtp_pending_h_out,

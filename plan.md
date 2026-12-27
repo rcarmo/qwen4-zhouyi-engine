@@ -271,6 +271,13 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - Completed reverse sweep. Six 64-output generations per short cell; median target/MTP1+ngram/MTP2+ngram tok/s: code 11.41/17.53/18.85, prose 12.64/11.20/14.29. Code target and MTP2 matched within cache mode, but both first diverged from replay at output token 45. Prose target and MTP2 cold diverged at token 3. Repeated runs within each mode and cache state matched. Compact-mode parity is a pending investigation, not an exact-path test.
 - Two 1,242-token runs each: CPU 48.617/73.394, default cap 192 58.633/58.848, cap 96 58.541/64.993, dense-only 61.908/61.020 tok/s. No clear CPU-vs-NPU wall-time winner; default used 98.0–99.2 CPU seconds vs 113.3–123.5. All four continuation IDs identical. No defaults changed. Driver refcount returned to 0 and service restarted healthy; legacy unit inactive. Opened user-requested Rexweb pane via `qwen4-rexweb-preview` transient 8h HTTPS bridge to port 9932. Verified input rendered in a Chromium sandbox with certificate errors ignored. Summary CSV (47 records) kept in scratch, SHA-256 `8f65a5e6065c52ca4f51f0018ec64615ce1f23cf55b65270e94e2a292b381a0d`. See [benchmark and pending work](docs/benchmarks/cix-i6.md).
 
+## I7 — Compact replay and cooperative compute
+
+- Fetched Gitea Xe `0c45044`; already merged. CIX has Panthor + Mesa PanVK 26.1.6 Mali-G720 MC10, vendor/device 13b5:c8700008, subgroup 16, two compute queues, signed packed dot accelerated, mixed signedness not accelerated. No `VK_EXT_external_memory_host` or HOST_CACHED type. Do not relax the Intel import guard. Investigate opt-in native coherent dense Vulkan work concurrent with NPU and CPU, with a numerical gate before full-model use. Preserve the existing deployed service until gates pass.
+- Replay strategy: use an explicit final-row hidden-state snapshot in compact mode and recompute only the head on exact prompt hits. Never cache a sampled token. Keep the noncompact N−1 reference behavior. Compare cold and cached IDs with and without speculation.
+
+- Compact final-stream checkpoint implemented (opt-out `QWEN4_NO_HEAD_REPLAY=1`); no sampled token is reused. With service stopped and refcnt zero, matched 64-token code and prose outputs cold vs exact replay in all four target/MTP2 cells. Replay evaluated 0 prompt rows; 11.508/12.090 ms target and 6.995/7.157 ms MTP2. Code matched across modes, prose still differed between target and MTP. Service restored healthy. Evidence `$PROJECT_TMP_ROOT/i7/replay.*`.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.

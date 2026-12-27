@@ -251,6 +251,19 @@ int main(void) {
         CHECK(qwen4_session_longest_prefix_hit(&s, ids, length) == (size_t)pos);
         ids[pos] = 0;
     }
+    int full = session_find_exact_ckpt(&s, ids, 26624);
+    CHECK(full >= 0);
+    setenv("QWEN4_COMPACT_HC", "1", 1);
+    qwen4_refresh_compact_hc();
+    unsetenv("QWEN4_NO_HEAD_REPLAY");
+    CHECK(qwen4_session_longest_prefix_hit(&s, ids, 26624) < 26624);
+    s.ckpts[full]->has_head_streams = 1;
+    CHECK(qwen4_session_longest_prefix_hit(&s, ids, 26624) == 26624);
+    ids[26623] = 1;
+    CHECK(qwen4_session_longest_prefix_hit(&s, ids, 26624) < 26624);
+    ids[26623] = 0;
+    setenv("QWEN4_NO_HEAD_REPLAY", "1", 1);
+    CHECK(qwen4_session_longest_prefix_hit(&s, ids, 26624) < 26624);
     /* Deprioritised victims must not cause another reservation to be recycled. */
     s.ckpts[0]->priority = 0;
     int first = session_alloc_ckpt_idx(&s);
