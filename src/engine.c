@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "engine.h"
-#include "npu_prefill.h"
+#include "npu.h"
 #include "hw_caps.h"
 #include "quant.h"
 
@@ -469,7 +469,6 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     const size_t total_assign = cap * QWEN4_TOP_K;
     const size_t q8k_in_row   = (QWEN4_N_EMBD / 256u) * 292u;
     const size_t q8k_act_row  = (QWEN4_FFN_EXP / 256u) * 292u;
-    const size_t max_tiles    = (total_assign / 4u) + 256u;
 
     float        *sc  = realloc(ctx->moe_scores,      cap * QWEN4_N_EXPERTS * sizeof(float));
     int          *sid = realloc(ctx->moe_sel_ids,     total_assign * sizeof(int));
@@ -482,7 +481,7 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
     size_t       *at  = realloc(ctx->moe_assign_tok,  total_assign * sizeof(size_t));
     int          *as  = realloc(ctx->moe_assign_slot, total_assign * sizeof(int));
     float        *aeo = realloc(ctx->moe_all_exp_out, total_assign * QWEN4_N_EMBD * sizeof(float));
-    const size_t tile_bytes = max_tiles * sizeof(npu_moe_tile);
+    const size_t tile_bytes = npu_tile_bytes(total_assign);
     void *ntl = tile_bytes > ctx->moe_accel_bytes
               ? realloc(ctx->moe_accel_tiles, tile_bytes) : ctx->moe_accel_tiles;
 
@@ -501,7 +500,7 @@ static int engine_ensure_moe_ws(forward_pass_ctx *ctx, size_t n_rows) {
         ctx->moe_accel_tiles = ntl;
         if (tile_bytes > ctx->moe_accel_bytes) ctx->moe_accel_bytes = tile_bytes;
     }
-    if (!sc || !sid || !sw || !sho || !npa || !aq || !aa || !acq || !at || !as || !aeo || !ntl) {
+    if (!sc || !sid || !sw || !sho || !npa || !aq || !aa || !acq || !at || !as || !aeo || (tile_bytes && !ntl)) {
         return -1;
     }
     qwen4_advise_huge(aa,  total_assign * QWEN4_FFN_EXP * sizeof(float));
@@ -1197,7 +1196,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 if (npu_submitted && pass == 0) (void) npu_wait_async(ctx->npu_prefill);
                 return -1;
             }
-            if (ctx->npu_prefill) ctx->npu_prefill->routed_cpu_rows += (uint64_t) total_cpu_rows;
+            npu_count_cpu(ctx->npu_prefill, total_cpu_rows);
         }
 
         if (pass == 0 && npu_submitted) {

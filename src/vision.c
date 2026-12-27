@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "vision.h"
-#include "npu_prefill.h"
+#include "npu.h"
 #include "quant.h"
 
 #include <math.h>
@@ -1016,9 +1016,9 @@ int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
         const qwen4_vis_block_t *blk = &ctx->blocks[il];
 
         if (fast_q8_path) {
-            if (ctx->npu && ctx->npu->ready && n_pos >= NPU_DENSE_MIN_ROWS) {
+            if (npu_can_dense(ctx->npu, n_pos)) {
                 layernorm_rows(hidden, cur, blk->ln1_w, blk->ln1_b, n_pos, n_embd, ctx->ln_eps);
-                if (npu_run_dense_q8_0(ctx->npu, 256 + il * 2 + 0, cur, (const uint8_t *) blk->qkv_w,
+                if (npu_run_dense_q8_0(ctx->npu, npu_vision_slot(il, 0), cur, (const uint8_t *) blk->qkv_w,
                                        qkv, n_pos, 3u * n_embd, n_embd) != 0) {
                     quant_f32_to_q8_rows(cur, aq8, n_pos, n_embd);
                     if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->qkv_w, qkv,
@@ -1041,8 +1041,8 @@ int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
         vis_flash_attn(qkv, rope_cs, kv_pack, attn_out, n_pos, n_heads, d_head, kq_scale);
 
         if (fast_q8_path) {
-            if (!(ctx->npu && ctx->npu->ready && n_pos >= NPU_DENSE_MIN_ROWS &&
-                  npu_run_dense_q8_0(ctx->npu, 256 + il * 2 + 1, attn_out, (const uint8_t *) blk->out_w,
+            if (!(npu_can_dense(ctx->npu, n_pos) &&
+                  npu_run_dense_q8_0(ctx->npu, npu_vision_slot(il, 1), attn_out, (const uint8_t *) blk->out_w,
                                      cur, n_pos, n_embd, n_embd) == 0)) {
                 quant_f32_to_q8_rows(attn_out, aq8, n_pos, n_embd);
                 if (vis_q8_prequant_gemm(aq8, (const uint8_t *) blk->out_w, cur,

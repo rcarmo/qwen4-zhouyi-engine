@@ -42,9 +42,9 @@ static inline int gpu_vis_q8(const uint8_t *aq8, const uint8_t *w_q8, float *C, 
 }
 
 static inline void gpu_release_vision(qwen4_vision_ctx *ctx) {
-    for (int i = 0; i < ctx->n_xe_arenas; i++) {
-        if (ctx->xe_arena_anchors[i]) {
-            qwen4_xe_release_arena_containing(ctx->xe_arena_anchors[i]);
+    for (int i = 0; i < ctx->n_gpu_arenas; i++) {
+        if (ctx->gpu_arena_anchors[i]) {
+            qwen4_xe_release_arena_containing(ctx->gpu_arena_anchors[i]);
         }
     }
 }
@@ -73,7 +73,7 @@ static inline void gpu_bind_vision(qwen4_vision_ctx *ctx, const gguf_file *sh0, 
                     lens[cnt++] = (size_t) ctx->n_embd * (b->ffn_down_k_pad / 32u) * 34u;
                 }
                 if (qwen4_xe_setup_dense_spans(cnt, srcs, lens, outs) == 0) {
-                    ctx->xe_arena_anchors[ctx->n_xe_arenas++] = outs[0];
+                    ctx->gpu_arena_anchors[ctx->n_gpu_arenas++] = outs[0];
                     size_t idx = 0;
                     for (int il = b0; il < b1; il++) {
                         qwen4_vis_block_t *b = &ctx->blocks[il];
@@ -97,7 +97,7 @@ static inline void gpu_bind_vision(qwen4_vision_ctx *ctx, const gguf_file *sh0, 
                 };
                 const uint8_t *mouts[2] = { NULL, NULL };
                 if (qwen4_xe_setup_dense_spans(2u, msrcs, mlens, mouts) == 0) {
-                    ctx->xe_arena_anchors[ctx->n_xe_arenas++] = mouts[0];
+                    ctx->gpu_arena_anchors[ctx->n_gpu_arenas++] = mouts[0];
                     ctx->mm0_w = mouts[0];
                     ctx->mm2_w = mouts[1];
                 } else {

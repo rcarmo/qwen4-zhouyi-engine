@@ -53,7 +53,7 @@
 #include "agent_tools.h"
 #include "gpu_runtime.h"
 #include "engine.h"
-#include "npu_prefill.h"
+#include "npu.h"
 #include "quant.h"
 #include "gguf.h"
 #include "hw_caps.h"
@@ -2190,9 +2190,7 @@ struct server_ctx {
     int                compact_mmproj;
     qwen4_session      session;
 
-    zhouyi_dev         npu_dev;
-    prefill_ctx        npu_prefill;
-    int                npu_opened;
+    npu_session        device;
     int                npu_ready;
 
     pthread_mutex_t    infer_lock;
@@ -2275,10 +2273,10 @@ static void publish_stats(server_ctx *srv) {
         if (s->ckpts[i] && s->ckpts[i]->valid) m.checkpoints++;
     forward_pass_engram_stats(&srv->engine, &m.engram_hits, &m.engram_misses);
     if (srv->npu_ready) {
-        const prefill_ctx *n = &srv->npu_prefill;
-        m.dense_jobs = n->completed_dense_jobs;
-        m.moe_jobs = n->completed_gate_jobs + n->completed_up_jobs + n->completed_down_jobs;
-        m.routed_rows = n->routed_npu_rows;
+        const npu_stats n = npu_counters(srv->engine.npu_prefill);
+        m.dense_jobs = n.dense;
+        m.moe_jobs = n.moe;
+        m.routed_rows = n.routed;
     }
     pthread_mutex_lock(&srv->exec_mu);
     srv->stats = m;
@@ -4625,11 +4623,7 @@ int main(int argc, char **argv) {
         }
     }
     int cpu_only = 0;
-#if defined(QWEN4_REAL_AIPU_UAPI)
-    int use_npu = (!getenv("QWEN4_NO_NPU") && access("/dev/aipu", R_OK | W_OK) == 0) ? 1 : 0;
-#else
-    int use_npu = 0;
-#endif
+    int use_npu = npu_default_enabled();
     int use_xe = gpu_default_enabled();
     int ngram_n = 6;
     int ngram_m = 127;
@@ -4917,21 +4911,13 @@ int main(int argc, char **argv) {
     }
 
     if (use_npu) {
-        if (zhouyi_open(&srv->npu_dev, "/dev/aipu") == 0) {
-            srv->npu_opened = 1;
-            if (prefill_init(&srv->npu_prefill, &srv->npu_dev, 0, "assets/q4m_24x512x2048") == 0) {
-                srv->npu_ready = 1;
-                srv->engine.npu_dev = &srv->npu_dev;
-                srv->engine.npu_prefill = &srv->npu_prefill;
-                if (srv->mtp_ready) {
-                    srv->mtp.qsa.npu = &srv->npu_prefill;
-                    srv->mtp.hc_attn.npu = &srv->npu_prefill;
-                }
-                if (srv->vision_ready) {
-                    srv->vision.npu = &srv->npu_prefill;
-                }
-            }
+        srv->engine.npu_prefill = npu_start(&srv->device);
+        srv->npu_ready = srv->engine.npu_prefill != NULL;
+        if (srv->mtp_ready) {
+            srv->mtp.qsa.npu = srv->engine.npu_prefill;
+            srv->mtp.hc_attn.npu = srv->engine.npu_prefill;
         }
+        if (srv->vision_ready) srv->vision.npu = srv->engine.npu_prefill;
     }
 
     if (qwen4_session_init(&srv->session, &srv->engine, srv->mtp_ready ? &srv->mtp : NULL) != 0) {
@@ -4945,8 +4931,7 @@ int main(int argc, char **argv) {
         pthread_cond_destroy(&srv->exec_cv_done);
         pthread_cond_destroy(&srv->exec_cv_req);
         pthread_mutex_destroy(&srv->exec_mu);
-        if (srv->npu_ready) prefill_cleanup(&srv->npu_prefill);
-        if (srv->npu_opened) zhouyi_close(&srv->npu_dev);
+        (void)npu_stop(&srv->device);
         qwen4_vision_free(&srv->vision);
         qwen4_mtp_cleanup(&srv->mtp);
         forward_pass_cleanup(&srv->engine);
@@ -5150,7 +5135,6 @@ shutdown:
     pthread_cond_destroy(&srv->exec_cv_req);
     pthread_mutex_destroy(&srv->exec_mu);
     srv->engine.npu_prefill = NULL;
-    srv->engine.npu_dev = NULL;
     srv->mtp.qsa.npu = NULL;
     srv->mtp.hc_attn.npu = NULL;
     srv->vision.npu = NULL;
@@ -5164,8 +5148,7 @@ shutdown:
         free(srv->vis_cache[i].embd);
     }
     qwen4_session_cleanup(&srv->session);
-    if (srv->npu_ready) prefill_cleanup(&srv->npu_prefill);
-    if (srv->npu_opened) zhouyi_close(&srv->npu_dev);
+    (void)npu_stop(&srv->device);
     qwen4_vision_free(&srv->vision);
     qwen4_mtp_cleanup(&srv->mtp);
     forward_pass_cleanup(&srv->engine);
