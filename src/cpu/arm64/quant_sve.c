@@ -1421,8 +1421,53 @@ static inline void cix_pack_q8k_pair(const uint8_t *y0, const uint8_t *y1,
     }
 }
 
-/* Armv8.6 `vusmmlaq_s32` (`32 MACs/insn`) Mx4 `q2h` multi-row head (`M = 2..8`):
- * Pure register-blocked `2x2` tiles, zero stack spills, and ZERO horizontal reductions! */
+/* Four verification rows by two vocabulary columns. Interleave the compressed
+ * bytes first; both activation pairs then reuse the same unpacked weights.
+ * Keep the two block FMAs and the bias FMAs in the original order. */
+static inline void q2h_four_by_two(const cix_q8_pack2_blk *pk, size_t stride,
+                                   const float *a2, const float *bias, size_t as,
+                                   const uint8_t *w, size_t ws, size_t pairs,
+                                   size_t rows, float *out) {
+    float32x4_t sum[2] = {vdupq_n_f32(0), vdupq_n_f32(0)};
+    float32x4_t offset[2] = {vdupq_n_f32(0), vdupq_n_f32(0)};
+    const uint8x16_t mask = vdupq_n_u8(3);
+    for (size_t p = 0; p < pairs; ++p, w += 20) {
+        uint64x2_t x = vreinterpretq_u64_u8(vld1q_u8(w + 4));
+        uint64x2_t y = vreinterpretq_u64_u8(vld1q_u8(w + ws + 4));
+        uint8x16_t lo = vreinterpretq_u8_u64(vzip1q_u64(x, y));
+        uint8x16_t hi = vreinterpretq_u8_u64(vzip2q_u64(x, y));
+        for (size_t h = 0; h < 2; ++h) {
+            const size_t b = 2*p + h;
+            float d0 = f16_to_f32_fast(i8mm_rd16(w + 2*h));
+            float d1 = f16_to_f32_fast(i8mm_rd16(w + ws + 2*h));
+            float32x4_t wd = {d0, d0, d1, d1};
+            uint8x16_t q0 = vandq_u8(lo, mask), q1 = vandq_u8(hi, mask);
+            uint8x16_t q2 = vandq_u8(vshrq_n_u8(lo, 2), mask), q3 = vandq_u8(vshrq_n_u8(hi, 2), mask);
+            for (size_t g = 0; g < 2; ++g) {
+                const cix_q8_pack2_blk *a = pk + g*stride + b;
+                int32x4_t s = vusmmlaq_s32(vdupq_n_s32(0), q0, vld1q_s8(a->qs[0]));
+                s = vusmmlaq_s32(s, q1, vld1q_s8(a->qs[1]));
+                s = vusmmlaq_s32(s, q2, vld1q_s8(a->qs[2]));
+                s = vusmmlaq_s32(s, q3, vld1q_s8(a->qs[3]));
+                const size_t i = 2*g*as + b, j = (2*g+1 < rows) ? i+as : i;
+                float32x4_t ad = {a2[i], a2[j], a2[i], a2[j]};
+                float32x4_t ab = {bias[i], bias[j], bias[i], bias[j]};
+                sum[g] = vfmaq_f32(sum[g], vcvtq_f32_s32(s), vmulq_f32(wd, ad));
+                offset[g] = vfmaq_f32(offset[g], wd, ab);
+            }
+            lo = vshrq_n_u8(lo, 4);
+            hi = vshrq_n_u8(hi, 4);
+        }
+    }
+    for (size_t g = 0; g < 2; ++g) {
+        float32x4_t v = vaddq_f32(sum[g], offset[g]);
+        float32x2x2_t t = vzip_f32(vget_low_f32(v), vget_high_f32(v));
+        vst1_f32(out + g*8, t.val[0]);
+        if (2*g+1 < rows) vst1_f32(out + g*8 + 4, t.val[1]);
+    }
+}
+
+/* Armv8.6 I8MM coarse head for one to eight rows. */
 void cix_q2h_mx4_i8mm(const cix_q8_pack2_blk *pk, size_t nb_stride,
                       const float *a2_base, size_t a_stride, const float *abias_base,
                       size_t valid_m, const uint8_t *w4, size_t q2h_stride, size_t npairs,
@@ -1495,14 +1540,13 @@ void cix_q2h_mx4_i8mm(const cix_q8_pack2_blk *pk, size_t nb_stride,
         return;
     }
 
-    const size_t n_grp = (valid_m + 1u) / 2u;
-    for (size_t g = 0; g < n_grp; g++) {
-        size_t m0 = 2u * g;
-        size_t gm = (m0 + 2u <= valid_m) ? 2u : 1u;
-        cix_q2h_mx4_i8mm(pk + g * nb_stride, nb_stride,
-                         a2_base + m0 * a_stride, a_stride, abias_base + m0 * a_stride,
-                         gm, w4, q2h_stride, npairs, out_m4 + m0 * 4u);
-    }
+    const size_t rows = valid_m < 4 ? valid_m : 4;
+    for (size_t c = 0; c < 4; c += 2)
+        q2h_four_by_two(pk, nb_stride, a2_base, abias_base, a_stride, w4 + c*q2h_stride,
+                        q2h_stride, npairs, rows, out_m4 + c);
+    if (valid_m > 4)
+        cix_q2h_mx4_i8mm(pk + 2*nb_stride, nb_stride, a2_base + 4*a_stride, a_stride,
+                         abias_base + 4*a_stride, valid_m - 4, w4, q2h_stride, npairs, out_m4 + 16);
 #undef Q2H_PAIR_STEP
 }
 

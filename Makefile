@@ -172,6 +172,19 @@ paths:
 validate-paths:
 	@bash "$(ENV_SH)" validate
 
+ifeq ($(CPU_ISA),arm64)
+ifneq ($(filter __ARM_FEATURE_MATMUL_INT8,$(TARGET_DEFINES)),)
+$(BUILD)/check_arm_head: $(OBJDIR)/check_arm_head.tool.o $(QUANT_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-arm-head bench-arm-head
+check-arm-head: $(BUILD)/check_arm_head
+	$(RUN_ENV) && "$<"
+bench-arm-head: $(BUILD)/check_arm_head
+	$(RUN_ENV) && "$<" --bench
+check-offline: check-arm-head
+endif
+endif
+
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 # The synthetic fixture includes the private attention kernels, like check_xe_safety.
 $(BUILD)/check_qsa: $(OBJDIR)/check_qsa.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
