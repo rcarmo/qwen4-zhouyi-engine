@@ -2,7 +2,7 @@
 
 **Single authoritative tracker.** Read [`AGENTS.md`](AGENTS.md) for operating rules and [`docs/architecture.md`](docs/architecture.md) (plus [`docs/npu-kernels.md`](docs/npu-kernels.md), [`docs/prefix-caching-and-speculation.md`](docs/prefix-caching-and-speculation.md), [`docs/benchmarks.md`](docs/benchmarks.md), and [`docs/pi-provider.md`](docs/pi-provider.md)) for the consolidated code map, exact `qwen4exp` math, Zhouyi v3 NPU launch contract, and benchmarks.
 
-**Picking this up?** Read the [CIX development handoff](docs/handoff-cix.md) for the live configuration, rollback, exact long-context fixtures and pending memory-traffic work. Continue from GitHub `main`.
+**CIX P1:** Start at [I12 — next experiments](#i12--cix-p1-review-and-next-experiments) on `main`. The [CIX runbook](docs/cix-runbook.md) covers the service, rollback and reproducible long-context tests. I10–I11 are diagnostic records, not a clean 32K comparison.
 
 **Completion rule:** Check `[x]` only after the verification command and measured result are recorded below. All implementation and optimization gates `A1–A3`, `B1–B2`, `C1–C3`, `D1–D3`, `E2–E4`, `F1–F5`, and `G1–G5` are complete.
 
@@ -317,10 +317,71 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 ## I9 — Handoff and branch consolidation
 
 - Fast-forwarded GitHub `main` from `b0096d4` to `aa8a612`, then safely deleted the two fully merged local work branches. `main` is the only local branch. Remote historical refs were not deleted; the mirrored Xe tip `0c45044` is already an ancestor.
-- Confirmed `/health`, running executable hash `b46751b3…`, the exact `dev-i8.conf` override, and `aipu` refcount 1 while serving. Legacy unit remains disabled/inactive. No redeploy or service interruption for the handoff. `/tmp/llama-cpp/i8/prior/` rollback binaries existed at inspection; the [handoff](docs/handoff-cix.md) includes a rebuild fallback if tmpfs is cleared.
-- **Ready, not yet benchmarked:** two raw source slices at `c57eda2` verified by the running tokenizer: 22,898 bytes → exactly 8,192 input tokens; 94,742 bytes → exactly 32,768. See the handoff for hashes, public-source reconstruction, build/stop conditions, and the controlled no-GPU vs sparse-6% run. No long generation job is running.
+- Confirmed `/health`, running executable hash `b46751b3…`, the exact `dev-i8.conf` override, and `aipu` refcount 1 while serving. Legacy unit remains disabled/inactive. No redeploy or service interruption for the handoff. `/tmp/llama-cpp/i8/prior/` rollback binaries existed at inspection; the [runbook](docs/cix-runbook.md) includes a rebuild fallback if tmpfs is cleared.
+- **Ready, not yet benchmarked:** two raw source slices at `c57eda2` verified by the running tokenizer: 22,898 bytes → exactly 8,192 input tokens; 94,742 bytes → exactly 32,768. (The 8K pair was measured in I10 and corrected in I11; the 32K pair is in I11.) See the handoff for hashes, public-source reconstruction, build/stop conditions, and the controlled no-GPU vs sparse-6% run. No long generation job is running.
 - **Next implementation:** profile/coalesce repeated KV transfers in Mali sparse attention before pursuing resident buffers; isolate GDN state staging, compare against WY and preserve CoW/fallback ownership. Diagnose cross-mode compact drift independently. Do not infer throughput from the projected 8K/32K GPU fixture or promote GPU dense/GDN based on it.
 - Handoff verification on `main`: `make -j6 GPU_BACKEND=mali NPU_BACKEND=cix all check-offline check-webui check-repair` passed without stopping the service. Re-ran the documented fixture generator against `/tokenize`; byte hashes and both exact input lengths passed. Verified tracked relative links and `bash -n` on the handoff shell blocks.
+
+## I10 — Full-model 8K measurement (Mali build at `c57eda2`, 27 Dec 2026)
+
+- Owner authorised service use for the measurement. Re-verified the prepared fixtures against the live `/tokenize` before the stop: `$PROJECT_TMP_ROOT/i9/8192.txt` (`f8d9f0a8…`, 22,898 B) → 8,192 tokens and `32768.txt` (`bff65c79…`, 94,742 B) → 32,768 tokens. `HEAD 336aea5` has no source change vs `c57eda2`, and `$PROJECT_TMP_ROOT/build/qwen4-zhouyi-engine-571790171-host-aarch64-mali/engine_{main,server}` were bit-identical to the staged pair.
+- Stopped `qwen4-zhouyi-engine.service` at an idle boundary, `aipu` refcount 0; backed up the staged `engine_main` (`f8f8fda7…`), `engine_server` (`b46751b3…`) and `dev-i8.conf` to `$PROJECT_TMP_ROOT/qwen4-rollback.1xPu5FoI`.
+- Each run: `tools/mali_freq.py "$BUILD-mali/engine_main" --npu [--gpu] --compact-hc --temp 0 --spec-type ngram-simple,draft-mtp --mtp-model mtp-Qwen4-35B-A3B-Q8_0.gguf --prompt-file 8192.txt --max-tokens 32 --repeat-warm 1` (3 Q2_K shards) with `QWEN4_CTX_SIZE=65536 QWEN4_NPU_MOE_AUTO=1 QWEN4_PROFILE=1 QWEN4_PROFILE_GPU=1 QWEN4_PROFILE_MOE=1 QWEN4_MALI_COLS=0 QWEN4_MALI_GDN=0 QWEN4_MALI_QSA_PCT=6`, `QWEN4_NPU_MOE_PCT/NO_NPU/NO_XE/NO_HEAD_REPLAY/PREFILL_CHUNK` unset; `npu` = `QWEN4_MALI_QSA=0`, `sparse6` = `QWEN4_MALI_QSA=1` + `--gpu`. Order: `npu`, `sparse6` (round 1); `sparse6`, `npu` (round 2). Logs: `$PROJECT_TMP_ROOT/i9/8192-{npu,sparse6}-r{1,2}.log`.
+
+**Raw observations, not promotion results.** Both orders saw variable load. Each generation returned 32 tokens; 31 were timed after prefill. See I11 before interpreting any delta.
+
+| Run | Prefill 8,192 eval | Decode (31 timed) | Warm replay prefill | Warm replay decode | `npu_moe` / rows | Output IDs |
+|---|---|---|---|---|---|---|
+| r1 `npu` | 136,340.5 ms = **60.085 tok/s** | 51.234 ms/tok = 19.518 tok/s | 6.985 ms (8,192 cached) | 50.595 ms/tok = 19.765 tok/s | 24,282 / 771,189 | A |
+| r1 `sparse6` | 146,646.5 ms = **55.862 tok/s** | 60.576 ms/tok = 16.508 tok/s | 7.002 ms | 70.658 ms/tok = 14.153 tok/s | 25,614 / 813,533 | A |
+| r2 `sparse6` | 140,636.3 ms = **58.250 tok/s** | 55.162 ms/tok = 18.128 tok/s | 7.038 ms | 54.760 ms/tok = 18.262 tok/s | 24,966 / 792,977 | B (token 31 `66` vs `65`) |
+| r2 `npu` | 131,675.9 ms = **62.213 tok/s** | 49.943 ms/tok = 20.023 tok/s | 6.977 ms (8,192 cached) | 50.635 ms/tok = 19.749 tok/s | 23,676 / 752,166 | A |
+
+- Observed cold deltas (sparse minus no GPU): prefill +10.31/+8.96 s, decode +9.34/+5.22 ms per timed token. **Correction in I11:** do not attribute the full differences to Mali. All sparse calls returned `rc=0`; dense and GDN were disabled. Chunks were 5 × 1,344 + 768 + 704.
+- Per sparse process: 60 prefill submissions plus 40 across cold and replay decode. GPU runtime-active 15.165/14.901 s, mostly at 1 GHz. The `npu` controls reported `active_ms=0` and no GPU samples.
+- Cross-run note: `npu` r1/r2 and `sparse6` r1 produced identical 32 IDs; `sparse6` r2 differed only at token 31 (`66` vs `65`), with `mtp=11/11`, `target_passes=9` vs `mtp=9/11`, `target_passes=10`. Same binary and flags; adaptive NPU row splits also varied between npu runs (24,282 vs 23,676 MoE jobs). This is the known compact-mode/speculation determinism caveat, not a new divergence class.
+- Service restarted after confirming refcount 0: `/health` `ok` (NPU, MTP, n-gram ready), slot idle at `n_ctx 131072`, staged hash `b46751b3…`, `aipu` refcount 1; legacy unit inactive. No defaults, overrides or binaries changed. The 32K pair was run later (I11).
+
+## I11 — Long-context diagnosis (27 Dec 2026)
+
+**No clean 32K pair.** Same build and settings as I10, 32,768 verified prompt tokens (`32768.txt`, `bff65c79…`), 24 × 1,344 + 512. Ran `bash /tmp/llama-cpp/i9/runbench.sh MODE TAG 32768` serially with service inactive and driver refcount zero. Checked `metrics:`, `token_ids:`, `speculative:`, `profile forward`, `route`, `vk_mix`, `mali: sparse`, `devfreq` and process load. Raw files below are relative to `/tmp/llama-cpp/i9/`. No aggregate speedup is established.
+
+- **Usable single observation:** `32768-sparse6-r1.log` (17:37 rerun), 25 chunks, HC 2.69–3.02 s for full chunks after warm-up. Prefill **551,045.799 ms (59.465 tok/s)**, decode **52.571 ms/tok (19.022 tok/s)**, 32 IDs/31 timed; exact replay cached all 32,768, 7.047 ms prefill and 51.559 ms/tok. Cold/replay IDs matched. 93,480 NPU MoE jobs, 2,968,588 routed rows. 13 target passes, MTP 18/22, no n-gram proposals. No GPU decode submissions (T≤4). `eos=248046` reports the tokenizer setting, not a generated EOS.
+- **Excluded from throughput comparisons:** `32768-npu-r1.log` slowed during chunks 11–21; `32768-npu-r2.log` during the later chunks and decode. The first sparse attempt (`32768-sparse6-r1.contaminated.log`) and `8192-npu-{pin1,pin2,r3}.log` also overlapped external builds/tests. Pinning the engine did not isolate shared CPUs. Across the two NPU controls and the sparse rerun, cold IDs first differ at **token 19** (1-based: `1176` vs `12524`); adaptive route assignments and target pass counts also differed. These are not quality or retrieval tests.
+- **19:13 UTC retry:** first launcher declined with service active (no inference). The corrected idle-stop launch completed `32768-npu-r4.log` with `DONE … rc=ok`, `devfreq … exit=0`, but `extcpu-run4.txt` (`/proc/stat` minus engine CPU time, sampled every 2 s) showed ~4 other busy cores for several minutes. Discarded; no new sparse leg. The watcher exited without restoring service. After verifying exit and refcount 0, stopped the sampler and restored the unchanged unit. `/health` OK, MTP/n-gram/NPU ready, `/slots` idle at 131072, refcount 1, staged CLI/server and running server hashes match the runbook. Legacy unit disabled/inactive; preview inactive. No watcher or generation left running.
+
+### What the profiles show
+
+- **8K prefill:** the first chunk cannot use sparse attention, yet took 25.95/22.17 s with sparse enabled vs 21.87/20.39 s without. HC and MoE account for most of this. Chunks 4–7 aggregate to 66.16/67.11 vs 67.06/66.50 s. The raw prefill penalty in I10 is confounded.
+- **32K diagnostic only:** match positions with HC ≤3.2 s on both sides, excluding warm-up; take the faster eligible `npu` profile at each position. Positions 2–11, 15, 24, 25 (13/25): sparse minus control median QSA **−80 ms** (−154…+180), total **−348 ms**, HC **−100 ms**, MoE **−125 ms**. The largest positive QSA delta was chunk 24. HC and MoE do not use Mali here; the imbalance rules out attributing the total to sparse. The QSA difference is small relative to a full chunk and not a measured end-to-end gain.
+- **8K decode:** each generation made two 8-token n-gram proposals. With the anchor, `T=9` schedules `max(1, floor(9×0.06))=1` GPU row per QSA layer. Two passes × ten layers × cold/replay = **40 single-row calls per process**. Round 2 QSA at T=9 took **142.6–158.6 ms** vs **59.1–60.7 ms** without GPU. T=4 medians were 22.43 vs 22.39 ms. This identifies costly small dispatches, not an exact causal estimate of the whole decode delta. Tree forks bypass the split; eligibility also requires compact mode, opt-in and `2052 ≤ pos+rows ≤ 65536`.
+
+### Sparse staging audit
+
+`attention_mix` in `src/layers.c` selects the suffix on CPU. `src/mali/gpu_mixers.h` passes the full FP16 K/V prefix (2 KiB/token/layer), queries and selected indices to `qwen4_vk_mix` in `src/xe/xe_backend.c`. Under the Vulkan lock it stages into shared scratch, submits, runs the CPU tail, waits on the fence and reads back in finite-checked 32 KiB strips. `overlap_ms` includes the callback and wait; it is **not GPU execution time**. Devfreq runtime-active time is also not a per-dispatch timer.
+
+| Fixture / GPU rows | Calls per process | Mean stage / overlap / read (ms per call) |
+|---|---:|---|
+| 8K / 80 | 40 | 1.25–1.30 / 297.8–299.8 / 0.11–0.22 |
+| 8K / 46, 42 | 10 each | 1.18–1.20 / 203.6–204.9 / 0.07; 1.66–1.67 / 185.2–186.7 / 0.07 |
+| 8K / 1 (decode) | 40 | 1.18–1.19 / 12.6–14.5 / 0.03–0.57 |
+| 32K / 80 | 230 | 3.46 / 413.9 / 0.14 |
+| 32K / 30 | 10 | 4.41 / 201.1 / 0.05 |
+
+32K: `sum(cells) × 2048` = **8,901,099,520 bytes** copied for KV. Across 240 submissions: stage 840.7 ms, overlap 97.218 s, readback 32.65 ms; active 59.372 s, 5,060 active samples at 1 GHz. Even eliminating the entire measured stage would save only **0.15%** of this prefill directly, ignoring any bandwidth contention. Defer resident KV and double buffering.
+
+## I12 — CIX P1 review and next experiments
+
+**27 Dec 2026, documentation review only.** Both fixtures ran and the staging audit is complete. A quiet repeat and long-context quality checks remain open. The [runbook](docs/cix-runbook.md) replaces the one-off handoff. **Live:** adaptive NPU + sparse6; dense/GDN GPU off. **Recommendation, not deployed:** leave adaptive NPU on and disable sparse QSA pending the first test below. No new code, weights or defaults deployed.
+
+1. [ ] **Keep verify off Mali.** Test an explicit prefill-only split vs no GPU and current sparse6. T≥64 alone would still admit long copy verifications (up to 127 drafts + anchor). Pass the call purpose to the provider or test a conservative cutoff above the maximum verify batch. Verify zero decode submissions (including T=8/9 and wide copies), nonzero eligible prefill calls, the 2052 crossing, tails and CPU fallback. Repeat 8K in both orders; reserve an uninterrupted window for 32K. Test fixed routed budget separately to distinguish adaptive routing drift from GPU effects.
+2. [ ] **Find the best verify width before writing another drafter.** With GPU off, compare `--ngram-n 6 --ngram-m 6`, `7`, `8` (T≤7/8/9) and the adaptive default `127` on identical copy-heavy code, tool turns and non-copy prose. `k_adaptive_widths` starts at 8 proposals, not 8 rows. T=8 changes CPU attention scheduling (`attention_cpu_range`); T=9 also leaves the compact Q2H path (`score_streams` and `matmul_q2h_trunk_q8_0_rows` cap at 8). In `8192-npu-r2.log` median T=9 head was 34.34 ms (4 passes); **no T=8 sample**. Short caps also suppress adaptive growth. Record actual widths, accepted/offered, target passes, head/QSA time, and wall time per emitted token. Do not equate shorter steps with faster generation. If the head dominates, test a tiled 8+1 compact scan against full Q8 before changing the cap; scratch arrays are sized for eight and shortlist scoring can change IDs.
+3. [ ] **Isolate compact drift.** Reuse the [I6 fixtures](docs/benchmarks/cix-i6.md). On CPU, compare target-only and speculative at a fixed teacher-forced prefix, compact vs `QWEN4_TRUNK_FULL_Q8_HEAD=1` vs noncompact. Hold the thread team fixed (Q2H shortlists are per worker). Capture first divergent row, top-two margin, reference winner shortlist membership and logits. Then add fixed NPU share, adaptive NPU and GPU one at a time. Check cold/replay IDs, cancellation, tree2 sibling selection, partial accepts, structured long retrieval and Pi cross-turn cache reuse before promotion.
+4. [ ] **Profile Arm GDN and MoE before further GPU work.** In the 32K sparse rerun the `profile forward` prefill sums were MoE 172.05 s, GDN 160.39 s, QSA 135.86 s, HC 68.77 s. `route` summed 1.59 s submit and 3.59 s exposed wait over 1,000 blocks; these are inside MoE, not extra time. Separate CPU expert work by rows/expert and unique expert count; for GDN separate projections, WY recurrence and snapshot exports. On short T=2–4 measure CoW slab writes vs projection cost before trying lazy anchor reconstruction on rejection. Preserve exact restoration/fast-forward and compare GPU recurrence to fused WY, not direct recurrence. Keep width-one decode on A720.
+
+**DFlash2 decision:** defer a port. There is no measured DFlash2 result on this build. `sha256sum -c SHA256SUMS` in `/home/me/models/Qwen4-35B-A3B-Dflash2/` verified both RadixArk GGUFs. The 8 Dec [llama.cpp comparison](docs/prefix-caching-and-speculation.md#cix-verification-widths-and-dflash2) used **UD-IQ4_XS**, not this Q2_K. This engine has no DFlash2 execution path. Its CPU verifier improvements would require integration; the old fork does not inherit them. Zhouyi MoE needs ≥16 batch rows and adaptive routing ≥256. Neither a T=9 n-gram trace nor a synthetic T=8 head scan measures a DFlash2 step. Reopen only with matched Q2_K acceptance by position and measured T=2/4/8 verification, tap, draft and catch-up costs vs MTP2 + ranked n-gram on the same prompts.
+
+**Verification:** `bash -n` passed for all six runbook shell blocks. Ran the read-only service check and fixture generator, verified both SHA-256 digests and live `/tokenize` counts (8,192 and 32,768), and `cmp` matched the I9 inputs. Checked relative links, new section anchors and `git diff --check`. No restage or additional full-model run for this review.
 
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
@@ -330,7 +391,7 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - [x] **`vllm#75424` dual/multi-offset in-pass checkpoint export & branched KV tails** — adapted & verified bit-exact.
 - [x] **`vllm#75697` reasoning-aware prefix-cache eviction & tool-loop lineage** — adapted & verified in `check-shards` and live `pi` sessions.
 - [x] **Dynamic host topology, ISA, and RAM auto-discovery (`src/hw_caps.h`, `Makefile`)** — complete.
-- [ ] **`Qwen4-35B-A3B-Dflash2` 5-layer parallel block drafter** — rejected after roofline audit (`412 MiB` 5-layer dense drafter vs `68 MiB` sparse `blk.40`; `+25.8 ms`/row MoE unsharing makes `T=8` `~292 ms`, yielding `9.7–15.0 tok/s` even at GB300 `AL` and losing `blk.40`'s `16 MiB` KV-only prefill shortcut).
+- [ ] **DFlash2** — deferred; see [I12](#i12--cix-p1-review-and-next-experiments). The earlier roofline was an estimate, not Q2_K acceptance or throughput.
 - [ ] **Zhouyi vector-unit width-1 decode** — rejected per `qwen4-zhouyi-serving.md` (`2.4–4.5x` slower than Cortex-A720 SVE2 on `M=1`).
 - [ ] **Python/socket sidecar worker & `run-cix.sh` freeze/thaw** — superseded by standalone pure-C engine.
 
