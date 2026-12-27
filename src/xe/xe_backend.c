@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "xe_backend.h"
+#include "vk_mixer.h"
 #include "hw_caps.h"
 #include "xe_q8_0_spv.h"
 #include "xe_moe_spv.h"
@@ -72,6 +73,8 @@ struct qwen4_xe_ctx {
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline, q8_batch_pipeline[5], moe_pipeline[4];
+    VkPipeline mixers[VK_MIX_COUNT];
+    int subgroup_shuffle;
     VkDescriptorPool descriptor_pool;
     VkDescriptorSet set;
     VkCommandBuffer cmd;
@@ -391,6 +394,7 @@ static int xe_check_device(qwen4_xe_ctx *ctx, size_t page) {
         .pNext = VK_ENGINE_IMPORT_HOST ? (void *)&host : (void *)&m4 };
     vkGetPhysicalDeviceProperties2(ctx->physical, &p);
     ctx->limits = p.properties.limits;
+    ctx->subgroup_shuffle = (v11.subgroupSupportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
     const VkSubgroupFeatureFlags req_sg = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
     if ((VK_ENGINE_IMPORT_HOST && (!host.minImportedHostPointerAlignment || host.minImportedHostPointerAlignment > UINT32_MAX)) ||
         v11.subgroupSize < 8u || (ctx->batch_local_y && (v11.subgroupSize != 16u ||
@@ -572,6 +576,8 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         for (unsigned p = 0; p < 4; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
         for (unsigned p = 0; p < 5; ++p) if (ctx->q8_batch_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline[p], NULL);
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
+        for (unsigned i = 0; i < VK_MIX_COUNT; ++i)
+            if (ctx->mixers[i]) vkDestroyPipeline(ctx->device, ctx->mixers[i], NULL);
         if (ctx->pipeline) vkDestroyPipeline(ctx->device, ctx->pipeline, NULL);
         if (ctx->pipeline_layout) vkDestroyPipelineLayout(ctx->device, ctx->pipeline_layout, NULL);
         if (ctx->set_layout) vkDestroyDescriptorSetLayout(ctx->device, ctx->set_layout, NULL);
@@ -743,6 +749,77 @@ static qwen4_xe_ctx *xe_get_ctx(void) {
         g_xe = xe_create();
     }
     return g_xe;
+}
+
+static double xe_now_ms(void);
+
+int qwen4_vk_mix(enum vk_mixer_op op, const uint32_t *shader, size_t shader_bytes,
+                 const void *inputs[4], const size_t bytes[5], float *out,
+                 uint32_t rows, int (*work)(void *), void *arg) {
+    if (!g_xe_enabled || (unsigned)op >= VK_MIX_COUNT || !rows || rows > 512 || !out ||
+        !shader || !shader_bytes || !inputs || !bytes || bytes[4] % sizeof(float)) return 1;
+    const uint32_t groups = op == VK_MIX_GDN ? 2048u : rows * 16u;
+    int rc = 1, work_rc = 0;
+    pthread_mutex_lock(&g_xe_lock);
+    qwen4_xe_ctx *ctx = xe_get_ctx();
+    if (!ctx || !ctx->batch_local_y || ctx->quarantined || !ctx->subgroup_shuffle ||
+        ctx->limits.maxComputeWorkGroupCount[0] < groups || ctx->limits.maxComputeWorkGroupSize[0] < 128 ||
+        ctx->limits.maxComputeWorkGroupInvocations < 128 || ctx->limits.maxComputeSharedMemorySize < 9216)
+        goto unlock;
+    size_t used = 0, offsets[5];
+    const size_t cap = 160u << 20;
+    for (int i = 0; i < 5; ++i) {
+        if ((i < 4 && !inputs[i]) || !bytes[i] || bytes[i] > ctx->limits.maxStorageBufferRange ||
+            round_aligned(used, ctx->limits.minStorageBufferOffsetAlignment, &offsets[i]) ||
+            offsets[i] > cap || bytes[i] > cap - offsets[i]) goto unlock;
+        used = offsets[i] + bytes[i];
+    }
+    if (!ctx->mixers[op] && xe_pipeline(ctx, shader, shader_bytes, &ctx->mixers[op], NULL) != VK_SUCCESS)
+        goto failed;
+    if (xe_moe_scratch_ensure(ctx, used)) goto unlock;
+    const int profile = getenv("QWEN4_PROFILE_GPU") != NULL;
+    double start = profile ? xe_now_ms() : 0;
+    uint8_t *base = ctx->moe_host;
+    VkDescriptorBufferInfo views[5];
+    for (int i = 0; i < 5; ++i) {
+        views[i] = (VkDescriptorBufferInfo){ctx->moe_scratch.buffer, offsets[i], bytes[i]};
+        if (i < 4) memcpy(base + offsets[i], inputs[i], bytes[i]);
+    }
+    /* Ungenerated lanes must fail validation rather than inherit old results. */
+    memset(base + offsets[4], 0xff, bytes[4]);
+    if (vkResetCommandBuffer(ctx->cmd, 0) || vkResetFences(ctx->device, 1, &ctx->fence)) goto failed;
+    xe_update_descriptors(ctx, 5, views);
+    VkCommandBufferBeginInfo begin = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                       .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (vkBeginCommandBuffer(ctx->cmd, &begin)) goto failed;
+    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->mixers[op]);
+    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout, 0, 1, &ctx->set, 0, NULL);
+    const uint32_t pc[] = {rows, 0};
+    vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(ctx->cmd, groups, 1, 1);
+    VkMemoryBarrier mb = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,
+                          .dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+    if (vkEndCommandBuffer(ctx->cmd)) goto failed;
+    VkSubmitInfo si = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&ctx->cmd};
+    double submit = profile ? xe_now_ms() : 0;
+    if (xe_submit_work(ctx, NULL, 0, &si, ctx->fence, work, arg, &work_rc) != VK_SUCCESS) goto failed;
+    double ready = profile ? xe_now_ms() : 0;
+    if (work_rc) goto unlock;
+    memcpy(out, base + offsets[4], bytes[4]);
+    for (size_t i = 0; i < bytes[4]/sizeof(float); ++i) if (!isfinite(out[i])) goto failed;
+    if (profile) fprintf(stderr, "vk_mix op=%d rows=%u stage_ms=%.3f overlap_ms=%.3f read_ms=%.3f\n",
+                         op, rows, submit-start, ready-submit, xe_now_ms()-ready);
+    rc = 0;
+    goto unlock;
+failed:
+    ctx->quarantined = 1;
+    fprintf(stderr, "Vulkan mixer %d failed, quarantined; using CPU\n", op);
+    rc = -1;
+unlock:
+    pthread_mutex_unlock(&g_xe_lock);
+    return rc;
 }
 
 int qwen4_xe_global_q8_0_prequant(const uint8_t *a, const uint8_t *b,

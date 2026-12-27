@@ -299,6 +299,8 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 
 - Adaptive controller uses the actual async worker finish timestamp and CPU completion, per device and row bucket, starting at 24%, bounded 16–40%, explicit caps respected. Auto/static/auto 1,242-token source runs: 63.834/58.324/67.154 tok/s; exposed waits 202.845/2673.47/0.166 ms, all eight IDs matched. Offline and shard checks passed. Staged native `220c3d96b5cda27f1f9eac6b2464a7b7cc91ea78b8277a09d23b23d5afc4a427` (server SHA-256) with `dev-i8.conf` enabling `QWEN4_NPU_MOE_AUTO=1`, prior binaries `$PROJECT_TMP_ROOT/i8/prior/`. Engine and preview health OK. Read-only 10 ms samples during synthetic dense sweep: 49/30/9/69 samples at 216/350/600/1000 MHz, 60/60 dispatches, 1.679 s. Governor unchanged. Next: GDN and QSA Vulkan fixtures.
 
+- Initial Mali fixtures: 355-row 8-lane GDN 76.59/79.39 ms warm vs direct CPU 39.78 ms, max state error 8.95e-8, core NRMSE 1.38e-7. Sparse 48/97 GPU rows, 8K and 32K: warm 201–203/220–231 ms vs CPU 44/78 ms; NRMSE below 1e-6. All 223 frequency samples at 1 GHz, so clock ramp alone does not explain the losses. Plan: split GPU staging vs elapsed timings, reduce sparse gather cost and measure revised kernels before selecting dev defaults.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.

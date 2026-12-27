@@ -127,6 +127,19 @@ $(BUILD)/engine_server: $(OBJDIR)/engine_server.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 ifeq ($(GPU_BACKEND),mali)
+$(OBJDIR)/layers.o $(OBJDIR)/check_qsa.tool.o $(OBJDIR)/mali_mixers.tool.o: $(OBJDIR)/gdn_spv.inc $(OBJDIR)/sparse_spv.inc
+$(OBJDIR)/%_spv.inc: src/mali/%.comp | $(OBJDIR)
+	glslc -O --target-env=vulkan1.3 $< -o $@.spv
+	spirv-val --target-env vulkan1.3 $@.spv
+	glslc -O --target-env=vulkan1.3 -mfmt=c $< -o $@
+
+$(BUILD)/mali_mixers: $(OBJDIR)/mali_mixers.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: mali-mixers hw-mali-mixers
+mali-mixers: $(BUILD)/mali_mixers
+hw-mali-mixers: $(BUILD)/mali_mixers
+	$(RUN_ENV) && "$<"
+
 $(OBJDIR)/xe/xe_backend.o: $(OBJDIR)/mali_spv.inc
 $(OBJDIR)/mali_spv.inc: src/mali/dense.comp | $(OBJDIR)
 	glslc -O --target-env=vulkan1.3 $< -o $@.spv
