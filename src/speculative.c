@@ -13,282 +13,7 @@ typedef struct {
     float prob;
 } tok_cand_t;
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#include "quant_sve.h"
-
-static inline float spec_max_logit_neon(const float *logits, int n) {
-    float32x4_t m0 = vld1q_f32(logits);
-    float32x4_t m1 = m0, m2 = m0, m3 = m0;
-    int i = 4;
-    for (; i + 15 < n; i += 16) {
-        m0 = vmaxnmq_f32(m0, vld1q_f32(logits + i +  0));
-        m1 = vmaxnmq_f32(m1, vld1q_f32(logits + i +  4));
-        m2 = vmaxnmq_f32(m2, vld1q_f32(logits + i +  8));
-        m3 = vmaxnmq_f32(m3, vld1q_f32(logits + i + 12));
-    }
-    float mv = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3)));
-    for (; i < n; i++) {
-        if (logits[i] > mv) mv = logits[i];
-    }
-    return mv;
-}
-
-static inline int spec_argmax_neon(const float *logits, int n) {
-    float mv = spec_max_logit_neon(logits, n);
-    float32x4_t vmv = vdupq_n_f32(mv);
-    int i = 0;
-    for (; i + 15 < n; i += 16) {
-        uint32x4_t c0 = vceqq_f32(vld1q_f32(logits + i +  0), vmv);
-        uint32x4_t c1 = vceqq_f32(vld1q_f32(logits + i +  4), vmv);
-        uint32x4_t c2 = vceqq_f32(vld1q_f32(logits + i +  8), vmv);
-        uint32x4_t c3 = vceqq_f32(vld1q_f32(logits + i + 12), vmv);
-        if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3))) != 0u) {
-            for (int k = 0; k < 16; k++) {
-                if (logits[i + k] == mv) return i + k;
-            }
-        }
-    }
-    for (; i < n; i++) {
-        if (logits[i] == mv) return i;
-    }
-    return 0;
-}
-
-static inline int spec_topk_scan_neon(const float *logits, int n, int K,
-                                      float min_logit, tok_cand_t *top) {
-    int count = 0;
-    float floor_l = min_logit;
-    float32x4_t vfloor = vdupq_n_f32(floor_l);
-    int i = 0;
-    for (; i + 15 < n; i += 16) {
-        uint32x4_t c0 = vcgeq_f32(vld1q_f32(logits + i +  0), vfloor);
-        uint32x4_t c1 = vcgeq_f32(vld1q_f32(logits + i +  4), vfloor);
-        uint32x4_t c2 = vcgeq_f32(vld1q_f32(logits + i +  8), vfloor);
-        uint32x4_t c3 = vcgeq_f32(vld1q_f32(logits + i + 12), vfloor);
-        if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3))) == 0u) continue;
-        for (int k = 0; k < 16; k++) {
-            float v = logits[i + k];
-            if (v < floor_l) continue;
-            if (count == K && v <= top[K - 1].logit) continue;
-            int pos = (count < K) ? count++ : (K - 1);
-            while (pos > 0 && v > top[pos - 1].logit) {
-                top[pos] = top[pos - 1];
-                pos--;
-            }
-            top[pos].id    = i + k;
-            top[pos].logit = v;
-            top[pos].prob  = 0.0f;
-            if (count == K) {
-                floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
-                vfloor  = vdupq_n_f32(floor_l);
-            }
-        }
-    }
-    for (; i < n; i++) {
-        float v = logits[i];
-        if (v < floor_l) continue;
-        if (count == K && v <= top[K - 1].logit) continue;
-        int pos = (count < K) ? count++ : (K - 1);
-        while (pos > 0 && v > top[pos - 1].logit) {
-            top[pos] = top[pos - 1];
-            pos--;
-        }
-        top[pos].id    = i;
-        top[pos].logit = v;
-        top[pos].prob  = 0.0f;
-        if (count == K) {
-            floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
-        }
-    }
-    return count;
-}
-
-static inline void spec_rms_norm_copy_neon(const float *x, const float *gamma, size_t n,
-                                           float eps, float *out) {
-    float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
-    size_t i = 0;
-    for (; i + 4u <= n; i += 4u) {
-        float32x4_t vx = vld1q_f32(x + i);
-        float64x2_t d0 = vcvt_f64_f32(vget_low_f32(vx));
-        float64x2_t d1 = vcvt_f64_f32(vget_high_f32(vx));
-        s0 = vfmaq_f64(s0, d0, d0);
-        s1 = vfmaq_f64(s1, d1, d1);
-    }
-    double sum_sq = vaddvq_f64(vaddq_f64(s0, s1));
-    for (; i < n; i++) sum_sq += (double) x[i] * (double) x[i];
-    float inv = 1.0f / sqrtf((float)(sum_sq / (double) n) + eps);
-    float32x4_t vinv = vdupq_n_f32(inv);
-    i = 0;
-    for (; i + 4u <= n; i += 4u) {
-        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(gamma + i)));
-    }
-    for (; i < n; i++) out[i] = x[i] * inv * gamma[i];
-}
-
-static inline int spec_madd_check_2048_neon(float *dst, const float *eo, float w) {
-    const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
-    uint32x4_t bad = vdupq_n_u32(0u);
-    float32x4_t vw = vdupq_n_f32(w);
-    for (int d = 0; d < QWEN4_N_EMBD; d += 8) {
-        float32x4_t v0 = vfmaq_f32(vld1q_f32(dst + d + 0), vld1q_f32(eo + d + 0), vw);
-        float32x4_t v1 = vfmaq_f32(vld1q_f32(dst + d + 4), vld1q_f32(eo + d + 4), vw);
-        vst1q_f32(dst + d + 0, v0);
-        vst1q_f32(dst + d + 4, v1);
-        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask));
-        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask));
-    }
-    return vmaxvq_u32(bad) != 0u ? -1 : 0;
-}
-#endif
-
-#if defined(__x86_64__)
-#include <immintrin.h>
-#include "quant_simd.h"
-#define SPEC_AVX2 __attribute__((target("avx2,fma")))
-static SPEC_AVX2 inline float spec_max_logit_avx2(const float *logits, int n) {
-    __m256 m0 = _mm256_loadu_ps(logits);
-    __m256 m1 = m0, m2 = m0, m3 = m0;
-    int i = 8;
-    for (; i + 31 < n; i += 32) {
-        m0 = _mm256_max_ps(m0, _mm256_loadu_ps(logits + i +  0));
-        m1 = _mm256_max_ps(m1, _mm256_loadu_ps(logits + i +  8));
-        m2 = _mm256_max_ps(m2, _mm256_loadu_ps(logits + i + 16));
-        m3 = _mm256_max_ps(m3, _mm256_loadu_ps(logits + i + 24));
-    }
-    m0 = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
-    __m128 hi = _mm256_extractf128_ps(m0, 1);
-    __m128 lo = _mm256_castps256_ps128(m0);
-    __m128 v  = _mm_max_ps(lo, hi);
-    v = _mm_max_ps(v, _mm_movehl_ps(v, v));
-    v = _mm_max_ss(v, _mm_shuffle_ps(v, v, 1));
-    float best = _mm_cvtss_f32(v);
-    for (; i < n; i++) if (logits[i] > best) best = logits[i];
-    return best;
-}
-
-static SPEC_AVX2 inline int spec_argmax_avx2(const float *logits, int n) {
-    int best = 0;
-    float best_v = logits[0];
-    __m256 vb = _mm256_set1_ps(best_v);
-    int i = 1;
-    for (; i < n && (i & 7) != 0; i++) {
-        if (logits[i] > best_v) { best_v = logits[i]; best = i; vb = _mm256_set1_ps(best_v); }
-    }
-    for (; i + 31 < n; i += 32) {
-        __m256 v0 = _mm256_loadu_ps(logits + i +  0);
-        __m256 v1 = _mm256_loadu_ps(logits + i +  8);
-        __m256 v2 = _mm256_loadu_ps(logits + i + 16);
-        __m256 v3 = _mm256_loadu_ps(logits + i + 24);
-        __m256 m01 = _mm256_max_ps(v0, v1);
-        __m256 m23 = _mm256_max_ps(v2, v3);
-        int msk = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_max_ps(m01, m23), vb, _CMP_GT_OQ));
-        if (__builtin_expect(msk != 0, 0)) {
-            for (int k = 0; k < 32; k++) {
-                float x = logits[i + k];
-                if (x > best_v) { best_v = x; best = i + k; }
-            }
-            vb = _mm256_set1_ps(best_v);
-        }
-    }
-    for (; i < n; i++) {
-        if (logits[i] > best_v) { best_v = logits[i]; best = i; }
-    }
-    return best;
-}
-
-static SPEC_AVX2 inline int spec_topk_scan_avx2(const float *logits, int vocab_size,
-                                                int K, float min_logit, tok_cand_t *top) {
-    int n = 0;
-    float floor_l = min_logit;
-    int i = 0;
-    for (; i < vocab_size && n < K; i++) {
-        float v = logits[i];
-        if (v < floor_l) continue;
-        int pos = n++;
-        while (pos > 0 && v > top[pos - 1].logit) { top[pos] = top[pos - 1]; pos--; }
-        top[pos].id = i; top[pos].logit = v; top[pos].prob = 0.0f;
-        if (n == K) floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
-    }
-    __m256 vfl = _mm256_set1_ps(floor_l);
-    for (; i + 7 < vocab_size; i += 8) {
-        __m256 v8 = _mm256_loadu_ps(logits + i);
-        int msk = _mm256_movemask_ps(_mm256_cmp_ps(v8, vfl, _CMP_GT_OQ));
-        if (__builtin_expect(msk != 0, 0)) {
-            while (msk) {
-                int lane = __builtin_ctz((unsigned) msk);
-                msk &= msk - 1;
-                float v = logits[i + lane];
-                if (v <= floor_l) continue;
-                int pos = K - 1;
-                while (pos > 0 && v > top[pos - 1].logit) { top[pos] = top[pos - 1]; pos--; }
-                top[pos].id = i + lane; top[pos].logit = v; top[pos].prob = 0.0f;
-                floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
-            }
-            vfl = _mm256_set1_ps(floor_l);
-        }
-    }
-    for (; i < vocab_size; i++) {
-        float v = logits[i];
-        if (v <= floor_l) continue;
-        int pos = K - 1;
-        while (pos > 0 && v > top[pos - 1].logit) { top[pos] = top[pos - 1]; pos--; }
-        top[pos].id = i; top[pos].logit = v; top[pos].prob = 0.0f;
-        floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
-    }
-    return n;
-}
-
-static SPEC_AVX2 inline void spec_rms_norm_copy_avx2(const float *x, const float *gamma,
-                                                     size_t n, float eps, float *out) {
-    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
-    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
-    size_t i = 0;
-    for (; i + 31u < n; i += 32u) {
-        __m256 v0 = _mm256_loadu_ps(x + i +  0u);
-        __m256 v1 = _mm256_loadu_ps(x + i +  8u);
-        __m256 v2 = _mm256_loadu_ps(x + i + 16u);
-        __m256 v3 = _mm256_loadu_ps(x + i + 24u);
-        s0 = _mm256_fmadd_ps(v0, v0, s0);
-        s1 = _mm256_fmadd_ps(v1, v1, s1);
-        s2 = _mm256_fmadd_ps(v2, v2, s2);
-        s3 = _mm256_fmadd_ps(v3, v3, s3);
-    }
-    __m256 st = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
-    __m128 l = _mm_add_ps(_mm256_castps256_ps128(st), _mm256_extractf128_ps(st, 1));
-    l = _mm_hadd_ps(l, l);
-    l = _mm_hadd_ps(l, l);
-    float ss = _mm_cvtss_f32(l);
-    for (; i < n; i++) ss += x[i] * x[i];
-    float inv = 1.0f / sqrtf(ss / (float) n + eps);
-    __m256 vinv = _mm256_set1_ps(inv);
-    i = 0;
-    for (; i + 7u < n; i += 8u) {
-        __m256 vx = _mm256_loadu_ps(x + i);
-        __m256 vg = _mm256_loadu_ps(gamma + i);
-        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(vx, vinv), vg));
-    }
-    for (; i < n; i++) out[i] = x[i] * inv * gamma[i];
-}
-
-static SPEC_AVX2 inline int spec_madd_check_2048_avx2(float *dst, const float *src, float w) {
-    __m256 vw = _mm256_set1_ps(w);
-    __m256 acc_nan = _mm256_setzero_ps();
-    const __m256 exp_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7F800000));
-    for (int d = 0; d < 2048; d += 16) {
-        __m256 y0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(src + d + 0), _mm256_loadu_ps(dst + d + 0));
-        __m256 y1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(src + d + 8), _mm256_loadu_ps(dst + d + 8));
-        _mm256_storeu_ps(dst + d + 0, y0);
-        _mm256_storeu_ps(dst + d + 8, y1);
-        acc_nan = _mm256_or_ps(acc_nan, _mm256_cmp_ps(_mm256_and_ps(y0, exp_mask), exp_mask, _CMP_EQ_OQ));
-        acc_nan = _mm256_or_ps(acc_nan, _mm256_cmp_ps(_mm256_and_ps(y1, exp_mask), exp_mask, _CMP_EQ_OQ));
-    }
-    return _mm256_movemask_ps(acc_nan) != 0 ? -1 : 0;
-}
-#endif
-#if defined(QWEN4_HAVE_XE)
-#include "xe_backend.h"
-#endif
+#include "cpu_sampler.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -322,94 +47,20 @@ static float spec_silu(float x) {
 }
 
 static inline void spec_swiglu_apply(float *dst, const float *gs, const float *us, size_t n) {
-#if defined(__x86_64__)
-    const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
-    if (xk->silu_vec) {
-        xk->silu_vec(dst, gs, n);
-        for (size_t i = 0; i < n; i++) dst[i] *= us[i];
-        return;
-    }
-#elif defined(__aarch64__)
-    if (qwen4_compact_hc_enabled()) {
-        cix_silu_vec_neon(dst, gs, n);
-        size_t i = 0;
-        for (; i + 4u <= n; i += 4u) {
-            vst1q_f32(dst + i, vmulq_f32(vld1q_f32(dst + i), vld1q_f32(us + i)));
-        }
-        for (; i < n; i++) dst[i] *= us[i];
-        return;
-    }
-#endif
-    for (size_t i = 0; i < n; i++) dst[i] = spec_silu(gs[i]) * us[i];
+    cpu_swiglu_apply(dst, gs, us, n, qwen4_compact_hc_enabled());
 }
 
 static void spec_rms_norm_copy(const float *x, const float *gamma, size_t n,
                                float eps, float *out) {
-#if defined(__x86_64__)
-    if (qwen4_x86_get_kernels()->has_avx2) {
-        spec_rms_norm_copy_avx2(x, gamma, n, eps, out);
-        return;
-    }
-#elif defined(__aarch64__)
-    if (qwen4_compact_hc_enabled()) {
-        spec_rms_norm_copy_neon(x, gamma, n, eps, out);
-        return;
-    }
-#endif
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < n; i++) sum_sq += (double) x[i] * (double) x[i];
-    float inv = 1.0f / sqrtf((float) (sum_sq / (double) n) + eps);
-    for (size_t i = 0; i < n; i++) out[i] = x[i] * inv * gamma[i];
+    cpu_rms_norm_copy(x, gamma, n, eps, out, qwen4_compact_hc_enabled());
 }
 
-#if defined(QWEN4_HAVE_XE)
-typedef struct {
-    const float   *a_f32;
-    const uint8_t *w_q8;
-    float         *c;
-    size_t         m, n, k, col_beg;
-} spec_xe_ncol_job;
-
-static int spec_xe_ncol_cb(void *opaque) {
-    spec_xe_ncol_job *j = (spec_xe_ncol_job *) opaque;
-    if (j->col_beg >= j->n) return 0;
-    return matmul_q8_0_f32_cols_cpu(j->a_f32, j->w_q8, j->c, j->m, j->n, j->k, j->col_beg, j->n);
-}
-#endif
+#include "gpu_mtp.h"
 
 static int spec_linear(const float *x, const void *w, uint32_t w_type,
                        float *y, size_t M, size_t N, size_t K) {
     if (w_type == GGML_T_Q8_0) {
-#if defined(QWEN4_HAVE_XE)
-        const char *emin = getenv("QWEN4_XE_DENSE_MIN_ROWS");
-        long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 384;
-        if (qwen4_xe_is_enabled() && min_r > 0 && M >= (size_t)(min_r * 4) &&
-            N >= 512u && (N & 3u) == 0 && (K & 63u) == 0) {
-            if (M <= 256u) {
-                size_t xe_n = ((N * 20u / 100u + 3u) / 4u) * 4u;
-                if (xe_n < 64u || xe_n > N) xe_n = N;
-                spec_xe_ncol_job tail = {
-                    .a_f32 = x, .w_q8 = (const uint8_t *) w,
-                    .c = y, .m = M, .n = N, .k = K, .col_beg = xe_n
-                };
-                if (qwen4_xe_dense_q8_0_f32_ncol_coop(x, (const uint8_t *) w, y, M, xe_n, N, K,
-                                                      xe_n < N ? spec_xe_ncol_cb : NULL, &tail) == 0) {
-                    return 0;
-                }
-            } else {
-                size_t xe_m = ((M * 20u / 100u + 3u) / 4u) * 4u;
-                if (xe_m < 4u || xe_m > M) xe_m = M;
-                spec_xe_ncol_job rtail = {
-                    .a_f32 = x + xe_m * K, .w_q8 = (const uint8_t *) w,
-                    .c = y + xe_m * N, .m = M - xe_m, .n = N, .k = K, .col_beg = 0u
-                };
-                if (qwen4_xe_dense_q8_0_f32_coop(x, (const uint8_t *) w, y, xe_m, N, K,
-                                                 rtail.m > 0 ? spec_xe_ncol_cb : NULL, &rtail) == 0) {
-                    return 0;
-                }
-            }
-        }
-#endif
+        if (gpu_spec_q8(x, w, y, M, N, K) == 0) return 0;
         return matmul_q8_0_f32(x, (const uint8_t *) w, y, M, N, K);
     }
     if (w_type == GGML_T_BF16) return matmul_bf16_f32(x, (const uint16_t *) w, y, M, N, K);
@@ -524,37 +175,7 @@ int qwen4_mtp_init(qwen4_mtp_ctx *mtp, const forward_pass_ctx *trunk,
     if (hc_bind_stage(&mtp->hc_ffn,  set, il, 1, mtp->rms_eps) != 0) goto fail;
     if (hc_bind_mtp_head(&mtp->hc_head, set, il, mtp->rms_eps) != 0) goto fail;
     if (attention_init(&mtp->qsa, set, il, mtp->rms_eps) != 0) goto fail;
-#if defined(QWEN4_HAVE_XE)
-    if (qwen4_xe_is_enabled()) {
-        const uint8_t *msrcs[2];
-        size_t         mlens[2];
-        const uint8_t *mouts[2];
-        int            mkinds[2];
-        size_t         mnd = 0;
-        if (mtp->eh_proj_type == GGML_T_Q8_0 && mtp->eh_proj) {
-            msrcs[mnd] = (const uint8_t *) mtp->eh_proj;
-            mlens[mnd] = QWEN4_N_EMBD * (2u * QWEN4_N_EMBD / 32u) * 34u;
-            mkinds[mnd++] = 0;
-        }
-        if (mtp->qsa.q_type == GGML_T_Q8_0 && mtp->qsa.q_weight) {
-            msrcs[mnd] = (const uint8_t *) mtp->qsa.q_weight;
-            mlens[mnd] = 8192u * (QWEN4_N_EMBD / 32u) * 34u;
-            mkinds[mnd++] = 1;
-        }
-        if (mnd > 0 && qwen4_xe_setup_dense_spans(mnd, msrcs, mlens, mouts) == 0) {
-            const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
-            for (size_t mi = 0; mi < mnd; mi++) {
-                if (mkinds[mi] == 0) mtp->eh_proj = mouts[mi];
-                else mtp->qsa.q_weight = mouts[mi];
-                if (mtp->owns_set && pg > 0) {
-                    uintptr_t beg = ((uintptr_t) msrcs[mi] + pg - 1u) & ~(uintptr_t)(pg - 1u);
-                    uintptr_t end = ((uintptr_t) msrcs[mi] + mlens[mi]) & ~(uintptr_t)(pg - 1u);
-                    if (end > beg) (void) madvise((void *) beg, (size_t)(end - beg), MADV_DONTNEED);
-                }
-            }
-        }
-    }
-#endif
+    gpu_bind_mtp(mtp);
 
     const uint64_t router_dims[2] = {QWEN4_N_EMBD, QWEN4_N_EXPERTS};
     const float *rw = gguf_set_require_tensor(set, "blk.40.ffn_gate_inp.weight",
@@ -1024,21 +645,7 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
         if (any_m_fail) goto cleanup;
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             float w = sel_w[t * QWEN4_TOP_K + k];
-#if defined(__x86_64__)
-            if (qwen4_x86_get_kernels()->has_avx2) {
-                if (spec_madd_check_2048_avx2(dst, exp_out[k], w) != 0) goto cleanup;
-            } else
-#elif defined(__aarch64__)
-            if (1) {
-                if (spec_madd_check_2048_neon(dst, exp_out[k], w) != 0) goto cleanup;
-            } else
-#endif
-            {
-                for (int d = 0; d < QWEN4_N_EMBD; d++) {
-                    dst[d] += w * exp_out[k][d];
-                    if (!isfinite(dst[d])) goto cleanup;
-                }
-            }
+            if (cpu_spec_madd(dst, exp_out[k], w)) goto cleanup;
         }
     }
     rc = 0;
@@ -1866,38 +1473,10 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
                                     const qwen4_generate_params *params,
                                     uint64_t *rng_state) {
     if (!params || params->temperature <= 0.0f) {
-#if defined(__x86_64__)
-        if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
-            return spec_argmax_avx2(logits, vocab_size);
-        }
-#elif defined(__aarch64__)
-        if (vocab_size >= 16) {
-            return spec_argmax_neon(logits, vocab_size);
-        }
-#endif
-        int best = 0;
-        float best_v = logits[0];
-        for (int i = 1; i < vocab_size; i++) {
-            if (logits[i] > best_v) { best = i; best_v = logits[i]; }
-        }
-        return best;
+        return cpu_spec_argmax(logits, vocab_size);
     }
 
-    float max_l = logits[0];
-#if defined(__x86_64__)
-    if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
-        max_l = spec_max_logit_avx2(logits, vocab_size);
-    } else
-#elif defined(__aarch64__)
-    if (vocab_size >= 16) {
-        max_l = spec_max_logit_neon(logits, vocab_size);
-    } else
-#endif
-    {
-        for (int i = 1; i < vocab_size; i++) {
-            if (logits[i] > max_l) max_l = logits[i];
-        }
-    }
+    const float max_l = cpu_spec_max_logit(logits, vocab_size);
 
     const float inv_temp = 1.0f / params->temperature;
     float min_logit = -INFINITY;
@@ -1909,35 +1488,7 @@ static int sample_token_from_logits(const float *logits, int vocab_size,
     if (params->top_k > 0 && params->top_k <= 256) {
         const int K = params->top_k < vocab_size ? params->top_k : vocab_size;
         tok_cand_t top[256];
-        int n = 0;
-#if defined(__x86_64__)
-        if (vocab_size >= 32 && qwen4_x86_get_kernels()->has_avx2) {
-            n = spec_topk_scan_avx2(logits, vocab_size, K, min_logit, top);
-        } else
-#elif defined(__aarch64__)
-        if (vocab_size >= 16) {
-            n = spec_topk_scan_neon(logits, vocab_size, K, min_logit, top);
-        } else
-#endif
-        {
-            float floor_l = min_logit;
-            for (int i = 0; i < vocab_size; i++) {
-                float v = logits[i];
-                if (v < floor_l) continue;
-                if (n == K && v <= top[K - 1].logit) continue; /* lowest-ID tie-break */
-                int pos = (n < K) ? n++ : (K - 1);
-                while (pos > 0 && v > top[pos - 1].logit) {
-                    top[pos] = top[pos - 1];
-                    pos--;
-                }
-                top[pos].id    = i;
-                top[pos].logit = v;
-                top[pos].prob  = 0.0f;
-                if (n == K) {
-                    floor_l = top[K - 1].logit > min_logit ? top[K - 1].logit : min_logit;
-                }
-            }
-        }
+        int n = cpu_scan_candidates(logits, vocab_size, K, min_logit, top);
         if (n <= 0) {
             int best = 0; float best_v = logits[0];
             for (int i = 1; i < vocab_size; i++) if (logits[i] > best_v) { best = i; best_v = logits[i]; }
@@ -3149,9 +2700,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         }
         size_t rem = n_prompt - cursor;
         size_t max_chunk = (sess->engine->npu_prefill && sess->engine->npu_prefill->ready) ? 1344u : 256u;
-#if defined(QWEN4_HAVE_XE)
-        if (!sess->engine->npu_prefill && qwen4_xe_is_enabled()) max_chunk = QWEN4_XE_MOE_MAX_ROWS;
-#endif
+        if (!sess->engine->npu_prefill) max_chunk = gpu_chunk_size(max_chunk);
         const char *epchk = getenv("QWEN4_PREFILL_CHUNK");
         if (epchk && *epchk) {
             long vc = strtol(epchk, NULL, 10);

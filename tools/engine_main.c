@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "xe_backend.h"
+#include "gpu_runtime.h"
 #include "engine.h"
 #include "npu_prefill.h"
 #include "quant.h"
@@ -798,7 +798,7 @@ int main(int argc, char **argv) {
     if (prompt && npaths >= 1) {
         if (cpu_only) use_npu = use_xe = 0;
         if (getenv("QWEN4_NO_NPU")) use_npu = 0;
-        if (use_xe && qwen4_xe_enable() != 0)
+        if (use_xe && gpu_enable() != 0)
             fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
         int rc = use_spec_cli
                ? generate_speculative(prompt, max_tokens, paths, npaths, use_npu, &sopts)

@@ -51,7 +51,7 @@
 #include <unistd.h>
 
 #include "agent_tools.h"
-#include "xe_backend.h"
+#include "gpu_runtime.h"
 #include "engine.h"
 #include "npu_prefill.h"
 #include "quant.h"
@@ -4630,11 +4630,7 @@ int main(int argc, char **argv) {
 #else
     int use_npu = 0;
 #endif
-#if defined(QWEN4_HAVE_XE)
-    int use_xe = getenv("QWEN4_NO_XE") ? 0 : 1;
-#else
-    int use_xe = 0;
-#endif
+    int use_xe = gpu_default_enabled();
     int ngram_n = 6;
     int ngram_m = 127;
     int ngram_adaptive = 1;
@@ -4809,7 +4805,7 @@ int main(int argc, char **argv) {
     if (cpu_only) use_npu = use_xe = 0;
     if (getenv("QWEN4_NO_NPU")) use_npu = 0;
     if (getenv("QWEN4_NO_XE"))  use_xe  = 0;
-    if (use_xe && qwen4_xe_enable() != 0)
+    if (use_xe && gpu_enable() != 0)
         fprintf(stderr, "Xe backend unavailable in this build; using CPU for Xe operations\n");
     server_ctx *srv = calloc(1, sizeof(*srv));
     if (!srv) return 1;

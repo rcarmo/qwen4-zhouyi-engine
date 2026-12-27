@@ -25,11 +25,12 @@ CPU_SRCS_x86_64 := src/cpu/x86_64/quant_simd.c
 ifeq ($(filter $(CPU_ISA),arm64 x86_64 generic),)
 $(error Unknown CPU_ISA=$(CPU_ISA))
 endif
-CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/cpu/x86_64
+CPPFLAGS += -Isrc/cpu/$(CPU_ISA) -Isrc/$(GPU_DIR)
 EXTRA_CFLAGS ?=
 CFLAGS ?= -O3 -g $(ARCH_CFLAGS) -fopenmp -Wall -Wextra -Werror -MMD -MP -Isrc -Isrc/cix -Isrc/xe $(AIPU_INC_FLAG) $(EXTRA_CFLAGS)
 LDLIBS := -lm -fopenmp -pthread
 ENABLE_XE ?= 0
+GPU_DIR := $(if $(filter 1,$(ENABLE_XE)),xe,accel_none)
 ifeq ($(ENABLE_XE),1)
 CPPFLAGS += -DQWEN4_HAVE_XE $(VULKAN_INC_FLAG)
 VULKAN_LIB ?= -l:libvulkan.so.1
@@ -88,6 +89,7 @@ $(OBJDIR)/%.o: src/%.c | $(OBJDIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
+$(OBJDIR)/check_cix_quant.tool.o: CPPFLAGS += -Isrc/cpu/x86_64
 $(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 

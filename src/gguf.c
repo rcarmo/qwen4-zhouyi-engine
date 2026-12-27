@@ -1,11 +1,6 @@
 #define _GNU_SOURCE
 #include "gguf.h"
 #include "hw_caps.h"
-#if defined(QWEN4_HAVE_XE)
-#include "xe_backend.h"
-#include <linux/fs.h>
-#include <sys/ioctl.h>
-#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -171,39 +166,7 @@ void gguf_file_init_empty(gguf_file *f) {
     f->fd = -1;
 }
 
-#if defined(QWEN4_HAVE_XE)
-/* i915 needs writable pins. An unlinked reflink permits a shared writable
- * mapping without granting write access to the source GGUF. Never copy bytes
- * or fall back to a private writable mapping if reflinking is unavailable. */
-static size_t gguf_try_shared_reflink(gguf_file *f) {
-    const char *dir = qwen4_xe_shared_gguf_dir();
-    if (!dir) return 0;
-    long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0 || f->file_size > SIZE_MAX - (size_t)page) goto fail;
-    size_t mapped = (f->file_size + (size_t)page - 1) / (size_t)page * (size_t)page;
-    if (mapped > INT64_MAX) goto fail;
-    int fd = open(dir, O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) goto fail;
-    void *base = MAP_FAILED;
-    struct stat st;
-    /* The final tensor may reach EOF mid-page. Extend only the anonymous
-     * clone so the import can pin a complete page; validate against the
-     * original file size below. */
-    if (ioctl(fd, FICLONE, f->fd) == 0 && fstat(fd, &st) == 0 && (uint64_t)st.st_size == f->file_size &&
-        (mapped == f->file_size || ftruncate(fd, (off_t)mapped) == 0))
-        base = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (base == MAP_FAILED) goto fail;
-    munmap(f->base, f->file_size);
-    /* Drop clean source-inode pages so the host does not hold two 14 GiB page-cache copies. */
-    (void) posix_fadvise(f->fd, 0, 0, POSIX_FADV_DONTNEED);
-    f->base = base;
-    return mapped;
-fail:
-    fprintf(stderr, "xe: anonymous GGUF reflink unavailable in %s; retaining read-only mapping\n", dir);
-    return 0;
-}
-#endif
+#include "gpu_mapping.h"
 
 static int gguf_open_internal(gguf_file *f, const char *path, int random_ro) {
     if (!f || !path) {
@@ -236,10 +199,8 @@ static int gguf_open_internal(gguf_file *f, const char *path, int random_ro) {
         qwen4_advise_huge((void *) f->base, f->file_size);
     }
 
-#if defined(QWEN4_HAVE_XE)
     /* Parse and validate the same snapshot that inference will read. */
     size_t shared_bytes = random_ro ? 0u : gguf_try_shared_reflink(f);
-#endif
     const uint8_t *base = (const uint8_t *) f->base;
     const uint8_t *p = base;
     const uint8_t *end = base + f->file_size;
@@ -337,11 +298,7 @@ static int gguf_open_internal(gguf_file *f, const char *path, int random_ro) {
     for (uint64_t i = 0; i < f->n_tensors; i++) {
         if (gguf_validate_tensor_span(f, &f->tensors[i]) != 0) goto fail;
     }
-#if defined(QWEN4_HAVE_XE)
-    if (!random_ro) {
-        qwen4_xe_track_mapping(f->base, f->file_size, shared_bytes);
-    }
-#endif
+    if (!random_ro) gpu_track(f->base, f->file_size, shared_bytes);
     return 0;
 
 fail:
@@ -365,9 +322,7 @@ void gguf_close(gguf_file *f) {
         f->tensors = NULL;
     }
     if (f->base && f->base != MAP_FAILED) {
-#if defined(QWEN4_HAVE_XE)
-        if (!qwen4_xe_untrack_mapping(f->base))
-#endif
+        if (!gpu_untrack(f->base))
             munmap(f->base, f->file_size);
     }
     if (f->fd >= 0) {
