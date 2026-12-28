@@ -448,6 +448,8 @@ No T=8 appears with adaptive 127 on this fixture; only the fixed cap 7 produced 
 
 **32K no-GPU attempt discarded (28 Dec, `/tmp/llama-cpp/i9/32768-npu-quiet-a.log`).** Completed normally with no NPU error; aipu refcount 0, GPU jobs 0. External busy sampling over the run: median 1.40, mean 1.805, max 5.07 cores, 184/308 samples >1. This is contaminated despite a quiet preflight; discard timing and do not compare to any sparse leg. Restore the service and resume five-minute quiet-window checks; do not start a 32K pair while this sustained competing load persists.
 
+**Upstream integration checkpoint (28 Dec).** Owner authorised regular commits, pushes and merging to main. Preserved and pushed original checkpoint `d3c2fad` on `cix/i13-prefill-gate`. Because GitHub main history was rewritten, cherry-picked it onto `origin/main` `10f92b3` as `976d421` on `cix/i13-integrated` without conflicts; this keeps the upstream shared JSONL trace. CIX+Mali integrated build in `/tmp/llama-cpp/build/cix-integrated-mali` passes `all check-offline check-qsa check-prefix mali-mixers check-shards` (including 882 tensors). This validates compilation/offline behavior only: the T=128 hardware test was run on the earlier equivalent gate candidate, not this integrated binary. Profiling hooks remain experimental and opt-in; nothing is deployed. Quiet 32K comparisons, broader width sweeps, compact-drift isolation, and profile-based optimization remain open. The engine service remains active while external load is unsuitable.
+
 ## Prior-Feature Reuse & Architecture Decisions Checklist
 
 - [x] **Raw driver ioctls, cache coherency, and v3 TCB + pure-C TEC construction** (`src/zhouyi.{h,c}`, `src/zhouyi_tec.{h,c}`, `tools/m2_replay.c`) — complete & hardware-verified.
