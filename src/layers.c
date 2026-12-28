@@ -1642,6 +1642,97 @@ static void wy_trace_emit(const wy_head_sample *heads, double begin, double end)
                          kh, h->tid, h->ready - begin, h->start - begin, h->finish - begin);
     }
 }
+
+/* The two selected pairs in a block are each owned by one existing kh task.
+ * Separate counting from timing: extra matrix reads must not charge a stage. */
+enum { WY_DETAIL_TIMING = 1, WY_DETAIL_COUNTS = 2 };
+enum { WY_PREP, WY_DECAY_DELTA, WY_CORE, WY_RANK, WY_RECUR, WY_STAGE_COUNT };
+typedef struct { double wall, cpu; } wy_clock;
+typedef struct {
+    _Alignas(64) wy_clock stage[WY_STAGE_COUNT];
+    size_t wy_tiles, recur_tiles, forced_scalar_rows, forced_scalar_terms, forced_scalar_nonzero_d;
+    size_t sub_egamma, sub_l_decay, sub_l_core, sub_delta, sub_delta_scaled;
+    int tid, cpu_clock_failed;
+} wy_v_sample;
+
+static wy_clock wy_detail_now(void) {
+    struct timespec ts;
+    const double wall = qwen4_trace_now_ms();
+    const double cpu = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0
+                         ? ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6 : -1.0;
+    return (wy_clock){wall, cpu};
+}
+
+static void wy_detail_mark(wy_v_sample *sample, int stage, wy_clock *start) {
+    wy_clock end = wy_detail_now();
+    sample->stage[stage].wall += end.wall - start->wall;
+    if (start->cpu < 0.0 || end.cpu < 0.0) sample->cpu_clock_failed = 1;
+    else sample->stage[stage].cpu += end.cpu - start->cpu;
+    *start = end;
+}
+
+/* Inspect IEEE binary32 bits without FP compares/conversions (including sNaN). */
+static uint32_t wy_abs_bits(const float *p) {
+    uint32_t bits;
+    memcpy(&bits, p, sizeof(bits));
+    return bits & UINT32_C(0x7fffffff);
+}
+
+static size_t wy_subnormal_count(const float *p, int n) {
+    size_t count = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t bits = wy_abs_bits(p + i);
+        count += bits != 0 && bits < UINT32_C(0x00800000);
+    }
+    return count;
+}
+
+static void wy_detail_count_decay(wy_v_sample *sample, int B, const double *gamma,
+                                  const float *egamma, const float D[64][64], const float L[64][64],
+                                  const float Delta[64][128]) {
+    sample->sub_egamma += wy_subnormal_count(egamma, B);
+    for (int b = 0; b < B; b++) {
+        /* All CPU providers use scalar relative decay here. This does not
+         * count ISA-specific scalar tails on rows above the threshold. */
+        if (gamma[b] <= -80.0) {
+            sample->forced_scalar_rows++;
+            sample->forced_scalar_terms += (size_t)b;
+            for (int r = 0; r < b; r++) sample->forced_scalar_nonzero_d += wy_abs_bits(&D[b][r]) != 0;
+        }
+        sample->sub_l_decay += wy_subnormal_count(L[b], b);
+        sample->sub_delta += wy_subnormal_count(Delta[b], 128);
+    }
+}
+
+static void wy_detail_emit(const wy_v_sample samples[2][2], int hot_kh, int mode, double begin) {
+    for (int pair = 0; pair < 2; pair++) {
+        const int kh = pair ? hot_kh : 0;
+        for (int vp = 0; vp < 2; vp++) {
+            const wy_v_sample *s = &samples[pair][vp];
+            const int h = kh + vp * QWEN4_SSM_K_HEADS;
+            if (mode == WY_DETAIL_TIMING) {
+                qwen4_trace_event("wy_v_timing", begin,
+                    "\"kh\":%d,\"h\":%d,\"tid\":%d,\"wy_tiles\":%zu,\"recur_tiles\":%zu,\"cpu_valid\":%d,"
+                    "\"prep_ms\":[%.6f,%.6f],\"decay_delta_ms\":[%.6f,%.6f],\"core_ms\":[%.6f,%.6f],"
+                    "\"rank_ms\":[%.6f,%.6f],\"recur_ms\":[%.6f,%.6f]",
+                    kh, h, s->tid, s->wy_tiles, s->recur_tiles, !s->cpu_clock_failed,
+                    s->stage[WY_PREP].wall, s->stage[WY_PREP].cpu,
+                    s->stage[WY_DECAY_DELTA].wall, s->stage[WY_DECAY_DELTA].cpu,
+                    s->stage[WY_CORE].wall, s->stage[WY_CORE].cpu,
+                    s->stage[WY_RANK].wall, s->stage[WY_RANK].cpu,
+                    s->stage[WY_RECUR].wall, s->stage[WY_RECUR].cpu);
+            } else {
+                qwen4_trace_event("wy_v_counts", begin,
+                    "\"kh\":%d,\"h\":%d,\"tid\":%d,\"wy_tiles\":%zu,\"recur_tiles\":%zu,"
+                    "\"forced_scalar_rows\":%zu,\"forced_scalar_terms\":%zu,\"forced_scalar_nonzero_d\":%zu,"
+                    "\"sub_egamma\":%zu,\"sub_l_decay\":%zu,\"sub_l_core\":%zu,\"sub_delta\":%zu,\"sub_delta_scaled\":%zu",
+                    kh, h, s->tid, s->wy_tiles, s->recur_tiles, s->forced_scalar_rows,
+                    s->forced_scalar_terms, s->forced_scalar_nonzero_d, s->sub_egamma,
+                    s->sub_l_decay, s->sub_l_core, s->sub_delta, s->sub_delta_scaled);
+            }
+        }
+    }
+}
 #endif
 
 static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
@@ -1908,7 +1999,8 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     double t_rec = prof ? ssm_prof_now_ms() : 0.0;
 #if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
     wy_head_sample wy_heads[QWEN4_SSM_K_HEADS];
-    int trace_wy = 0;
+    wy_v_sample wy_detail[2][2];
+    int trace_wy = 0, detail_mode = 0, hot_kh = 0;
     double wy_begin = 0.0, wy_end = 0.0;
 #endif
     int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
@@ -1932,7 +2024,14 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
         const char *wy_env = prefill ? getenv("QWEN4_TRACE_WY_WORKERS") : NULL;
         trace_wy = wy_env && !strcmp(wy_env, "1") && qwen4_trace_enabled();
-        if (trace_wy) wy_begin = qwen4_trace_now_ms();
+        hot_kh = ctx->block_idx == 4 ? 9 : ctx->block_idx == 34 ? 4 : 0;
+        const char *detail_env = prefill && hot_kh ? getenv("QWEN4_TRACE_WY_DETAIL") : NULL;
+        if (detail_env && qwen4_trace_enabled()) {
+            if (!strcmp(detail_env, "timing")) detail_mode = WY_DETAIL_TIMING;
+            if (!strcmp(detail_env, "counts")) detail_mode = WY_DETAIL_COUNTS;
+            if (detail_mode) memset(wy_detail, 0, sizeof(wy_detail));
+        }
+        if (trace_wy || detail_mode) wy_begin = qwen4_trace_now_ms();
 #endif
 #ifdef _OPENMP
 #pragma omp parallel
@@ -1969,6 +2068,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                     wy_heads[kh].nth = nth;
                     wy_heads[kh].start = qwen4_trace_now_ms();
                 }
+                wy_v_sample *detail_pair = detail_mode && (kh == 0 || kh == hot_kh) ? wy_detail[kh != 0] : NULL;
 #endif
                 float Q_blk[64][128], K_blk[64][128], V_blk[64][128];
                 float KK_mat[64][64], KQ_mat[64][64];
@@ -2043,6 +2143,12 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                         const float *h_init = init_base + (size_t) h * head_elems;
                         float *h_work       = work_base + (size_t) h * head_elems;
                         const float *s_prev = (c0 == 0) ? h_init : h_work;
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                        wy_v_sample *detail = detail_pair ? &detail_pair[vp] : NULL;
+                        const int detail_timing = detail && detail_mode == WY_DETAIL_TIMING;
+                        wy_clock detail_stage = detail_timing ? wy_detail_now() : (wy_clock){0};
+                        if (detail) detail->tid = tid;
+#endif
 
                         for (int b = 0; b < B; b++) {
                             const int t = c0 + b;
@@ -2059,6 +2165,10 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                         }
 
                         if (B < 16 || has_interior_snap) {
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                            if (detail) detail->recur_tiles++;
+                            if (detail_timing) wy_detail_mark(detail, WY_PREP, &detail_stage);
+#endif
                             for (int j = 0; j < 128; j++) {
                                 const size_t r_off = (size_t) j * 128u;
                                 float *dst_row = h_work + r_off;
@@ -2094,9 +2204,15 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                                 rms_norm_inplace(core_ht, ctx->norm_weight, 128, ctx->rms_eps);
                         cpu_gate128(core_ht, z + h * 128);
                             }
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                            if (detail_timing) wy_detail_mark(detail, WY_RECUR, &detail_stage);
+#endif
                             continue;
                         }
 
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                        if (detail) detail->wy_tiles++;
+#endif
                         double g_acc = 0.0;
                         for (int b = 0; b < B; b++) {
                             const int t = c0 + b;
@@ -2136,6 +2252,9 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             }
                         }
 
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                        if (detail_timing) wy_detail_mark(detail, WY_PREP, &detail_stage);
+#endif
                         for (int b = 0; b < B; b++) {
                             const float bt = beta_c[b];
                             const float eg = egamma[b];
@@ -2143,6 +2262,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             cpu_wy_decay_l_row(D_mat[b], L_mat[b], gamma, inv_egamma, KK_mat[b], b, bt, eg, fast_recurrence);
                             cpu_wy_delta_row(Delta, V_blk[b], P_mat[b], L_mat[b], b, bt, eg, fast_recurrence);
                         }
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                        if (detail_timing) wy_detail_mark(detail, WY_DECAY_DELTA, &detail_stage);
+                        if (detail && detail_mode == WY_DETAIL_COUNTS)
+                            wy_detail_count_decay(detail, B, gamma, egamma, D_mat, L_mat, Delta);
+#endif
 
                         for (int b = 0; b < B; b++) {
                             float *core_ht = core + (size_t)(c0 + b) * 4096u + h * 128;
@@ -2152,6 +2276,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             const float *z = qkvz + (size_t)(c0 + b) * 12288u + 8192u;
                             cpu_gdn_rmsnorm128_sigmoid(core_ht, ctx->norm_weight, z + h * 128, ctx->rms_eps, fast_recurrence);
                         }
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                        if (detail_timing) wy_detail_mark(detail, WY_CORE, &detail_stage);
+                        if (detail && detail_mode == WY_DETAIL_COUNTS)
+                            for (int b = 0; b < B; b++) detail->sub_l_core += wy_subnormal_count(L_mat[b], b + 1);
+#endif
 
                         for (int r = 0; r < B - 1; r++) {
                             float ds = D_mat[B - 1][r];
@@ -2161,6 +2290,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                         for (int j = 0; j < 128; j += 4) {
                             cpu_wy_rank_b_update(h_work, s_prev, K_blk, Delta, B, j, eg_end, fast_recurrence);
                         }
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                        if (detail_timing) wy_detail_mark(detail, WY_RANK, &detail_stage);
+                        if (detail && detail_mode == WY_DETAIL_COUNTS)
+                            for (int r = 0; r < B - 1; r++) detail->sub_delta_scaled += wy_subnormal_count(Delta[r], 128);
+#endif
 
                         for (int s = 0; s < n_snaps; s++) {
                             if (snap_bases[s] && snap_indices[s] == c_end - 1) {
@@ -2593,6 +2727,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     /* Emit only after workers join and output projection succeeds; keep I/O
      * out of the measured WY window and outside the Xe provider lock. */
     if (trace_wy) wy_trace_emit(wy_heads, wy_begin, wy_end);
+    if (detail_mode) wy_detail_emit(wy_detail, hot_kh, detail_mode, wy_begin);
 #endif
     rc = 0;
 out:
