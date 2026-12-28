@@ -19,6 +19,9 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+#include "trace.h"
+#endif
 
 typedef struct {
     double proj_ms, conv_ms, rec_ms, snap_ms, stream_ms, out_ms;
@@ -1619,6 +1622,28 @@ static void ssm_shared_ws_dtor(void) {
 }
 #endif
 
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+/* One slot per head pair, not per thread: each iteration owns a cache line,
+ * and no assumed team size or shared counters affect the dynamic schedule. */
+typedef struct {
+    _Alignas(64) double ready;
+    double start, finish;
+    int tid, nth;
+} wy_head_sample;
+_Static_assert(sizeof(wy_head_sample) == 64, "WY samples must not share cache lines");
+
+static void wy_trace_emit(const wy_head_sample *heads, double begin, double end) {
+    qwen4_trace_event("wy_heads", begin, "\"total_ms\":%.6f,\"nth\":%d,\"pairs\":%d",
+                     end - begin, heads[0].nth, QWEN4_SSM_K_HEADS);
+    for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) {
+        const wy_head_sample *h = &heads[kh];
+        qwen4_trace_event("wy_head", begin,
+                         "\"kh\":%d,\"tid\":%d,\"ready_ms\":%.6f,\"start_ms\":%.6f,\"finish_ms\":%.6f",
+                         kh, h->tid, h->ready - begin, h->start - begin, h->finish - begin);
+    }
+}
+#endif
+
 static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                         int seq_len, int tree_fork, int prefill, int n_snaps,
                         const int *snap_indices, qwen4_ssm_snapshot *const *out_snaps) {
@@ -1881,6 +1906,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     }
     const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
     double t_rec = prof ? ssm_prof_now_ms() : 0.0;
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+    wy_head_sample wy_heads[QWEN4_SSM_K_HEADS];
+    int trace_wy = 0;
+    double wy_begin = 0.0, wy_end = 0.0;
+#endif
     int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
     if (gpu_wants_dense(seq_len)) fuse_core_q8 = 0;
     uint8_t core_q8[16u * (4096u / 32u) * 34u];
@@ -1899,6 +1929,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
          *   - Zero `32 MiB` `conv` DRAM writes/reads (conv1d runs directly into L1/L2 `Q_blk/K_blk/V_blk`).
          *   - Computes `Q_blk`, `K_blk`, `KK_mat`, and `KQ_mat` ONCE per `kh` and shares them across
          *     both V-heads `h = kh` and `h = kh + 16` (-50% Q/K conv1d & dot products!). */
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+        const char *wy_env = prefill ? getenv("QWEN4_TRACE_WY_WORKERS") : NULL;
+        trace_wy = wy_env && !strcmp(wy_env, "1") && qwen4_trace_enabled();
+        if (trace_wy) wy_begin = qwen4_trace_now_ms();
+#endif
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
@@ -1919,9 +1954,22 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
             }
 #ifdef _OPENMP
 #pragma omp barrier
+#endif
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+            const double wy_ready = trace_wy ? qwen4_trace_now_ms() : 0.0;
+#endif
+#ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1) nowait
 #endif
             for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) {
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                if (trace_wy) {
+                    wy_heads[kh].ready = wy_ready;
+                    wy_heads[kh].tid = tid;
+                    wy_heads[kh].nth = nth;
+                    wy_heads[kh].start = qwen4_trace_now_ms();
+                }
+#endif
                 float Q_blk[64][128], K_blk[64][128], V_blk[64][128];
                 float KK_mat[64][64], KQ_mat[64][64];
                 float Delta[64][128], P_mat[64][128], U_mat[64][128], L_mat[64][64], D_mat[64][64];
@@ -2128,8 +2176,14 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                         }
                     }
                 }
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+                if (trace_wy) wy_heads[kh].finish = qwen4_trace_now_ms();
+#endif
             }
         }
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+        if (trace_wy) wy_end = qwen4_trace_now_ms();
+#endif
     } else if (use_wy_gdn) {
 #ifdef _OPENMP
 #pragma omp parallel
@@ -2535,6 +2589,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     } else if (matmul_any_f32(core, ctx->out_weight, ctx->out_type, output,
                               (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
     if (prof) prof_state->out_ms += ssm_prof_now_ms() - t_out;
+#if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
+    /* Emit only after workers join and output projection succeeds; keep I/O
+     * out of the measured WY window and outside the Xe provider lock. */
+    if (trace_wy) wy_trace_emit(wy_heads, wy_begin, wy_end);
+#endif
     rc = 0;
 out:
     if (claimed_ws) __atomic_store_n(&g_ssm_ws_busy, 0, __ATOMIC_RELEASE);
