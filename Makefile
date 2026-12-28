@@ -159,6 +159,38 @@ endif
 $(BUILD)/xe_selftest: $(OBJDIR)/xe_selftest.tool.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+# Hardware-only synthetic phase-2 parity fixture. Build does not open a device.
+ifeq ($(GPU_BACKEND),xe)
+$(BUILD)/check_xe_tile: $(OBJDIR)/check_xe_tile.tool.o $(filter-out $(XE_OBJS),$(QUANT_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: xe-tile-check-build hw-xe-tile
+xe-tile-check-build: $(BUILD)/check_xe_tile
+hw-xe-tile: $(BUILD)/check_xe_tile
+	$(RUN_ENV) && "$<"
+endif
+
+# Sigma only: never load a model or touch a device in the build-only target.
+# Give the worker probes private objects so a prior normal build cannot mask
+# them (and subsequent production links cannot pick them up).
+ifeq ($(GPU_BACKEND)-$(CPU_ISA),xe-x86_64)
+STATE_PROBES := layers quant trace
+STATE_OBJS := $(filter-out $(addprefix $(OBJDIR)/,$(addsuffix .o,$(STATE_PROBES))),$(CORE_OBJS)) \
+              $(addprefix $(OBJDIR)/state/,$(addsuffix .o,$(STATE_PROBES)))
+$(OBJDIR)/state/%.o: src/%.c | $(OBJDIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UQWEN4_TRACE_Q8_WORKERS -DQWEN4_TRACE_Q8_WORKERS=1 -c -o $@ $<
+$(OBJDIR)/check_xe_q8_state.tool.o: CFLAGS += -UQWEN4_TRACE_Q8_WORKERS -DQWEN4_TRACE_Q8_WORKERS=1
+$(BUILD)/check_xe_q8_state: $(OBJDIR)/check_xe_q8_state.tool.o $(STATE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: xe-q8-state-build hw-xe-q8-state
+xe-q8-state-build: $(BUILD)/check_xe_q8_state
+# Explicit opt-in only, with live service stopped. Supply STATE_PROMPTS,
+# QWEN4_PLE_PATH (external table), and the three SHARDS in order.
+hw-xe-q8-state: $(BUILD)/check_xe_q8_state
+	$(RUN_ENV) && test -n "$(STATE_PROMPTS)" && \
+		python3 -B tools/check_xe_q8_state.py --hardware "$<" "$(STATE_PROMPTS)" $(SHARDS)
+endif
+
 $(BUILD)/xe_moe_bench: $(OBJDIR)/xe_moe_bench.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -198,6 +230,26 @@ bench-arm-head: $(BUILD)/check_arm_head
 check-offline: check-arm-head
 endif
 endif
+
+# CPU-only synthetic topology and Q8 scheduling parity (x86 provider only).
+ifeq ($(CPU_ISA),x86_64)
+$(BUILD)/check_xe_q8_schedule: $(OBJDIR)/check_xe_q8_schedule.tool.o $(filter-out $(OBJDIR)/quant.o,$(QUANT_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-xe-q8-schedule
+check-xe-q8-schedule: $(BUILD)/check_xe_q8_schedule
+	$(RUN_ENV) && "$<"
+check-offline: check-xe-q8-schedule
+endif
+
+# Pure Xe balance policy checks run even when the Xe backend is disabled.
+$(BUILD)/check_xe_balance: $(OBJDIR)/check_xe_balance.tool.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: check-xe-balance
+check-xe-balance: $(BUILD)/check_xe_balance
+	$(RUN_ENV) && "$<"
+
+check-offline: check-xe-balance
 
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 # The synthetic fixture includes the private attention kernels, like check_xe_safety.
@@ -319,7 +371,7 @@ clean:
 		*) echo "Refusing to clean unsafe BUILD='$(BUILD)' outside $(PROJECT_TMP_ROOT)/build/" >&2; exit 1 ;; \
 	esac
 
--include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d $(OBJDIR)/cpu/$(CPU_ISA)/*.d
+-include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d $(OBJDIR)/cpu/$(CPU_ISA)/*.d $(OBJDIR)/state/*.d
 
 .PHONY: all paths validate-paths check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill hw-xe stage-runtime install-service clean
 
@@ -334,7 +386,7 @@ check-cix-quant: $(BUILD)/check_cix_quant
 .PHONY: check-cix-quant
 
 ifeq ($(ENABLE_XE),1)
-$(BUILD)/check_xe_safety: $(OBJDIR)/check_xe_safety.tool.o | $(BUILD)
+$(BUILD)/check_xe_safety: $(OBJDIR)/check_xe_safety.tool.o $(TRACE_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 check-xe-fallback: $(BUILD)/check_xe_safety $(BUILD)/xe_selftest

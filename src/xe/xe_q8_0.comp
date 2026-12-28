@@ -65,6 +65,7 @@ ivec4 q8_pair_hi1(uint w) {
 void main() {
     uint lane = gl_LocalInvocationID.x;
 
+#ifndef XE_PHASE2_TILED
     /* PHASE 1: Specialized K == 2048 (npairs == 32, 4 cols hoisted once, vec4 stores + subgroupAdd) */
     if (PHASE == 1) {
         uint M = pc.rows;
@@ -141,6 +142,7 @@ void main() {
         return;
     }
 
+#endif
     /* PHASE 2: Specialized K == 4096 (npairs == 64, 2 cols x 2 pairs/lane hoisted once!) */
     if (PHASE == 2) {
         uint M = pc.rows;
@@ -171,7 +173,19 @@ void main() {
         ivec4 w0b_1l = q8_pair_lo1(w0b), w0b_1h = q8_pair_hi1(w0b);
         ivec4 w1b_1l = q8_pair_lo1(w1b), w1b_1h = q8_pair_hi1(w1b);
 
+#ifdef XE_PHASE2_TILED
+        /* K=4096 fixes npairs=64, so the high half of blocks is available
+         * for a row count. The host limits M to 4096 and dispatches exactly
+         * ceil(M / rows) groups. Bounds are uniform across all 32 lanes.
+         * Only the row loop changes; each output keeps its original K tree. */
+        uint rows = pc.blocks >> 16;
+        uint first = gl_WorkGroupID.y * rows;
+        if (first >= M) return;
+        M = first + min(rows, M - first);
+        for (uint m0 = first; m0 < M; m0 += TILE_M) {
+#else
         for (uint m0 = 0u; m0 < M; m0 += TILE_M) {
+#endif
             uint m_cnt = min(TILE_M, M - m0);
             vec2 loc2[TILE_M];
             [[unroll]] for (uint t = 0; t < TILE_M; ++t) if (t < m_cnt) {
@@ -226,6 +240,7 @@ void main() {
         return;
     }
 
+#ifndef XE_PHASE2_TILED
     /* PHASE 4: Register-hoisted npairs < 32 (e.g. ViT K == 1152 -> npairs == 18, 4 cols hoisted once!) */
     if (PHASE == 4) {
         uint M = pc.rows;
@@ -532,4 +547,5 @@ void main() {
     if (lane < 2u) reduce_sums[lane] += reduce_sums[lane + 2u];
     barrier();
     if (lane == 0u) outc.data[row] = reduce_sums[0] + reduce_sums[1];
+#endif
 }

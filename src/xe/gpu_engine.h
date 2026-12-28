@@ -1,7 +1,11 @@
 #pragma once
 
 #include "xe_backend.h"
+#include "xe_balance.h"
 #include "trace.h"
+
+static _Thread_local xe_balance_policy g_xe_moe_balance[XE_BALANCE_BUCKETS];
+
 typedef struct {
     const qwen4_block_ctx *blk;
     const float *in;
@@ -70,7 +74,8 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
     }
     size_t gpu_pct = 46u;
     const char *egp = getenv("QWEN4_XE_MOE_GPU_PCT");
-    if (egp && *egp) {
+    const int explicit_pct = egp && *egp;
+    if (explicit_pct) {
         long v = strtol(egp, NULL, 10);
         if (v >= 10 && v <= 100) gpu_pct = (size_t)v;
     }
@@ -134,7 +139,13 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
         }
 
         const int q4k_gu = (blk->gate_exp_type == GGML_T_Q4_K) ? 1 : 0;
-        const int use_coop_split = (chunk >= 96u && gpu_pct < 100u && ctx->moe_all_exp_out != NULL);
+        int chunk_adaptive = 0;
+        size_t chunk_gpu_pct = gpu_pct;
+        if (!explicit_pct && qwen4_xe_balance_enabled()) {
+            chunk_adaptive = 1;
+            chunk_gpu_pct = xe_balance_share(&g_xe_moe_balance[xe_balance_bucket(chunk)], 46u);
+        }
+        const int use_coop_split = (chunk >= 96u && chunk_gpu_pct < 100u && ctx->moe_all_exp_out != NULL);
 
         if (!use_coop_split) {
             size_t off_e[QWEN4_N_EXPERTS];
@@ -180,7 +191,7 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
 
         size_t off_e[QWEN4_N_EXPERTS];
         size_t acc = 0;
-        size_t target_gpu = (tot * gpu_pct) / 100u;
+        size_t target_gpu = (tot * chunk_gpu_pct) / 100u;
         size_t gpu_count = 0;
         for (size_t u = 0; u < n_act; u++) {
             unsigned e = order[u];
@@ -222,6 +233,13 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
                                         cpu_parts_buf, slot_to_p, c_w, c_out, xe_shared_cb, &job) != 0) {
             rc = 1;
             break;
+        }
+        if (chunk_adaptive) {
+            qwen4_xe_coop_timing t;
+            if (qwen4_xe_last_coop_timing(&t) == 0) {
+                xe_balance_observe(&g_xe_moe_balance[xe_balance_bucket(chunk)], 46u, 24u, 64u,
+                                   t.cpu_ms, t.device_ms);
+            }
         }
         r0 += chunk;
     }

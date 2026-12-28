@@ -14,6 +14,9 @@
 
 #define QWEN4_MAX_OMP_SLOTS 256
 static uint32_t g_omp_cum_w[QWEN4_MAX_OMP_SLOTS + 1];
+/* Preserve the affinity-ordered classification independently of PE_WEIGHT. */
+static uint8_t  g_omp_is_perf[QWEN4_MAX_OMP_SLOTS];
+static int      g_omp_n_cpus;
 static int      g_omp_hetero = 0;
 static int      g_omp_perf_n = 4;
 static pthread_once_t g_omp_w_once = PTHREAD_ONCE_INIT;
@@ -75,9 +78,12 @@ static void init_omp_weights(void) {
         g_omp_hetero = 1;
         long thr = (max_f * 85L) / 100L;
         int perf = 0;
+        g_omp_n_cpus = n_cpus;
         for (int i = 0; i < QWEN4_MAX_OMP_SLOTS; i++) {
             uint32_t w = 100u;
+            if (i < n_cpus && freqs[i] <= 0) g_omp_n_cpus = 0; /* Incomplete topology: no override. */
             if (i < n_cpus && (freqs[i] < 0 || freqs[i] >= thr)) {
+                g_omp_is_perf[i] = 1;
                 w = pe_w;
                 perf++;
             }
@@ -690,15 +696,20 @@ static void q8_release_aq_ws(uint8_t *p, int claimed) {
 
 #include "cpu_quant.h"
 
-int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
-                                  size_t M, size_t N, size_t ldc, size_t K) {
+static int matmul_q8_0_prequant_cols_impl(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                                         size_t M, size_t N, size_t ldc, size_t K, size_t full_m) {
     if (!aq || !B_q8 || !C || M == 0 || N == 0 || ldc < N || K == 0 || K % 32 ||
         M > SIZE_MAX / sizeof(float) / ldc ||
         K/32 > SIZE_MAX/34 || M > SIZE_MAX/(K/32*34) || N > SIZE_MAX/(K/32*34)) return -1;
     size_t nb = K / 32;
     size_t row_bytes = nb * 34;
     size_t tail = 0;
+#ifdef CPU_Q8_COOP_ROWS
+    int rc = cpu_q8_cols(aq, B_q8, C, M, N, ldc, nb, row_bytes, K, &tail, full_m);
+#else
+    (void)full_m;
     int rc = cpu_q8_cols(aq, B_q8, C, M, N, ldc, nb, row_bytes, K, &tail);
+#endif
     if (rc != 0 || tail == N) return rc;
     for (size_t nt = tail; nt < N; nt++) {
         const uint8_t *brow = B_q8 + nt * row_bytes;
@@ -719,6 +730,16 @@ int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float 
         }
     }
     return 0;
+}
+
+int matmul_q8_0_prequant_cols_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                                  size_t M, size_t N, size_t ldc, size_t K) {
+    return matmul_q8_0_prequant_cols_impl(aq, B_q8, C, M, N, ldc, K, 0);
+}
+
+int matmul_q8_0_prequant_coop_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
+                                 size_t M, size_t N, size_t K, size_t full_m) {
+    return matmul_q8_0_prequant_cols_impl(aq, B_q8, C, M, N, N, K, full_m);
 }
 
 int matmul_q8_0_prequant_cpu(const uint8_t *aq, const uint8_t *B_q8, float *C,
