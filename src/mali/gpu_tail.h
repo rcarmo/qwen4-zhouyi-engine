@@ -18,8 +18,9 @@ static int mali_cpu_tail(void *arg) {
 
 static inline int gpu_try_input_tail(const gpu_input_panel *panel, const float *input,
                                      const uint8_t *aq, const uint8_t *w, float *out,
-                                     size_t rows, size_t cols) {
-    if (!panel->weights || !panel->columns || panel->columns >= cols || rows < 64 || rows > 1344)
+                                     size_t rows, size_t cols, int prefill) {
+    if (!prefill || !panel->weights || !panel->columns || panel->columns >= cols ||
+        rows < 64 || rows > 1344)
         return 1;
     int claimed = 0;
     uint8_t *tmp = NULL;

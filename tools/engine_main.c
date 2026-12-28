@@ -348,6 +348,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
     int rounds = sopts->repeat_warm > 0 ? (1 + sopts->repeat_warm) : 1;
     for (int r = 0; r < rounds; r++) {
         qwen4_generate_result gres;
+        uint64_t sparse_before = gpu_sparse_jobs(), gdn_before = gpu_gdn_jobs();
         printf("timing: begins after GGUF/tokenizer/model/state initialization\n"
                "prompt tokens: %zu; generating up to %d token(s) (ngram=%d[n=%u,m=%u,adaptive=%d,rank=%d], mtp=%d[max=%d])\n",
                prompt_n, max_tokens,
@@ -418,6 +419,9 @@ static int generate_speculative(const char *prompt, int max_tokens,
                (unsigned long long) gres.npu_moe_jobs_delta,
                (unsigned long long) gres.npu_routed_rows_delta,
                (unsigned long long) (gres.npu_routed_rows_delta + gres.cpu_routed_rows_delta));
+        printf("gpu: sparse_jobs=%llu gdn_jobs=%llu\n",
+               (unsigned long long) (gpu_sparse_jobs() - sparse_before),
+               (unsigned long long) (gpu_gdn_jobs() - gdn_before));
     }
 
     free(vis_embd);
@@ -509,7 +513,7 @@ static int generate(const char *prompt, int max_tokens,
     fflush(stdout);
     double t_prefill = now_ms();
     double c_prefill = cpu_ms();
-    if (forward_pass_run(&ctx, prompt_ids, (int) prompt_n, logits) != 0) {
+    if (forward_pass_run_prefill(&ctx, prompt_ids, (int) prompt_n, logits) != 0) {
         fprintf(stderr, "engine_main: prompt forward pass failed\n");
         free(prompt_ids); free(logits);
         forward_pass_cleanup(&ctx); tokenizer_cleanup(&tokenizer); gguf_set_close(&set);

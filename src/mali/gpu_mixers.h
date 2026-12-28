@@ -6,11 +6,13 @@ static inline int mali_opt_in(const char *key) {
     const char *v = getenv(key);
     return v && !strcmp(v, "1") && qwen4_xe_is_enabled() && qwen4_compact_hc_enabled();
 }
-static inline int gpu_wants_gdn(int rows) {
-    return rows >= 32 && rows <= 1344 && mali_opt_in("QWEN4_MALI_GDN");
+/* GPU mixers run only during prompt prefill. Decode, MTP and batched verify
+ * must stay on the CPU even when max drafts push verification past 8 rows. */
+static inline int gpu_wants_gdn(int rows, int prefill) {
+    return prefill && rows >= 32 && rows <= 1344 && mali_opt_in("QWEN4_MALI_GDN");
 }
-static inline int gpu_sparse_rows(int pos, int rows) {
-    if (pos < 0 || rows < 8 || (size_t)pos + rows > 65536 || pos + rows < 2052 ||
+static inline int gpu_sparse_rows(int pos, int rows, int prefill) {
+    if (!prefill || pos < 0 || rows < 8 || (size_t)pos + rows > 65536 || pos + rows < 2052 ||
         !mali_opt_in("QWEN4_MALI_QSA")) return 0;
     const char *v = getenv("QWEN4_MALI_QSA_PCT");
     long pct = v ? strtol(v, NULL, 10) : 16;

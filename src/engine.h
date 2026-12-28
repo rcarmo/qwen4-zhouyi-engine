@@ -179,6 +179,15 @@ int forward_pass_run_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
                               float *out_h_nextn, int n_snaps, const int *snap_indices,
                               qwen4_state_checkpoint *const *out_ckpts);
 
+/* Prompt-prefill entry points. Only these permit opt-in Mali mixers; decode,
+ * MTP, tree2 and batched verification always stay on the CPU for GPU paths. */
+int forward_pass_run_prefill(forward_pass_ctx *ctx, const int *input_tokens,
+                             int seq_len, float *output_logits);
+int forward_pass_run_prefill_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                                      int seq_len, int logits_all, float *output_logits,
+                                      float *out_h_nextn, int n_snaps, const int *snap_indices,
+                                      qwen4_state_checkpoint *const *out_ckpts);
+
 /* Fused greedy variant: computes exact argmax ID(s) directly inside the 8-thread Q8_0 LM head
  * without materializing or scanning 248,320-float logit rows! */
 int forward_pass_run_greedy_ex(forward_pass_ctx *ctx, const int *input_tokens,
@@ -190,6 +199,10 @@ int forward_pass_run_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tok
                                      int seq_len, int argmax_all, int *out_argmax_ids,
                                      float *out_h_nextn, int n_snaps, const int *snap_indices,
                                      qwen4_state_checkpoint *const *out_ckpts);
+int forward_pass_run_prefill_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                                             int seq_len, int argmax_all, int *out_argmax_ids,
+                                             float *out_h_nextn, int n_snaps, const int *snap_indices,
+                                             qwen4_state_checkpoint *const *out_ckpts);
 
 /* 2-branch MTP1 tree verification (`[id_last, top1, top2]`, `seq_len == 3`, `top1` & `top2`
  * evaluated independently at shared RoPE position `ctx->pos + 1` with live state left at `post_t1`). */
