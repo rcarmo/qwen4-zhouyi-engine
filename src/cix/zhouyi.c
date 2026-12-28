@@ -408,8 +408,6 @@ int zhouyi_submit(zhouyi_dev *dev, zhouyi_job *job, uint64_t head_pa,
         errno = EINVAL;
         return -1;
     }
-    job->job_id = 0;
-    job->state = ZHOUYI_JOB_IDLE;
     if (dev->quarantined) {
         errno = ESHUTDOWN;
         return -1;
@@ -425,6 +423,9 @@ int zhouyi_submit(zhouyi_dev *dev, zhouyi_job *job, uint64_t head_pa,
         return -1;
     }
 
+    /* Refused submissions must not erase an existing job's ownership state. */
+    job->job_id = 0;
+    job->state = ZHOUYI_JOB_IDLE;
     const zhouyi_ops *ops = dev->ops ? dev->ops : &DEFAULT_OPS;
     struct aipu_job_desc jd;
     memset(&jd, 0, sizeof(jd));
@@ -499,7 +500,8 @@ int zhouyi_wait(zhouyi_dev *dev, zhouyi_job *job, double timeout_s) {
     for (;;) {
         q.poll_cnt = 0;
         if (ops->ioctl_fn(dev->fd, AIPU_IOCTL_QUERY_STATUS, &q) != 0) {
-            if (errno == EINTR) continue;
+            /* Interrupted queries still count against the watchdog deadline. */
+            if (errno == EINTR) goto check_deadline;
             /* Status lost while job in flight: hold ownership permanently and quarantine. */
             job->state = ZHOUYI_JOB_UNKNOWN;
             dev->in_flight_jobs = 0;
@@ -529,6 +531,7 @@ int zhouyi_wait(zhouyi_dev *dev, zhouyi_job *job, double timeout_s) {
             zhouyi_unpin_all_if_idle(dev);
             return 0;
         }
+check_deadline:
         if (now_s() - t0 >= timeout_s) {
             /* Deadline expired with job still unretired: keep buffers pinned, quarantine, never retry. */
             job->state = ZHOUYI_JOB_UNKNOWN;

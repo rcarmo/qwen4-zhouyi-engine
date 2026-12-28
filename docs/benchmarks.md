@@ -59,6 +59,8 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 
 ## 5. Runtime Environment Variables
 
+These are source defaults, not necessarily the settings of the historical runs above. See [CIX residency, slot derivation and quarantine rules](npu-kernels.md) for what the budgets cover.
+
 | Variable | Default | Description |
 |---|---|---|
 | `QWEN4_CPUSET` | Auto-detected | Optional CPU list (`"0,1,6-11"`). Defaults to `src/hw_caps.h` sysfs P+E physical-core auto-discovery |
@@ -67,11 +69,12 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 | `QWEN4_X86_SIMD` | `auto` | x86_64 kernel dispatch override (`auto`, `avx-vnni`, `avx2`, `scalar`) |
 | `QWEN4_CACHE_MB` | `~12.5%` host RAM | Bounded CPU expert-cache cap in MiB (`[256 MiB, 16 GiB]`) |
 | `QWEN4_COMPACT_HC` | Unset | Set `1` (or pass `--compact-hc`) to quantise remaining `BF16` `HC` matrices to `Q8_0` in RAM at startup |
-| `QWEN4_NPU_DENSE_MB` | `1536` | ASID0 budget in MiB for resident dense `Q8_0` (`q8f`) projections |
-| `QWEN4_NPU_EXPERT_MB` | `1200` | ASID0 budget in MiB for zero-copy `Q2_K`+`Q4_K` expert bundles (`<= 720` bundles) |
+| `QWEN4_NPU_DENSE_MB` | `1792` | MiB of logical packed `Q8_0` (`q8f`) weights, allocated per eligible matrix; excludes scratch and mapping overhead |
+| `QWEN4_NPU_EXPERT_MB` | unset (720 bundles) | MiB cap converted to whole 1,744,896-byte strides, at most 720 bundles (1,198.125 MiB), 18 per layer. `0` disables the arena. |
 | `QWEN4_NPU_DENSE_PCT` | `80` | NPU row share `%` for cooperative `attn_qkv_gate` & `attn_q` prefill |
 | `QWEN4_NPU_OUT_PCT` | `75` | NPU row share `%` for cooperative `ssm_out` & `attn_output` prefill |
-| `QWEN4_NPU_MAX_TILES` | `192` | Max `>=12`-row MoE tiles dispatched to `/dev/aipu` per block |
+| `QWEN4_NPU_MOE_MIN_ROWS` | `12` | Minimum assignments per routed tile (4–24); distinct from the 16-row batch minimum |
+| `QWEN4_NPU_MAX_TILES` | `192` | Maximum routed tiles per block (0–1024); fewer than four tiles stay on CPU |
 | `QWEN4_NPU_MOE_AUTO` | unset | `1`: adapt MoE share for batches of 256+ rows. Start at 24%, move by 2 points within 16–40% based on smoothed worker/CPU completion imbalance. Separate buckets at 512 and 1024 rows. Explicit `QWEN4_NPU_MOE_PCT` overrides. |
 | `QWEN4_NPU_MOE_PCT` | unset | Optional cap on the percentage of routed assignments sent to Zhouyi. Rounded down to bundles of four 24-row tiles and subject to the tile cap. `0` disables routed offload but retains dense offload. |
 | `QWEN4_PROFILE_MOE` | unset | Log per-layer submission (including packing), overlapping host work and exposed wait in ms. |

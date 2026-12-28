@@ -52,8 +52,9 @@
 typedef struct {
     int      open_ok;
     int      fail_mmap;
+    int      fail_invalidate;
     int      high_pa;
-    int      wait_mode; /* 0 = DONE, 1 = EXCEPTION, 2 = TIMEOUT */
+    int      wait_mode; /* 0 = DONE, 1 = EXCEPTION, 2 = empty, 3 = EINTR, 4 = EIO, 5 = unrelated ID */
     uint64_t next_pa;
     int      alloc_live;
     uint64_t last_submitted_id;
@@ -115,6 +116,7 @@ static int mock_ioctl(int fd, unsigned long req, void *arg) {
         return 0;
     }
     if (req == AIPU_IOCTL_BUF_CACHE_INVALID || req == AIPU_IOCTL_BUF_CACHE_FLUSH) {
+        if (req == AIPU_IOCTL_BUF_CACHE_INVALID && g_mock.fail_invalidate) { errno = EIO; return -1; }
         return 0;
     }
     if (req == AIPU_IOCTL_SCHEDULE_JOB) {
@@ -128,8 +130,12 @@ static int mock_ioctl(int fd, unsigned long req, void *arg) {
             q->poll_cnt = 0; /* Timeout simulation */
             return 0;
         }
+        if (g_mock.wait_mode == 3 || g_mock.wait_mode == 4) {
+            errno = g_mock.wait_mode == 3 ? EINTR : EIO;
+            return -1;
+        }
         q->poll_cnt = 1;
-        q->status[0].job_id = g_mock.last_submitted_id;
+        q->status[0].job_id = g_mock.last_submitted_id + (g_mock.wait_mode == 5);
         q->status[0].state = (g_mock.wait_mode == 0) ? AIPU_JOB_STATE_DONE : AIPU_JOB_STATE_EXCEPTION;
         return 0;
     }
@@ -179,6 +185,10 @@ static int test_a1_ownership(void) {
     ASSERT_TRUE(zhouyi_req_buf(&dev, &data_buf, 8192, AIPU_MM_DATA_TYPE_REUSE) == 0, "alloc data");
     ASSERT_TRUE(zhouyi_pin_job_buf(&dev, &data_buf) == 0, "pin data_buf");
     ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 13) == 0, "submit 13-task job");
+    uint64_t submitted_id = job.job_id;
+    ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 13) != 0 && errno == EBUSY &&
+                job.state == ZHOUYI_JOB_SUBMITTED && job.job_id == submitted_id,
+                "busy resubmit preserves submitted job identity");
     ASSERT_TRUE(zhouyi_wait(&dev, &job, 0.05) == 0 && job.state == ZHOUYI_JOB_COMPLETED, "wait DONE");
     ASSERT_TRUE(zhouyi_free_buf(&dev, &data_buf) == 0, "free data after DONE");
     ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) == 0, "free tcbs after DONE");
@@ -212,11 +222,239 @@ static int test_a1_ownership(void) {
     ASSERT_TRUE(zhouyi_free_buf(&dev, &data_buf) != 0 && errno == EBUSY, "pinned data held on timeout");
     ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) != 0 && errno == EBUSY, "pinned tcbs held on timeout");
     ASSERT_TRUE(zhouyi_close(&dev) != 0 && errno == EBUSY, "close refused while job UNKNOWN");
+    uint64_t unknown_id = job.job_id;
     ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) != 0, "retry refused after timeout");
+    ASSERT_TRUE(job.state == ZHOUYI_JOB_UNKNOWN && job.job_id == unknown_id,
+                "refused retry preserves unknown job identity");
 
     /* Release mock heap allocations after verifying rejection */
     free(data_buf.va);
     free(tcbs.va);
+
+    /* Repeated EINTR and unrelated statuses must not bypass the deadline; a
+     * non-EINTR status error must retain the same unknown-job ownership. */
+    for (int mode = 3; mode <= 5; mode++) {
+        memset(&g_mock, 0, sizeof(g_mock));
+        g_mock.open_ok = 1;
+        g_mock.wait_mode = mode;
+        g_mock.next_pa = 0x100100000ULL;
+        ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) == 0, "open query error");
+        ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 2048, AIPU_MM_DATA_TYPE_TCB) == 0, "alloc query tcbs");
+        ASSERT_TRUE(zhouyi_req_buf(&dev, &data_buf, 8192, AIPU_MM_DATA_TYPE_REUSE) == 0, "alloc query data");
+        ASSERT_TRUE(zhouyi_pin_job_buf(&dev, &data_buf) == 0, "pin query data");
+        ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) == 0, "submit query job");
+        int rc = zhouyi_wait(&dev, &job, 0.001);
+        ASSERT_TRUE(rc != 0 && errno == (mode == 4 ? EIO : ETIMEDOUT), "query error/deadline");
+        ASSERT_TRUE(job.state == ZHOUYI_JOB_UNKNOWN && dev.quarantined && dev.unknown_jobs == 1,
+                    "query error quarantines unknown job");
+        ASSERT_TRUE(zhouyi_free_buf(&dev, &data_buf) != 0 && errno == EBUSY, "query data retained");
+        ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) != 0 && errno == EBUSY, "query tcbs retained");
+        ASSERT_TRUE(zhouyi_close(&dev) != 0 && errno == EBUSY, "query close refused");
+        ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) != 0, "query retry refused");
+        free(data_buf.va);
+        free(tcbs.va);
+    }
+    return 0;
+}
+
+/* A completed device job with a failed invalidate must not publish its output. */
+static int test_invalidate_failure(void) {
+    zhouyi_dev dev;
+    npu_job_ctx ctx;
+    zhouyi_buf a, b, c;
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.open_ok = 1;
+    g_mock.next_pa = 0x100100000ULL;
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) == 0, "open invalidate mock");
+    ASSERT_TRUE(npu_job_init(&ctx, &dev) == 0, "init invalidate job");
+    ASSERT_TRUE(npu_job_load_generated(&ctx, ZHOUYI_KERN_Q2K) == 0, "load mock q2k kernel");
+    ASSERT_TRUE(zhouyi_req_buf(&dev, &a, NPU_F16_A_BYTES, AIPU_MM_DATA_TYPE_REUSE) == 0 &&
+                zhouyi_req_buf(&dev, &b, NPU_Q2K_B_BYTES, AIPU_MM_DATA_TYPE_REUSE) == 0 &&
+                zhouyi_req_buf(&dev, &c, NPU_F16_C_BYTES, AIPU_MM_DATA_TYPE_REUSE) == 0,
+                "allocate invalidate buffers");
+    ASSERT_TRUE(npu_job_run_q2k_gu(&ctx, &a, &b, &c) == 0, "successful invalidate control");
+    ((uint32_t *) c.va)[0] = 0x12345678u;
+    dev.in_flight_jobs = 1; /* Mock a job that has not retired. */
+    ASSERT_TRUE(npu_job_run_q2k_gu(&ctx, &a, &b, &c) != 0 && errno == EBUSY &&
+                ((uint32_t *) c.va)[0] == 0x12345678u,
+                "in-flight job refuses preparation before touching output");
+    dev.in_flight_jobs = 0;
+    g_mock.fail_invalidate = 1;
+    ASSERT_TRUE(npu_job_run_q2k_gu(&ctx, &a, &b, &c) != 0 && errno == EIO,
+                "invalidate failure propagated");
+    ASSERT_TRUE(dev.quarantined && !dev.in_flight_jobs && !dev.unknown_jobs && !c.pinned_by_job,
+                "invalidate error quarantines retired device without unknown pins");
+    ((uint32_t *) c.va)[0] = 0x12345678u;
+    ASSERT_TRUE(npu_job_run_q2k_gu(&ctx, &a, &b, &c) != 0 && errno == ESHUTDOWN &&
+                ((uint32_t *) c.va)[0] == 0x12345678u,
+                "invalidate failure refuses retry before touching output");
+    npu_job_cleanup(&ctx);
+    ASSERT_TRUE(zhouyi_free_buf(&dev, &a) == 0 && zhouyi_free_buf(&dev, &b) == 0 &&
+                zhouyi_free_buf(&dev, &c) == 0 && g_mock.alloc_live == 0 && zhouyi_close(&dev) == 0,
+                "retired mock allocations may be freed");
+    return 0;
+}
+
+/* Deterministically pause a mock call with no worker_mu held. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int paused, entered;
+} mock_async_gate;
+
+#define MOCK_ASYNC_GATE { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0 }
+static mock_async_gate mock_alloc_gate = MOCK_ASYNC_GATE, mock_status_gate = MOCK_ASYNC_GATE;
+static prefill_ctx *mock_async_ctx;
+
+static void mock_async_set_gate(mock_async_gate *g, int pause) {
+    pthread_mutex_lock(&g->mu);
+    g->paused = pause;
+    if (pause) g->entered = 0;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void mock_async_until_entered(mock_async_gate *g) {
+    pthread_mutex_lock(&g->mu);
+    while (!g->entered) pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void mock_async_pause(mock_async_gate *g) {
+    pthread_mutex_lock(&g->mu);
+    if (g->paused) {
+        g->entered = 1;
+        pthread_cond_broadcast(&g->cv);
+        while (g->paused) pthread_cond_wait(&g->cv, &g->mu);
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+static int mock_async_ioctl(int fd, unsigned long req, void *arg) {
+    if (req == AIPU_IOCTL_REQ_BUF) mock_async_pause(&mock_alloc_gate);
+    if (req == AIPU_IOCTL_QUERY_STATUS) {
+        mock_async_pause(&mock_status_gate);
+        if (g_mock.wait_mode == 0) {
+            memset(mock_async_ctx->c_dense_buf.va, 0, mock_async_ctx->c_dense_buf.nbytes);
+        }
+    }
+    return mock_ioctl(fd, req, arg);
+}
+
+enum { ASYNC_TEST_M = 64, ASYNC_TEST_N = 256, ASYNC_TEST_K = 128 };
+typedef struct {
+    prefill_ctx *ctx;
+    const float *in;
+    const uint8_t *weights;
+    float *out;
+    int rc;
+} mock_dense_submit;
+
+static int mock_submit_dense(mock_dense_submit *s, int slot) {
+    return npu_submit_dense_q8_0_async(s->ctx, slot, s->in, s->weights, s->out,
+                                     ASYNC_TEST_M, ASYNC_TEST_N, ASYNC_TEST_K);
+}
+
+static void *mock_submit_dense_thread(void *arg) {
+    mock_dense_submit *s = arg;
+    s->rc = mock_submit_dense(s, 0);
+    return NULL;
+}
+
+static int mock_submit_routed(mock_dense_submit *s) {
+    /* If accepted, this command fails worker-side validation without touching output. */
+    static const npu_moe_tile invalid_tile = { .arena_slot = -1, .count = 25 };
+    return prefill_submit_routed_tiles_async(s->ctx, 0, s->in, 1, &invalid_tile, 1,
+                                            s->weights, s->weights, s->weights, s->out);
+}
+
+static void mock_async_finish(prefill_ctx *ctx) {
+    pthread_mutex_lock(&ctx->worker_mu);
+    int running = ctx->worker_cmd;
+    pthread_mutex_unlock(&ctx->worker_mu);
+    mock_async_set_gate(&mock_status_gate, 0);
+    pthread_mutex_lock(&ctx->worker_mu);
+    while (ctx->worker_cmd == running) pthread_cond_wait(&ctx->worker_cv_done, &ctx->worker_mu);
+    pthread_mutex_unlock(&ctx->worker_mu);
+}
+
+static int test_async_worker(void) {
+    prefill_ctx ctx;
+    zhouyi_dev dev;
+    zhouyi_ops ops = MOCK_OPS;
+    ops.ioctl_fn = mock_async_ioctl;
+    float in[ASYNC_TEST_M * ASYNC_TEST_K] = {0};
+    uint8_t weights[ASYNC_TEST_N * (ASYNC_TEST_K / 32) * 34] = {0};
+    float first[ASYNC_TEST_M * ASYNC_TEST_N] = {9.0f}, other[ASYNC_TEST_M * ASYNC_TEST_N] = {7.0f};
+    mock_dense_submit a = { &ctx, in, weights, first, -1 }, b = { &ctx, in, weights, other, -1 };
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.open_ok = 1;
+    g_mock.next_pa = 0x100100000ULL;
+    mock_async_ctx = &ctx;
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &ops) == 0, "open async mock");
+    ASSERT_TRUE(prefill_init(&ctx, &dev, 0, NULL) == 0, "start mock prefill worker");
+    ctx.dense_q8_budget = NPU_DENSE_DEFAULT_BUDGET;
+    int initial = g_mock.alloc_live;
+
+    g_mock.fail_mmap = 1;
+    ASSERT_TRUE(mock_submit_dense(&b, 2) == -1 && errno == ENOMEM && g_mock.alloc_live == initial,
+                "cold preparation failure unwinds allocation and releases reservation");
+    g_mock.fail_mmap = 0;
+
+    mock_async_set_gate(&mock_alloc_gate, 1);
+    mock_async_set_gate(&mock_status_gate, 1);
+    pthread_t submitter;
+    ASSERT_TRUE(pthread_create(&submitter, NULL, mock_submit_dense_thread, &a) == 0, "first submitter");
+    mock_async_until_entered(&mock_alloc_gate);
+    ASSERT_TRUE(mock_submit_routed(&b) == -1 && errno == EBUSY, "reject routed during dense preparation");
+    ASSERT_TRUE(mock_submit_dense(&b, 1) == -1 && errno == EBUSY && g_mock.alloc_live == initial &&
+                !ctx.dense_q8_bufs[1].va && !ctx.dense_q8_failed[1], "reject dense before residency work");
+    mock_async_set_gate(&mock_alloc_gate, 0);
+    ASSERT_TRUE(pthread_join(submitter, NULL) == 0 && a.rc == 0, "first submitter publishes command");
+    mock_async_until_entered(&mock_status_gate);
+    ASSERT_TRUE(mock_submit_dense(&b, 0) == -1 && errno == EBUSY && ctx.async_C == first,
+                "reject duplicate on already resident slot without replacing arguments");
+    ASSERT_TRUE(mock_submit_routed(&b) == -1 && errno == EBUSY, "reject routed while dense is active");
+    mock_async_finish(&ctx);
+    ASSERT_TRUE(mock_submit_routed(&b) == -1 && errno == EBUSY &&
+                mock_submit_dense(&b, 1) == -1 && errno == EBUSY && g_mock.alloc_live == initial + 1,
+                "completed unread result still owns the slot and excludes cold preparation");
+    ASSERT_TRUE(npu_wait_async(&ctx) == 0 && ctx.completed_dense_jobs == 1 && first[0] == 0.0f &&
+                other[0] == 7.0f, "consume original success and output only once");
+    ASSERT_TRUE(npu_wait_async(&ctx) == -1 && errno == EINVAL, "no stale success on second wait");
+    ASSERT_TRUE(mock_submit_routed(&b) == 0 && npu_wait_async(&ctx) == -1 &&
+                ctx.route_done_ms > 0.0 && other[0] == 7.0f,
+                "routed command accepted after consumption and reports worker failure");
+
+    /* Lose status on an already resident command, without a hardware timeout. */
+    g_mock.wait_mode = 4;
+    mock_async_set_gate(&mock_status_gate, 1);
+    ASSERT_TRUE(mock_submit_dense(&a, 0) == 0, "resident dense accepted on idle slot");
+    mock_async_until_entered(&mock_status_gate);
+    mock_async_finish(&ctx);
+    ASSERT_TRUE(mock_submit_routed(&b) == -1 && errno == EBUSY && npu_wait_async(&ctx) == -1 &&
+                dev.quarantined && dev.unknown_jobs == 1, "unread failure preserved and consumed");
+    ASSERT_TRUE(mock_submit_dense(&b, 1) == -1 && errno == EBUSY &&
+                mock_submit_routed(&b) == -1 && errno == ENOSYS, "no submission after quarantine");
+    prefill_cleanup(&ctx);
+    ASSERT_TRUE(!ctx.worker_alive && ctx.dev == &dev && ctx.dense_q8_bufs[0].pinned_by_job &&
+                g_mock.alloc_live == initial + 1 && zhouyi_close(&dev) == -1 && errno == EBUSY,
+                "cleanup joins worker but keeps unknown job mappings and fd");
+    /* Simulate retirement solely to release this fixture's fake heap mappings. */
+    dev.unknown_jobs = 0;
+    zhouyi_unpin_all_if_idle(&dev);
+    prefill_cleanup(&ctx);
+    ASSERT_TRUE(g_mock.alloc_live == 0 && zhouyi_close(&dev) == 0, "free mock fixture");
+
+    /* Cleanup also drains submitted work when the caller never waits for its result. */
+    g_mock.wait_mode = 0;
+    ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &ops) == 0 &&
+                prefill_init(&ctx, &dev, 0, NULL) == 0 && mock_submit_routed(&b) == 0,
+                "queue routed validation failure before cleanup without wait");
+    prefill_cleanup(&ctx);
+    ASSERT_TRUE(!ctx.worker_alive && ctx.route_done_ms > 0.0 && g_mock.alloc_live == 0 &&
+                zhouyi_close(&dev) == 0, "cleanup drains unread command and frees idle buffers");
+    mock_async_ctx = NULL;
     return 0;
 }
 
@@ -1634,8 +1872,14 @@ int main(int argc, char **argv) {
     ASSERT_TRUE(cix_route_share(&policy) == 16, "residency-limited samples do not grow budget");
     for (int i = 0; i < 50; ++i) cix_route_observe(&policy, 1000, 400, 40, 10);
     ASSERT_TRUE(cix_route_share(&policy) == 40, "slow CPU ceiling");
+    alarm(30); /* Bound EINTR watchdog, gated mock and worker-join regressions. */
     if (test_a1_ownership() != 0) return 1;
     printf("  PASS [A1] mocked driver ownership, unwind, quarantine & timeout pinning\n");
+    if (test_invalidate_failure() != 0) return 1;
+    printf("  PASS [A1] invalidate failure quarantines retired device\n");
+    if (test_async_worker() != 0) return 1;
+    alarm(0);
+    printf("  PASS [A1] mock async slot ownership during preparation, dispatch, and unread completion\n");
 
     if (test_a3_plan() != 0) return 1;
     printf("  PASS [A3] 13-task q4m down parameter plan & bounds validation\n");

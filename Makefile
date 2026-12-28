@@ -268,7 +268,12 @@ check-prefix: $(BUILD)/check_prefix
 check-repair:
 	$(RUN_ENV) && python3 -B tools/check_repair.py
 
-.PHONY: check-qsa check-prefix check-repair check-backend-boundaries
+# Hypothetical residency model; synthetic traces only, never opens a device.
+check-residency:
+	$(RUN_ENV) && python3 -B tools/residency_test.py
+check-offline: check-residency
+
+.PHONY: check-qsa check-prefix check-repair check-residency check-backend-boundaries
 # Keep platform selection in the providers, including for tools that embed core .c files.
 check-backend-boundaries: $(BUILD)/engine_server $(BUILD)/engine_main
 	@if grep -nE '^\s*#\s*(if|elif).*(__x86_64__|__aarch64__|__ARM_FEATURE|__AVX|QWEN4_HAVE_XE|QWEN4_REAL_AIPU)|^\s*#\s*include.*(immintrin|arm_neon|arm_sve|xe_backend|zhouyi|npu_prefill|quant_sve|quant_simd)\.h' $(filter-out src/stb_image.h,$(wildcard src/*.c src/*.h)) tools/engine_{main,server}.c; then \

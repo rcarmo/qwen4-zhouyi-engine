@@ -60,7 +60,7 @@
 #define NPU_Q2K_B_BYTES         (4u * NPU_Q2K_EXPERT_BYTES) /* 2,162,688 B */
 
 /* Resident dense Q8_0 (q8f) prefill constants (dynamic nrb = 2..28 -> up to 336 rows/launch!) */
-#define NPU_DENSE_SLOTS         384u     /* 40x2 mixer + 40x2 hc_attn + 41x2 hc_ffn + MTP + 27x ViT */
+#define NPU_DENSE_SLOTS         384u     /* ID table capacity, not the number of reachable residents */
 #define NPU_DENSE_MAX_NRB       28u      /* 28 * 12 = 336 rows per single hardware launch! */
 #define NPU_DENSE_MAX_ROWS      (NPU_DENSE_MAX_NRB * 12u)
 #define NPU_DENSE_MAX_K         8192u
@@ -232,7 +232,7 @@ struct prefill_ctx {
     pthread_cond_t  worker_cv_done;
     int             worker_alive;
     int             worker_stop;
-    int             worker_cmd; /* 0=idle, 1=dense_q8, 2=moe_tiles */
+    int             worker_cmd; /* worker_mu-protected: idle, preparing, dispatched or unread result */
     int             worker_rc;
     double          route_done_ms;
     cix_route_policy route_policy[3];
@@ -285,6 +285,9 @@ int prefill_run_routed_tiles(prefill_ctx *ctx, int layer_idx,
                              const uint8_t *gate_exps_q2k, const uint8_t *up_exps_q2k,
                              const uint8_t *down_exps_q4k, float *routed_accum);
 
+/* Async submit reserves the single slot through result consumption. A successful
+ * submit must be followed by exactly one matching wait; concurrent submits return
+ * EBUSY. Callers serialize context lifetime and other synchronous device users. */
 int prefill_submit_routed_tiles_async(prefill_ctx *ctx, int layer_idx,
                                       const float *input, size_t n_rows,
                                       const npu_moe_tile *tiles, size_t n_tiles,

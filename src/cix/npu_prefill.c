@@ -461,6 +461,10 @@ out:
 static int npu_job_exec_prepared(npu_job_ctx *ctx, const npu_q4m_plan *plan,
                                  zhouyi_buf *a_buf, zhouyi_buf *b_buf, zhouyi_buf *c_buf) {
     zhouyi_dev *dev = ctx->dev;
+    /* Do not rewrite TCBs, parameters or output in a quarantined/in-flight
+     * context: those mappings may still be owned by an unresolved job. */
+    if (dev->quarantined) { errno = ESHUTDOWN; return -1; }
+    if (dev->in_flight_jobs || dev->unknown_jobs) { errno = EBUSY; return -1; }
     uint32_t spc = 0, cp = 0;
     if (zhouyi_dev_addr_checked(dev, &ctx->text_buf, &spc) != 0 ||
         zhouyi_dev_addr_checked(dev, &ctx->cnst_buf, &cp) != 0) {
@@ -528,10 +532,14 @@ static int npu_job_exec_prepared(npu_job_ctx *ctx, const npu_q4m_plan *plan,
         return -1;
     }
     int wrc = zhouyi_wait(dev, &job, 5.0);
-    if (wrc == 0) {
-        (void) zhouyi_cache_invalidate(dev, c_buf);
+    if (wrc != 0) return wrc;
+    if (zhouyi_cache_invalidate(dev, c_buf) != 0) {
+        /* The job retired, but output visibility is not established. Do not
+         * consume it or submit more work on this device. */
+        dev->quarantined = 1;
+        return -1;
     }
-    return wrc;
+    return 0;
 }
 
 static int npu_job_run_mode(npu_job_ctx *ctx, zhouyi_buf *a_buf, zhouyi_buf *b_buf,
@@ -1526,11 +1534,30 @@ int npu_run_dense_q8_0(prefill_ctx *ctx, int slot_id,
     return run_dense_q8_0_prepared(ctx, slot_id, A, C, M, N, K, 1);
 }
 
+/* One slot, from reservation through result consumption. Protected by worker_mu.
+ * The successful submitter owns the matching wait. As with the synchronous paths,
+ * callers must serialize context lifetime and must not mix in other device users. */
+enum npu_async_state {
+    NPU_ASYNC_IDLE,
+    NPU_ASYNC_DENSE,
+    NPU_ASYNC_ROUTED,
+    NPU_ASYNC_PREPARING,
+    NPU_ASYNC_DONE,
+};
+
+static int npu_async_dispatched(int state) {
+    return state == NPU_ASYNC_DENSE || state == NPU_ASYNC_ROUTED;
+}
+
+static int npu_async_pending(int state) {
+    return state == NPU_ASYNC_PREPARING || npu_async_dispatched(state);
+}
+
 static void *npu_worker_main(void *arg) {
     prefill_ctx *ctx = (prefill_ctx *) arg;
     pthread_mutex_lock(&ctx->worker_mu);
     while (!ctx->worker_stop) {
-        while (ctx->worker_cmd == 0 && !ctx->worker_stop) {
+        while (!npu_async_dispatched(ctx->worker_cmd) && !ctx->worker_stop) {
             pthread_cond_wait(&ctx->worker_cv_req, &ctx->worker_mu);
         }
         if (ctx->worker_stop) break;
@@ -1538,11 +1565,11 @@ static void *npu_worker_main(void *arg) {
         pthread_mutex_unlock(&ctx->worker_mu);
 
         int rc = -1;
-        if (cmd == 1) {
+        if (cmd == NPU_ASYNC_DENSE) {
             rc = run_dense_q8_0_prepared(ctx, ctx->async_slot_id,
                                          ctx->async_A, ctx->async_C,
                                          ctx->async_M, ctx->async_N, ctx->async_K, 0);
-        } else if (cmd == 2) {
+        } else if (cmd == NPU_ASYNC_ROUTED) {
             rc = prefill_run_routed_tiles(ctx, ctx->async_layer_idx,
                                           ctx->async_moe_in, ctx->async_moe_rows,
                                           ctx->async_tiles, ctx->async_n_tiles,
@@ -1551,14 +1578,14 @@ static void *npu_worker_main(void *arg) {
         }
 
         pthread_mutex_lock(&ctx->worker_mu);
-        if (cmd == 2) {
+        if (cmd == NPU_ASYNC_ROUTED) {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             ctx->route_done_ms = ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
         }
         ctx->worker_rc = rc;
-        ctx->worker_cmd = 0;
-        pthread_cond_signal(&ctx->worker_cv_done);
+        ctx->worker_cmd = NPU_ASYNC_DONE;
+        pthread_cond_broadcast(&ctx->worker_cv_done);
     }
     pthread_mutex_unlock(&ctx->worker_mu);
     return NULL;
@@ -1567,13 +1594,30 @@ static void *npu_worker_main(void *arg) {
 int npu_submit_dense_q8_0_async(prefill_ctx *ctx, int slot_id,
                                 const float *A, const uint8_t *B_q8, float *C,
                                 size_t M, size_t N, size_t K) {
-    if (!ctx || !ctx->worker_alive || M < NPU_DENSE_MIN_ROWS || N < NPU_DENSE_MIN_N) {
+    if (!ctx || !ctx->worker_alive) { errno = ENOSYS; return -1; }
+    pthread_mutex_lock(&ctx->worker_mu);
+    if (ctx->worker_cmd != NPU_ASYNC_IDLE) {
+        pthread_mutex_unlock(&ctx->worker_mu);
+        errno = EBUSY;
+        return -1;
+    }
+    if (M < NPU_DENSE_MIN_ROWS || N < NPU_DENSE_MIN_N) {
+        pthread_mutex_unlock(&ctx->worker_mu);
         errno = ENOSYS;
         return -1;
     }
-    if (ensure_dense_q8_resident(ctx, slot_id, B_q8, N, K, M >= NPU_DENSE_COLD_MIN_ROWS) != 0) return -1;
-
+    /* Reserve before reading device state or touching residency. Do not hold
+     * worker_mu across allocation, packing or copies; concurrent submits fail fast. */
+    ctx->worker_cmd = NPU_ASYNC_PREPARING;
+    pthread_mutex_unlock(&ctx->worker_mu);
+    int rc = ensure_dense_q8_resident(ctx, slot_id, B_q8, N, K, M >= NPU_DENSE_COLD_MIN_ROWS);
     pthread_mutex_lock(&ctx->worker_mu);
+    if (rc != 0) {
+        ctx->worker_cmd = NPU_ASYNC_IDLE;
+        pthread_cond_broadcast(&ctx->worker_cv_done);
+        pthread_mutex_unlock(&ctx->worker_mu);
+        return -1;
+    }
     ctx->async_slot_id = slot_id;
     ctx->async_A = A;
     ctx->async_B_q8 = B_q8;
@@ -1581,8 +1625,7 @@ int npu_submit_dense_q8_0_async(prefill_ctx *ctx, int slot_id,
     ctx->async_M = M;
     ctx->async_N = N;
     ctx->async_K = K;
-    ctx->worker_rc = -1;
-    ctx->worker_cmd = 1;
+    ctx->worker_cmd = NPU_ASYNC_DENSE;
     pthread_cond_signal(&ctx->worker_cv_req);
     pthread_mutex_unlock(&ctx->worker_mu);
     return 0;
@@ -1593,12 +1636,19 @@ int prefill_submit_routed_tiles_async(prefill_ctx *ctx, int layer_idx,
                                       const npu_moe_tile *tiles, size_t n_tiles,
                                       const uint8_t *gate_exps_q2k, const uint8_t *up_exps_q2k,
                                       const uint8_t *down_exps_q4k, float *routed_accum) {
-    if (!ctx || !ctx->worker_alive || !ctx->ready || ctx->dev->quarantined ||
+    if (!ctx || !ctx->worker_alive) { errno = ENOSYS; return -1; }
+    pthread_mutex_lock(&ctx->worker_mu);
+    if (ctx->worker_cmd != NPU_ASYNC_IDLE) {
+        pthread_mutex_unlock(&ctx->worker_mu);
+        errno = EBUSY;
+        return -1;
+    }
+    if (!ctx->ready || !ctx->dev || ctx->dev->quarantined ||
         ctx->dev->unknown_jobs > 0 || n_tiles == 0) {
+        pthread_mutex_unlock(&ctx->worker_mu);
         errno = ENOSYS;
         return -1;
     }
-    pthread_mutex_lock(&ctx->worker_mu);
     ctx->async_layer_idx = layer_idx;
     ctx->async_moe_in = input;
     ctx->async_moe_rows = n_rows;
@@ -1608,20 +1658,25 @@ int prefill_submit_routed_tiles_async(prefill_ctx *ctx, int layer_idx,
     ctx->async_up_q2k = up_exps_q2k;
     ctx->async_down_q4k = down_exps_q4k;
     ctx->async_moe_accum = routed_accum;
-    ctx->worker_rc = -1;
-    ctx->worker_cmd = 2;
+    ctx->worker_cmd = NPU_ASYNC_ROUTED;
     pthread_cond_signal(&ctx->worker_cv_req);
     pthread_mutex_unlock(&ctx->worker_mu);
     return 0;
 }
 
 int npu_wait_async(prefill_ctx *ctx) {
-    if (!ctx || !ctx->worker_alive) return -1;
+    if (!ctx || !ctx->worker_alive) { errno = EINVAL; return -1; }
     pthread_mutex_lock(&ctx->worker_mu);
-    while (ctx->worker_cmd != 0) {
+    while (npu_async_pending(ctx->worker_cmd)) {
         pthread_cond_wait(&ctx->worker_cv_done, &ctx->worker_mu);
     }
+    if (ctx->worker_cmd != NPU_ASYNC_DONE) {
+        pthread_mutex_unlock(&ctx->worker_mu);
+        errno = EINVAL;
+        return -1;
+    }
     int rc = ctx->worker_rc;
+    ctx->worker_cmd = NPU_ASYNC_IDLE;
     pthread_mutex_unlock(&ctx->worker_mu);
     return rc;
 }
@@ -1711,7 +1766,9 @@ void prefill_cleanup(prefill_ctx *ctx) {
     if (!ctx || !ctx->dev) return;
     if (ctx->worker_alive) {
         pthread_mutex_lock(&ctx->worker_mu);
-        while (ctx->worker_cmd != 0) {
+        /* Drain work, not the unread result. The driver still owns any UNKNOWN
+         * job's pins; joining the host worker is not a hardware retirement fence. */
+        while (npu_async_pending(ctx->worker_cmd)) {
             pthread_cond_wait(&ctx->worker_cv_done, &ctx->worker_mu);
         }
         ctx->worker_stop = 1;
