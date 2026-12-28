@@ -210,7 +210,37 @@ static int check_loop(void) {
     gp.allow_loop_recovery = 0;
     CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
     CHECK(!r.loop_redirects && r.stopped_loop && r.generated_tokens == 30);
+    /* The opt-in controller may change draft widths/park steps, but must not
+     * change accepted tokens on this deterministic batched target fixture. */
+    int econ_off[128], econ_on[128];
+    structured = 2;
+    gp.temperature = 0.0f;
+    gp.top_k = 1;
+    gp.output_loop_break = gp.think_loop_break = gp.starts_in_think = 0;
+    gp.thinking_budget = -1;
+    gp.enable_ngram = 1;
+    gp.max_tokens = 128;
+    unsetenv("QWEN4_SPEC_ECON");
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_off, 128, NULL, NULL, &r) == 0);
+    CHECK(r.generated_tokens == 128 && r.ngram_accepted > 0);
+    CHECK(setenv("QWEN4_SPEC_ECON", "1", 1) == 0);
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_on, 128, NULL, NULL, &r) == 0);
+    CHECK(r.generated_tokens == 128 && !memcmp(econ_off, econ_on, sizeof(econ_off)));
+    /* Sampled target-only control exercises the same seeded RNG with policy on
+     * and off. It does not replace sampled speculative/MTP replay. */
+    gp.enable_ngram = 0;
+    gp.temperature = 2.0f;
+    gp.top_k = 2;
+    gp.seed = 12345;
+    unsetenv("QWEN4_SPEC_ECON");
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_off, 128, NULL, NULL, &r) == 0);
+    CHECK(r.generated_tokens == 128);
+    CHECK(setenv("QWEN4_SPEC_ECON", "1", 1) == 0);
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_on, 128, NULL, NULL, &r) == 0);
+    CHECK(r.generated_tokens == 128 && !memcmp(econ_off, econ_on, sizeof(econ_off)));
+    unsetenv("QWEN4_SPEC_ECON");
     structured = 0;
+    puts("PASS: opt-in economics preserves batched n-gram and seeded target-only fixture outputs");
     puts("PASS: control-marker cycle, sampled redirection to natural EOS, no forced tool alternatives");
     /* Repeated headings followed by distinct text must not stop a reply. */
     for (int i = 0; i < 3000; i++) out[i] = i % 32 < 12 ? i % 32 : 1000 + i;

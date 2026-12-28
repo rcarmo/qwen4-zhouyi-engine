@@ -66,6 +66,48 @@ endif
 ifeq ($(CPU_ISA),generic)
 override BUILD := $(BUILD)-generic
 endif
+# Explicit optimization variants never reuse ordinary objects. PGO generation
+# and use share the same object paths: GCC keys profiles by those paths. Remove
+# only this variant's build tree between phases, keeping PGO_DIR outside it.
+LTO ?= 0
+PGO ?= off
+ifneq ($(filter $(LTO),0 1),$(LTO))
+$(error LTO must be 0 or 1)
+endif
+ifneq ($(filter $(PGO),off generate use),$(PGO))
+$(error PGO must be off, generate, or use)
+endif
+ifeq ($(LTO),1)
+override BUILD := $(BUILD)-lto
+override CFLAGS += -flto
+# GCC can introduce x86 CPU feature references only during LTO, after archive
+# scanning. Force libgcc's cpuinfo member in before the LTO link pass.
+ifeq ($(filter __x86_64__,$(TARGET_DEFINES)),__x86_64__)
+ifeq ($(filter __GNUC__,$(TARGET_DEFINES)),__GNUC__)
+ifeq ($(filter __clang__,$(TARGET_DEFINES)),)
+LDLIBS += -Wl,-u,__cpu_model
+endif
+endif
+endif
+endif
+ifneq ($(PGO),off)
+ifeq ($(strip $(PGO_DIR)),)
+$(error PGO_DIR must name a dedicated absolute profile directory)
+endif
+ifeq ($(filter /%,$(PGO_DIR)),)
+$(error PGO_DIR must be absolute)
+endif
+override PGO_DIR := $(shell realpath -m "$(PGO_DIR)")
+ifeq ($(filter $(PROJECT_TMP_ROOT)/runs/% $(PROJECT_TMP_ROOT)/cache/%,$(PGO_DIR)),)
+$(error PGO_DIR must be under PROJECT_TMP_ROOT/runs or PROJECT_TMP_ROOT/cache)
+endif
+override BUILD := $(BUILD)-pgo
+ifeq ($(PGO),generate)
+override CFLAGS += -fprofile-generate=$(PGO_DIR) -fprofile-update=atomic
+else
+override CFLAGS += -fprofile-use=$(PGO_DIR) -fprofile-correction
+endif
+endif
 OBJDIR := $(BUILD)/obj
 
 CIX_CHECKPOINT := Qwen4-35B-A3B-Q2_K
@@ -108,13 +150,23 @@ endif
 
 all: $(BINS)
 
-$(OBJDIR)/%.o: src/%.c | $(OBJDIR)
+ifneq ($(PGO),off)
+.PHONY: pgo-mode-check
+pgo-mode-check: | $(BUILD)
+	@want='$(PGO):$(PGO_DIR)'; stamp='$(BUILD)/.pgo-mode'; \
+	if [ -f "$$stamp" ] && [ "$$(cat "$$stamp")" != "$$want" ]; then \
+		echo 'PGO phase/profile changed: run make clean with the same build/backend options first' >&2; exit 1; \
+	fi; printf '%s\n' "$$want" > "$$stamp"
+PGO_CHECK := pgo-mode-check
+endif
+
+$(OBJDIR)/%.o: src/%.c | $(OBJDIR) $(PGO_CHECK)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 $(OBJDIR)/check_cpu.tool.o $(OBJDIR)/m1_devtest.tool.o $(OBJDIR)/m2_replay.tool.o $(OBJDIR)/npu_prefill_test.tool.o: CPPFLAGS += -Isrc/cix
 $(OBJDIR)/check_cix_quant.tool.o: CPPFLAGS += -Isrc/cpu/x86_64
-$(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR)
+$(OBJDIR)/%.tool.o: tools/%.c | $(OBJDIR) $(PGO_CHECK)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
 # Driver mocks exercise the CIX API even when the runtime is CPU-only.
@@ -215,6 +267,11 @@ $(BUILD) $(OBJDIR):
 paths:
 	@bash "$(ENV_SH)" paths
 
+# Effective variant path, including CPU/provider and optimization suffixes.
+.PHONY: print-build-dir
+print-build-dir:
+	@printf '%s\n' "$(BUILD)"
+
 validate-paths:
 	@bash "$(ENV_SH)" validate
 
@@ -250,6 +307,14 @@ check-xe-balance: $(BUILD)/check_xe_balance
 	$(RUN_ENV) && "$<"
 
 check-offline: check-xe-balance
+
+# Portable, deterministic policy fixture; does not run a model or provider.
+$(BUILD)/check_spec_economics: $(OBJDIR)/check_spec_economics.tool.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-spec-economics
+check-spec-economics: $(BUILD)/check_spec_economics
+	$(RUN_ENV) && "$<"
+check-offline: check-spec-economics
 
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 # The synthetic fixture includes the private attention kernels, like check_xe_safety.

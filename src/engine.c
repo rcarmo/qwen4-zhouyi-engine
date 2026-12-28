@@ -585,8 +585,20 @@ static int run_packed_expert(const uint8_t *x_q8k,
 #include "gpu_engine.h"
 #include "npu_moe.h"
 
-int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
-                         const float *ffn_in, size_t n_rows, float *ffn_out) {
+/* A scan-bypass borrow has no cache pin and must never release a cache key. */
+static const uint8_t *engine_expert_acquire(forward_pass_ctx *ctx, int bypass,
+                                            int block, int expert, int component,
+                                            const uint8_t *source, size_t bytes, uint32_t type) {
+    return bypass ? expert_cache_borrow_raw(&ctx->expert_cache, block, expert, component, source, bytes, type)
+                  : expert_cache_acquire_raw(&ctx->expert_cache, block, expert, component, source, bytes, type);
+}
+static int engine_expert_release(forward_pass_ctx *ctx, int bypass, int block, int expert, int component) {
+    return bypass ? 0 : expert_cache_release_key(&ctx->expert_cache, block, expert, component);
+}
+
+static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
+                                     const float *ffn_in, size_t n_rows, float *ffn_out,
+                                     int bypass) {
     if (!ctx || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS || !ffn_in || !ffn_out || n_rows == 0)
         return -1;
 
@@ -615,18 +627,18 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[k];
-            gw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
+            gw[k] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE,
                 blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
-            uw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
+            uw[k] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_UP,
                 blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
-            dw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
+            dw[k] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN,
                 blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
             if (!gw[k] || !uw[k] || !dw[k]) {
                 for (int j = 0; j <= k; j++) {
                     int e = sel_ids[j];
-                    if (gw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_GATE);
-                    if (uw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_UP);
-                    if (dw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_DOWN);
+                    if (gw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_GATE);
+                    if (uw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_UP);
+                    if (dw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_DOWN);
                 }
                 return -1;
             }
@@ -725,9 +737,9 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         for (int k = 0; k < QWEN4_TOP_K; k++) {
             int eid = sel_ids[k];
-            expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN);
-            expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
-            expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
+            engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN);
+            engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_UP);
+            engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE);
         }
         if (any_exp_fail) return -1;
         for (int k = 0; k < QWEN4_TOP_K; k++) {
@@ -793,11 +805,11 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         int acq_ok = 1;
         for (size_t u = 0; u < n_act; u++) {
             int eid = act_eids[u];
-            gw_s[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
+            gw_s[u] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE,
                 blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
-            uw_s[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
+            uw_s[u] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_UP,
                 blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
-            dw_s[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
+            dw_s[u] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN,
                 blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
             if (!gw_s[u] || !uw_s[u] || !dw_s[u]) { acq_ok = 0; break; }
         }
@@ -917,9 +929,9 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         }
         for (size_t u = 0; u < n_act; u++) {
             int eid = act_eids[u];
-            if (dw_s[u]) expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN);
-            if (uw_s[u]) expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
-            if (gw_s[u]) expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
+            if (dw_s[u]) engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN);
+            if (uw_s[u]) engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_UP);
+            if (gw_s[u]) engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE);
         }
         if (fail_s) return -1;
 
@@ -1021,18 +1033,18 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             memcpy(dst, sh_out + t * QWEN4_N_EMBD, QWEN4_N_EMBD * sizeof(float));
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 int eid = sel_ids[t * QWEN4_TOP_K + k];
-                gw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
+                gw[k] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE,
                     blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
-                uw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
+                uw[k] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_UP,
                     blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
-                dw[k] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
+                dw[k] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN,
                     blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
                 if (!gw[k] || !uw[k] || !dw[k]) {
                     for (int j = 0; j <= k; j++) {
                         int e = sel_ids[t * QWEN4_TOP_K + j];
-                        if (gw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_GATE);
-                        if (uw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_UP);
-                        if (dw[j]) expert_cache_release_key(&ctx->expert_cache, block_idx, e, EXPERT_COMP_DOWN);
+                        if (gw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_GATE);
+                        if (uw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_UP);
+                        if (dw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_DOWN);
                     }
                     return -1;
                 }
@@ -1048,9 +1060,9 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             }
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 int eid = sel_ids[t * QWEN4_TOP_K + k];
-                expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN);
-                expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
-                expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
+                engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN);
+                engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_UP);
+                engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE);
             }
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 if (expert_fail[k] != 0) return -1;
@@ -1117,11 +1129,11 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             for (size_t ci = 0; ci < n_cpu_u; ci++) {
                 size_t u = cpu_active_u[ci];
                 int eid = active_eids[u];
-                agw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE,
+                agw[u] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE,
                     blk->gate_exps + (size_t) eid * blk->gate_exp_stride, blk->gate_exp_stride, blk->gate_exp_type);
-                auw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP,
+                auw[u] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_UP,
                     blk->up_exps + (size_t) eid * blk->up_exp_stride, blk->up_exp_stride, blk->up_exp_type);
-                adw[u] = expert_cache_acquire_raw(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN,
+                adw[u] = engine_expert_acquire(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN,
                     blk->down_exps + (size_t) eid * blk->down_exp_stride, blk->down_exp_stride, blk->down_exp_type);
                 if (!agw[u] || !auw[u] || !adw[u]) { acq_ok = 0; break; }
             }
@@ -1229,9 +1241,9 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             for (size_t ci = 0; ci < n_cpu_u; ci++) {
                 size_t u = cpu_active_u[ci];
                 int eid = active_eids[u];
-                if (adw[u]) expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_DOWN);
-                if (auw[u]) expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_UP);
-                if (agw[u]) expert_cache_release_key(&ctx->expert_cache, block_idx, eid, EXPERT_COMP_GATE);
+                if (adw[u]) engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_DOWN);
+                if (auw[u]) engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_UP);
+                if (agw[u]) engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE);
             }
             if (any_fail) {
                 if (npu_submitted && pass == 0) (void) npu_wait_async(ctx->npu_prefill);
@@ -1312,6 +1324,11 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
 }
 
 
+int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
+                         const float *ffn_in, size_t n_rows, float *ffn_out) {
+    return engine_run_block_moe_mode(ctx, block_idx, ffn_in, n_rows, ffn_out, 0);
+}
+
 static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_t logit_rows,
                          float *last_norm, float *output_logits, int *out_argmax_ids);
 
@@ -1354,6 +1371,9 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     float *last_norm = logit_rows > 0 ? ctx->ws_last_norm : NULL;
     int rc = -1;
     const int do_profile = getenv("QWEN4_PROFILE") != NULL;
+    const char *scan_env = getenv("QWEN4_EXPERT_SCAN_BYPASS");
+    const int scan_bypass = scan_env && strcmp(scan_env, "1") == 0 &&
+                            (prefill || tree_fork || n_snaps > 0);
     const int timed = do_profile || trace;
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
     if (do_profile) memset(&g_moe_prof, 0, sizeof(g_moe_prof));
@@ -1416,7 +1436,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                      &eff_ckpts[0]->ple) != 0)
                     goto cleanup;
             } else {
-                qwen4_ple_snapshot *psnaps[QWEN4_MAX_INLINE_SNAPS];
+                qwen4_ple_snapshot *psnaps[QWEN4_MAX_INLINE_SNAPS] = {0};
                 for (int s = 0; s < valid_snaps; s++) psnaps[s] = &eff_ckpts[s]->ple;
                 if (ple_run_multi_ex(&blk->ple, input_tokens, T, ctx->ssm_state[b], streams,
                                      valid_snaps, eff_indices, psnaps) != 0)
@@ -1447,7 +1467,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                      &eff_ckpts[0]->ssm[sslot]) != 0)
                     goto cleanup;
             } else {
-                qwen4_ssm_snapshot *ssnaps[QWEN4_MAX_INLINE_SNAPS];
+                qwen4_ssm_snapshot *ssnaps[QWEN4_MAX_INLINE_SNAPS] = {0};
                 for (int s = 0; s < valid_snaps; s++) ssnaps[s] = &eff_ckpts[s]->ssm[sslot];
                 int src = prefill
                     ? ssm_run_prefill_multi_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
@@ -1467,7 +1487,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         const double ffn_ms = moe_start - tb;
 
         if (trace) qwen4_trace_set_phase("moe");
-        if (engine_run_block_moe(ctx, b, mixed, T, blk_out) != 0) goto cleanup;
+        if (engine_run_block_moe_mode(ctx, b, mixed, T, blk_out, scan_bypass) != 0) goto cleanup;
         const double moe_ms = timed ? profile_now_ms() - moe_start : 0;
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
         if (do_profile) {

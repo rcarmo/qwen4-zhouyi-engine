@@ -4501,6 +4501,19 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     return buf;
 }
 
+const uint8_t *expert_cache_borrow_raw(const expert_cache_t *cache, int block_idx, int expert_id,
+                                       int component, const uint8_t *source_data,
+                                       size_t source_size, uint32_t tensor_type) {
+    size_t n_blocks = 0, n_elems = 0;
+    if (!cache || !source_data || !cache->slot_index || source_size > cache->max_bytes ||
+        validate_expert_request(block_idx, expert_id, component, source_size, tensor_type,
+                                &n_blocks, &n_elems) != 0) return NULL;
+    int32_t idx = cache->slot_index[expert_cache_key(block_idx, expert_id, component)];
+    if (idx >= 0 && (cache->entries[idx].tensor_type != tensor_type ||
+                     cache->entries[idx].data_bytes != source_size)) return NULL;
+    return source_data;
+}
+
 const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, int expert_id,
                                         int component, const uint8_t *source_data,
                                         size_t source_size, uint32_t tensor_type) {

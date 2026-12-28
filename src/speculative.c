@@ -6,6 +6,8 @@
 #include "npu.h"
 #include "hw_caps.h"
 #include "quant.h"
+#include "spec_economics.h"
+#include "trace.h"
 #include <math.h>
 
 typedef struct {
@@ -2943,6 +2945,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     uint64_t rng = params->seed ? params->seed : 123456789ULL;
     qwen4_ngram_adaptive_state ngram_st;
     qwen4_ngram_adaptive_reset(&ngram_st);
+    const char *econ_env = getenv("QWEN4_SPEC_ECON");
+    const int econ_enabled = econ_env && strcmp(econ_env, "1") == 0;
+    spec_economics econ;
+    spec_econ_init(&econ, params->mtp_draft_max);
 
     const size_t pen_base = params->penalize_prompt ? 0u : n_prompt;
     if (!fast_greedy && has_penalties &&
@@ -2992,6 +2998,9 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         const int remaining_gen = params->max_tokens - ngenerated;
         const int ctx_avail = (int) sess->capacity - (int) sess->n_cached - 2;
         if (ctx_avail < 0) break;
+        const int64_t econ_start_us = econ_enabled ? spec_now_us() : 0;
+        const spec_econ_choice econ_choice = econ_enabled ? spec_econ_begin(&econ)
+                                                         : (spec_econ_choice){0, 1, 1};
 
         int max_draft = remaining_gen - 1;
         if (max_draft > ctx_avail) max_draft = ctx_avail;
@@ -3107,19 +3116,21 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             }
         }
 
-        if (!forced_end_think && max_draft > 0 && allow_step_ngram) {
+        if (!forced_end_think && max_draft > 0 && allow_step_ngram && econ_choice.ngram) {
             n_draft = (int) session_ngram_propose_indexed(sess, &params->ngram, &ngram_st,
                                                           id_last, max_draft, draft);
             used_ngram = n_draft > 0;
+            if (econ_enabled && !used_ngram) spec_econ_miss(&econ, SPEC_ECON_NGRAM);
         }
         int alt_tok0 = -1;
         float mtp_p1 = 0.0f, mtp_p2 = 0.0f;
-        if (!forced_end_think && n_draft == 0 && max_draft > 0 && use_mtp) {
+        if (!forced_end_think && n_draft == 0 && max_draft > 0 && use_mtp && econ_choice.mtp) {
             if (QWEN4_N_BLOCKS > 1 && sess->engine->blocks[1].ple.enabled && sess->engine->ssm_state[1]) {
                 ple_prefetch_async(&sess->engine->blocks[1].ple, &id_last, 1u,
                                    sess->engine->ssm_state[1], 0);
             }
             int mtp_lim = params->mtp_draft_max < max_draft ? params->mtp_draft_max : max_draft;
+            if (econ_enabled && mtp_lim > econ.depth) mtp_lim = econ.depth;
             if (qwen4_mtp_draft_top2_pen(sess->mtp, id_last, mtp_lim, params->mtp_p_min,
                                          draft, &n_draft, &alt_tok0, &mtp_p1, &mtp_p2,
                                          has_penalties ? sess->tokens : NULL,
@@ -3127,6 +3138,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                          has_penalties ? params : NULL) != 0) {
                 goto cleanup;
             }
+            if (econ_enabled && n_draft == 0) spec_econ_miss(&econ, SPEC_ECON_MTP);
             if (n_draft > 0) {
                 if (n_draft == 1 && allow_mtp_ext && allow_step_ngram) {
                     if (mtp_ext_cooldown > 0) {
@@ -3388,6 +3400,20 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         if (use_mtp) {
             if (qwen4_mtp_catchup(sess->mtp, verify_batch, h_buf, n_commit) != 0)
                 goto cleanup;
+        }
+        if (econ_enabled) {
+            const int kind = n_draft && used_ngram ? SPEC_ECON_NGRAM :
+                             n_draft && used_mtp ? SPEC_ECON_MTP : SPEC_ECON_PLAIN;
+            int mtp_offered = n_draft - n_mtp_ext;
+            int mtp_accepted = accepted < mtp_offered ? accepted : mtp_offered;
+            double elapsed = (double)(spec_now_us() - econ_start_us);
+            spec_econ_observe(&econ, kind, econ_choice.force_plain && !forced_end_think && avoid_token < 0,
+                              elapsed, (int)n_commit, mtp_offered, mtp_accepted);
+            if (qwen4_trace_enabled())
+                qwen4_trace_event("spec_econ", (double)econ_start_us * 1e-3,
+                                  "\"kind\":%d,\"committed\":%zu,\"plain_us_per_token\":%.3f,"
+                                  "\"ngram_parked\":%d,\"mtp_parked\":%d,\"mtp_depth\":%d",
+                                  kind, n_commit, econ.plain, econ.arm[1].parked, econ.arm[2].parked, econ.depth);
         }
         memcpy(sess->tokens + base_pos, verify_batch, n_commit * sizeof(int));
         sess->n_cached = base_pos + n_commit;

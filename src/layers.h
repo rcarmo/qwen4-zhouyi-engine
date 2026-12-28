@@ -419,6 +419,10 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
 const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, int expert_id,
                                         int component, const uint8_t *source_data,
                                         size_t source_size, uint32_t tensor_type);
+/* Validated borrowed source without cache admission or pin ownership. */
+const uint8_t *expert_cache_borrow_raw(const expert_cache_t *cache, int block_idx, int expert_id,
+                                       int component, const uint8_t *source_data,
+                                       size_t source_size, uint32_t tensor_type);
 int          expert_cache_release(expert_cache_t *cache, const void *data_ptr);
 int          expert_cache_release_key(expert_cache_t *cache, int block_idx, int expert_id, int component);
 size_t       expert_cache_evict_lru(expert_cache_t *cache);

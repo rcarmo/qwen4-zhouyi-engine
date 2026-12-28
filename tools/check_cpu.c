@@ -999,6 +999,29 @@ static int test_c2_c3_router_and_cache(void) {
     expert_cache_release(&cache, g6);
     expert_cache_release(&cache, g2_check);
     expert_cache_cleanup(&cache);
+
+    /* Raw cache owns metadata only. A bypass scan must not evict, touch LRU,
+     * or release a pin even if it borrows the same key as a live decode. */
+    ASSERT_TRUE(expert_cache_init(&cache, 4, 3 * sizeof(q2_dummy)) == 0, "raw scan cache init");
+    ASSERT_TRUE(expert_cache_acquire_raw(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, sizeof(q2_dummy), GGML_T_Q2_K) == q2_dummy,
+                "raw hot first acquire");
+    ASSERT_TRUE(expert_cache_release_key(&cache, 3, 5, EXPERT_COMP_GATE) == 0, "raw first release");
+    ASSERT_TRUE(expert_cache_acquire_raw(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, sizeof(q2_dummy), GGML_T_Q2_K) == q2_dummy,
+                "raw hot pinned acquire");
+    expert_cache_t before;
+    memcpy(&before, &cache, sizeof(before));
+    cached_expert_t before_entries[4];
+    memcpy(before_entries, cache.entries, sizeof(before_entries));
+    for (int e = 0; e < 100; e++)
+        ASSERT_TRUE(expert_cache_borrow_raw(&cache, 3, e, EXPERT_COMP_GATE, q2_dummy, sizeof(q2_dummy), GGML_T_Q2_K) == q2_dummy,
+                    "valid transient borrowed scan");
+    ASSERT_TRUE(expert_cache_borrow_raw(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, sizeof(q2_dummy), GGML_T_Q4_K) == NULL,
+                "transient borrow validates quant type");
+    ASSERT_TRUE(memcmp(&before, &cache, sizeof(cache)) == 0 &&
+                memcmp(before_entries, cache.entries, sizeof(before_entries)) == 0,
+                "transient scan preserves all metadata and live pin");
+    ASSERT_TRUE(expert_cache_release_key(&cache, 3, 5, EXPERT_COMP_GATE) == 0, "raw pinned release");
+    expert_cache_cleanup(&cache);
     return 0;
 }
 
