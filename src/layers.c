@@ -22,8 +22,9 @@
 #if (defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS) || (defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER)
 #include "trace.h"
 #endif
-#if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
 #include "wy_crossover.h"
+#if WY_GATE_RISK
+#include "wy_gate_risk.h"
 #endif
 
 typedef struct {
@@ -1738,7 +1739,7 @@ static void wy_detail_emit(const wy_v_sample samples[2][2], int hot_kh, int mode
 }
 #endif
 
-#if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
+#if (defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER) || WY_GATE_RISK
 #ifndef CPU_WY_XOVER_PROBE
 static inline wy_xover_slot cpu_wy_xover_probe(int tid, int after) {
     (void)tid;
@@ -1746,13 +1747,6 @@ static inline wy_xover_slot cpu_wy_xover_probe(int tid, int after) {
     return (wy_xover_slot){.cpu = -1};
 }
 #endif
-
-enum { WY_HOT_P = 1, WY_HOT_E = 2 };
-typedef struct {
-    wy_xover_slot pre[WY_XOVER_TEAM], post[WY_XOVER_TEAM];
-    int mode, hot_kh, nth, p_tid, e_tid;
-    double start;
-} wy_xover;
 
 /* The gate barrier publishes immutable slots; all threads see the same plan. */
 static int wy_xover_owners(const wy_xover_slot *pre, int nth, int *p_tid, int *e_tid) {
@@ -1778,6 +1772,15 @@ static int wy_xover_owners(const wy_xover_slot *pre, int nth, int *p_tid, int *e
 static int wy_xover_unchanged(wy_xover_slot a, wy_xover_slot b) {
     return a.ok && b.ok && a.cpu == b.cpu && a.kind == b.kind && a.fp_control == b.fp_control;
 }
+#endif
+
+#if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
+enum { WY_HOT_P = 1, WY_HOT_E = 2 };
+typedef struct {
+    wy_xover_slot pre[WY_XOVER_TEAM], post[WY_XOVER_TEAM];
+    int mode, hot_kh, nth, p_tid, e_tid;
+    double start;
+} wy_xover;
 
 /* Correlate crossover and WY events within the same forward pass and block,
  * not by timestamp equality. Post samples exist only for the two owners. */
@@ -1797,6 +1800,51 @@ static void wy_xover_emit(const wy_xover *x) {
                          "\"tid\":%d,\"reserved_kh\":%d,\"pre_cpu\":%d,\"pre_kind\":%d,\"pre_fp\":%u,\"pre_ok\":%d,"
                          "\"post_cpu\":%d,\"post_kind\":%d,\"post_fp\":%u,\"post_ok\":%d",
                          i, kh, a.cpu, a.kind, a.fp_control, a.ok, b.cpu, b.kind, b.fp_control, b.ok);
+    }
+}
+#endif
+
+#if WY_GATE_RISK
+enum { WY_RISK_TIMING = 1, WY_RISK_FEATURES = 2 };
+typedef struct {
+    wy_xover_slot pre[WY_XOVER_TEAM], post[WY_XOVER_TEAM];
+    wy_gate_pair_risk pair[QWEN4_SSM_K_HEADS];
+    int mode, nth;
+} wy_risk_trace;
+
+static uint64_t wy_risk_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static void wy_risk_emit(const wy_risk_trace *risk, double start) {
+    int p = -1, e = -1;
+    int valid = wy_xover_owners(risk->pre, risk->nth, &p, &e);
+    for (int i = 0; valid && i < risk->nth; i++) valid = wy_xover_unchanged(risk->pre[i], risk->post[i]);
+    qwen4_trace_event("wy_risk", start, "\"mode\":\"%s\",\"nth\":%d,\"mapping_valid\":%d,\"schema\":1",
+                     risk->mode == WY_RISK_FEATURES ? "features" : "timing", risk->nth, valid);
+    if (risk->nth == WY_XOVER_TEAM) for (int i = 0; i < risk->nth; i++) {
+        const wy_xover_slot a = risk->pre[i], b = risk->post[i];
+        qwen4_trace_event("wy_risk_worker", start,
+                         "\"tid\":%d,\"stable\":%d,\"pre_cpu\":%d,\"pre_kind\":%d,\"pre_fp\":%u,\"pre_ok\":%d,"
+                         "\"post_cpu\":%d,\"post_kind\":%d,\"post_fp\":%u,\"post_ok\":%d",
+                         i, wy_xover_unchanged(a,b), a.cpu, a.kind, a.fp_control, a.ok, b.cpu, b.kind, b.fp_control, b.ok);
+    }
+    if (risk->mode != WY_RISK_FEATURES) return;
+    for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) {
+        const wy_gate_pair_risk *pair = &risk->pair[kh];
+        const wy_gate_v_risk *v0 = &pair->v[0], *v1 = &pair->v[1];
+        /* Schema 1 bins: <96, [96,112), [112,126), near, cutoff, zero, ambiguous, unknown. */
+#define WY_BINS(v) (v)[0], (v)[1], (v)[2], (v)[3], (v)[4], (v)[5], (v)[6], (v)[7]
+        qwen4_trace_event("wy_gate_risk", start,
+                         "\"kh\":%d,\"scan_ns\":%llu,\"full\":%u,\"partial\":%u,\"short\":%u,\"interior\":%u,"
+                         "\"unknown\":[%u,%u],\"suffix0\":[%u,%u,%u,%u,%u,%u,%u,%u],\"end0\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+                         "\"suffix1\":[%u,%u,%u,%u,%u,%u,%u,%u],\"end1\":[%u,%u,%u,%u,%u,%u,%u,%u]",
+                         kh, (unsigned long long)pair->scan_ns, pair->full, pair->partial, pair->short_tiles, pair->interior,
+                         v0->unknown, v1->unknown, WY_BINS(v0->suffix), WY_BINS(v0->end),
+                         WY_BINS(v1->suffix), WY_BINS(v1->end));
+#undef WY_BINS
     }
 }
 #endif
@@ -2073,6 +2121,10 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     wy_xover xover;
     xover.mode = 0;
 #endif
+#if WY_GATE_RISK
+    wy_risk_trace risk;
+    risk.mode = 0;
+#endif
     int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
     if (gpu_wants_dense(seq_len)) fuse_core_q8 = 0;
     uint8_t core_q8[16u * (4096u / 32u) * 34u];
@@ -2101,6 +2153,17 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
             if (!strcmp(detail_env, "counts")) detail_mode = WY_DETAIL_COUNTS;
             if (detail_mode) memset(wy_detail, 0, sizeof(wy_detail));
         }
+#if WY_GATE_RISK
+        const char *risk_env = prefill && (seq_len == 512 || seq_len == 1024) ? getenv("QWEN4_WY_RISK") : NULL;
+        if (risk_env && qwen4_trace_enabled()) {
+            if (!strcmp(risk_env, "timing")) risk.mode = WY_RISK_TIMING;
+            if (!strcmp(risk_env, "features")) risk.mode = WY_RISK_FEATURES;
+            if (risk.mode) {
+                trace_wy = 1;
+                detail_mode = 0;
+            }
+        }
+#endif
         if (trace_wy || detail_mode) wy_begin = qwen4_trace_now_ms();
 #endif
 #if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
@@ -2140,6 +2203,12 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
             if (xover.mode && nth == WY_XOVER_TEAM) xover.pre[tid] = cpu_wy_xover_probe(tid, 0);
 #endif
+#if WY_GATE_RISK
+            if (risk.mode) {
+                if (tid == 0) risk.nth = nth;
+                if (nth == WY_XOVER_TEAM) risk.pre[tid] = cpu_wy_xover_probe(tid, 0);
+            }
+#endif
 #ifdef _OPENMP
 #pragma omp barrier
 #endif
@@ -2170,8 +2239,21 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
                 if (reserved && (kh == 0 || kh == xover_kh)) continue;
 #endif
+#if WY_GATE_RISK
+                if (risk.mode == WY_RISK_FEATURES) {
+                    const uint64_t scan = wy_risk_now_ns();
+                    wy_gate_pair_risk *p = &risk.pair[kh];
+                    *p = (wy_gate_pair_risk){0};
+                    wy_gate_risk_scan(p, gates, seq_len, kh, n_snaps, snap_indices, snap_bases);
+                    const uint64_t end = wy_risk_now_ns();
+                    p->scan_ns = scan && end >= scan ? end - scan : 0;
+                }
+#endif
 #include "wy_head_pair.inc"
             }
+#if WY_GATE_RISK
+            if (risk.mode && nth == WY_XOVER_TEAM) risk.post[tid] = cpu_wy_xover_probe(tid, 1);
+#endif
         }
 #if defined(QWEN4_TRACE_WY_WORKERS) && QWEN4_TRACE_WY_WORKERS
         if (trace_wy) wy_end = qwen4_trace_now_ms();
@@ -2586,6 +2668,9 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
      * out of the measured WY window and outside the Xe provider lock. */
     if (trace_wy) wy_trace_emit(wy_heads, wy_begin, wy_end);
     if (detail_mode) wy_detail_emit(wy_detail, hot_kh, detail_mode, wy_begin);
+#if WY_GATE_RISK
+    if (risk.mode) wy_risk_emit(&risk, wy_begin);
+#endif
 #endif
 #if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
     if (xover.mode) wy_xover_emit(&xover);

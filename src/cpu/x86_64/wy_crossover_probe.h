@@ -1,14 +1,15 @@
 #pragma once
 
-/* Only compiled by the Linux x86 provider for the private WY experiment. */
-#if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER && defined(__linux__)
+#include "wy_crossover.h"
+
+/* Only compiled by the Linux x86 provider for private WY diagnostics. */
+#if ((defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER) || WY_GATE_RISK) && defined(__linux__)
 #include <asm/prctl.h>
 #include <cpuid.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#include "wy_crossover.h"
 #define CPU_WY_XOVER_PROBE 1
 
 typedef struct {

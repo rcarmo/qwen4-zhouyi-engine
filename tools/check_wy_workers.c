@@ -5,7 +5,9 @@
  * supplies the trace sink) and wraps for matmul_bf16_f32 and matmul_any_f32.
  * Run builds with QWEN4_TRACE_WY_WORKERS=0 and =1. For the crossover,
  * use a private build with QWEN4_WY_CROSSOVER=1 and
- * QWEN4_WY_CROSSOVER_TEST=1 (mock x86 probe) or =2 (generic stub). */
+ * QWEN4_WY_CROSSOVER_TEST=1 (mock x86 probe) or =2 (generic stub).
+ * For gate risk, use a separate build with QWEN4_WY_RISK=1 and
+ * QWEN4_WY_CROSSOVER_TEST=1 (same mock provider, but no crossover). */
 #define _POSIX_C_SOURCE 200809L
 #include "layers.h"
 #include "quant.h"
@@ -20,9 +22,17 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
 #include "wy_crossover.h"
-#if QWEN4_WY_CROSSOVER_TEST == 1
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#if defined(QWEN4_WY_CROSSOVER) && QWEN4_WY_CROSSOVER
+#define TEST_WY_CROSSOVER 1
+#endif
+#if WY_GATE_RISK
+#define TEST_WY_RISK 1
+#include <fenv.h>
+#include "wy_gate_risk.h"
+#endif
+#if QWEN4_WY_CROSSOVER_TEST == 1 && (defined(TEST_WY_CROSSOVER) || defined(TEST_WY_RISK))
 #include "cpu/x86_64/wy_crossover_probe.h"
 #endif
 #endif
@@ -30,7 +40,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "WY fixture:%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 static int sink_open = 1, fail_output, decay_case;
-#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#ifdef TEST_WY_CROSSOVER
 static struct {
     unsigned workers;
     int events, nth, hot, p, e, applied, valid, hot_p;
@@ -44,8 +54,9 @@ void qwen4_test_wy_xover_pair(int kh, int tid) {
     CHECK(__atomic_fetch_add(&cross_capture.visit[kh], 1, __ATOMIC_RELAXED) == 0);
     cross_capture.owner[kh] = tid;
 }
+#endif
 
-#if QWEN4_WY_CROSSOVER_TEST == 1
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST == 1 && (defined(TEST_WY_CROSSOVER) || defined(TEST_WY_RISK))
 static const int cross_cpu[] = {11, 6, 0, 9, 13, 8, 2, 12, 10, 4, 14, 15};
 enum { CROSS_OK, CROSS_AFFINITY, CROSS_NO_CPUID, CROSS_VENDOR, CROSS_LEAF, CROSS_TYPE,
        CROSS_UNEXPECTED_CPU, CROSS_DUPLICATE, CROSS_FP, CROSS_UNIFORM_FP, CROSS_POST };
@@ -73,6 +84,11 @@ wy_xover_probe_data qwen4_test_wy_xover_probe(int tid, int after) {
     return d;
 }
 #endif
+#ifdef TEST_WY_RISK
+static struct {
+    unsigned workers, stable, features;
+    int events, nth, valid, timing, full, interior;
+} risk_capture;
 #endif
 static struct {
     unsigned seen;
@@ -108,7 +124,7 @@ void qwen4_trace_event(const char *event, double stamp, const char *fields, ...)
         CHECK(sscanf(line, "\"total_ms\":%lf,\"nth\":%d,\"pairs\":%d", &capture.total, &capture.nth, &pairs) == 3);
         CHECK(pairs == QWEN4_SSM_K_HEADS && capture.nth > 0 && capture.total >= 0);
         capture.stamp = stamp;
-#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#ifdef TEST_WY_CROSSOVER
     } else if (!strcmp(event, "wy_crossover")) {
         char mode;
         CHECK(cross_capture.events++ == 0);
@@ -132,6 +148,57 @@ void qwen4_trace_event(const char *event, double stamp, const char *fields, ...)
         cross_capture.post_ok[tid] = post_ok;
         if (kh >= 0) CHECK(ok && (cpu == 6 || cpu == 8) && fp == 0x1f80 && post_fp == fp);
         else CHECK(post_cpu == -1 && post_ok == 0);
+#endif
+#ifdef TEST_WY_RISK
+    } else if (!strcmp(event, "wy_risk")) {
+        char mode[16];
+        int schema;
+        CHECK(capture.summaries == 1 && stamp == capture.stamp && risk_capture.events++ == 0);
+        CHECK(sscanf(line, "\"mode\":\"%15[^\"]\",\"nth\":%d,\"mapping_valid\":%d,\"schema\":%d",
+                     mode, &risk_capture.nth, &risk_capture.valid, &schema) == 4 && schema == 1);
+        CHECK(!strcmp(mode, "features") || !strcmp(mode, "timing"));
+        risk_capture.timing = !strcmp(mode, "timing");
+        CHECK(risk_capture.nth == capture.nth);
+    } else if (!strcmp(event, "wy_risk_worker")) {
+        int tid, stable, p_cpu, p_type, p_ok, a_cpu, a_type, a_ok;
+        unsigned p_fp, a_fp;
+        CHECK(stamp == capture.stamp);
+        CHECK(sscanf(line, "\"tid\":%d,\"stable\":%d,\"pre_cpu\":%d,\"pre_kind\":%d,\"pre_fp\":%u,\"pre_ok\":%d,"
+                     "\"post_cpu\":%d,\"post_kind\":%d,\"post_fp\":%u,\"post_ok\":%d",
+                     &tid,&stable,&p_cpu,&p_type,&p_fp,&p_ok,&a_cpu,&a_type,&a_fp,&a_ok) == 10);
+        CHECK(tid >= 0 && tid < WY_XOVER_TEAM && !(risk_capture.workers & (1u << tid)));
+        risk_capture.workers |= 1u << tid;
+#if QWEN4_WY_CROSSOVER_TEST == 1
+        CHECK(p_cpu == cross_cpu[tid] && a_cpu == p_cpu && p_ok && p_fp == 0x1f80 && a_fp == p_fp);
+        CHECK(p_type == (p_cpu < 8 ? WY_XOVER_P : WY_XOVER_E));
+        if (stable) CHECK(a_ok && a_type == p_type);
+#else
+        CHECK(!p_ok && !a_ok && !stable);
+#endif
+        if (stable) risk_capture.stable |= 1u << tid;
+    } else if (!strcmp(event, "wy_gate_risk")) {
+        int kh;
+        unsigned full, partial, small, interior, unknown[2], bins[4][WY_RISK_BINS];
+        unsigned long long scan;
+        CHECK(stamp == capture.stamp && !risk_capture.timing);
+        CHECK(sscanf(line, "\"kh\":%d,\"scan_ns\":%llu,\"full\":%u,\"partial\":%u,\"short\":%u,\"interior\":%u,"
+                     "\"unknown\":[%u,%u],\"suffix0\":[%u,%u,%u,%u,%u,%u,%u,%u],\"end0\":[%u,%u,%u,%u,%u,%u,%u,%u],"
+                     "\"suffix1\":[%u,%u,%u,%u,%u,%u,%u,%u],\"end1\":[%u,%u,%u,%u,%u,%u,%u,%u]",
+                     &kh,&scan,&full,&partial,&small,&interior,&unknown[0],&unknown[1],
+#define WY_TEST_BINS(row) &bins[row][0],&bins[row][1],&bins[row][2],&bins[row][3],&bins[row][4],&bins[row][5],&bins[row][6],&bins[row][7]
+                     WY_TEST_BINS(0), WY_TEST_BINS(1), WY_TEST_BINS(2), WY_TEST_BINS(3)) == 40);
+#undef WY_TEST_BINS
+        CHECK(kh >= 0 && kh < QWEN4_SSM_K_HEADS && !(risk_capture.features & (1u << kh)));
+        CHECK(scan > 0 && !partial && !small && !unknown[0] && !unknown[1]);
+        for (int i = 0; i < 4; i++) {
+            unsigned sum = 0;
+            for (int j = 0; j < WY_RISK_BINS; j++) sum += bins[i][j];
+            CHECK(sum == (i % 2 ? full : full * 63));
+        }
+        if (risk_capture.features) CHECK(risk_capture.full == (int)full && risk_capture.interior == (int)interior);
+        risk_capture.full = (int)full;
+        risk_capture.interior = (int)interior;
+        risk_capture.features |= 1u << kh;
 #endif
     } else if (!strcmp(event, "wy_head")) {
         int kh, tid;
@@ -220,7 +287,8 @@ typedef struct {
 static result run(ssm_ctx *ctx, const float *input, int rows, int prefill, const char *env, int expect_trace) {
     const int default_indices[SNAPS] = {31, 127, 128}; /* interior, tile boundary, final CoW */
     const int cross_indices[SNAPS] = {255, 447, 511}; /* X17 full-tile checkpoints */
-    const int *indices = rows == 512 ? cross_indices : default_indices;
+    const int risk_indices[SNAPS] = {100, 959, 1023}; /* one interior snapshot */
+    const int *indices = rows == 1024 ? risk_indices : rows == 512 ? cross_indices : default_indices;
     result r = {qwen4_recurrent_state_create(), calloc(SNAPS, sizeof(*r.snap)),
                 malloc((size_t)rows * QWEN4_N_EMBD * sizeof(float)), rows};
     CHECK(r.state && r.snap && r.out);
@@ -228,11 +296,14 @@ static result run(ssm_ctx *ctx, const float *input, int rows, int prefill, const
     for (int s = 0; s < SNAPS; s++) snaps[s] = r.snap + s;
     CHECK((env ? setenv("QWEN4_TRACE_WY_WORKERS", env, 1) : unsetenv("QWEN4_TRACE_WY_WORKERS")) == 0);
     memset(&capture, 0, sizeof(capture));
-#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#ifdef TEST_WY_CROSSOVER
     memset(&cross_capture, 0, sizeof(cross_capture));
 #endif
+#ifdef TEST_WY_RISK
+    memset(&risk_capture, 0, sizeof(risk_capture));
+#endif
     capture.block = ctx->block_idx;
-    int n = (rows == ROWS || rows == 512) ? SNAPS : 0;
+    int n = (rows == ROWS || rows == 512 || rows == 1024) ? SNAPS : 0;
     int rc = prefill ? ssm_run_prefill_multi_ex(ctx, input, r.out, r.state, rows, n, indices, snaps)
                      : ssm_run_multi_ex(ctx, input, r.out, r.state, rows, n, indices, snaps);
     CHECK(rc == (fail_output ? -1 : 0));
@@ -274,7 +345,7 @@ static void same(result a, result b) {
     CHECK(max_abs > 0.01f);
 }
 
-#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#ifdef TEST_WY_CROSSOVER
 static void check_cross(int nth, int hot, int applied, int valid, int hot_p) {
     CHECK(cross_capture.events == 1 && cross_capture.nth == nth && cross_capture.hot == hot);
     CHECK(cross_capture.applied == applied && cross_capture.valid == valid && cross_capture.hot_p == hot_p);
@@ -365,6 +436,141 @@ static void crossover_fixture(ssm_ctx *ctx, int trace) {
     for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) CHECK(cross_capture.visit[kh] == 1);
     fail_output = 0;
     puts("PASS: WY crossover exact state/snapshots, once-only owners, verified-plan fallbacks");
+}
+#endif
+
+#ifdef TEST_WY_RISK
+static void risk_unit(void) {
+    const int fp_before = fetestexcept(FE_ALL_EXCEPT);
+    const float p16 = 0x1p-16f, p14 = 0x1p-14f, p2 = 0x1p-2f;
+    wy_gate_decay d = {0};
+    for (int i = 0; i < 6; i++) wy_gate_decay_add(&d, &p16);
+    CHECK(d.lo == 96 * 256 && d.hi == d.lo && wy_gate_decay_bin(d) == WY_RISK_LT112);
+    wy_gate_decay_add(&d, &p16);
+    CHECK(wy_gate_decay_bin(d) == WY_RISK_LT126);
+    wy_gate_decay_add(&d, &p14);
+    CHECK(wy_gate_decay_bin(d) == WY_RISK_NEAR);
+    wy_gate_decay_add(&d, &p2);
+    CHECK(wy_gate_decay_bin(d) == WY_RISK_CUTOFF);
+    CHECK(wy_gate_decay_bin((wy_gate_decay){.lo = 32501, .hi = 32501}) == WY_RISK_NEAR);
+    CHECK(wy_gate_decay_bin((wy_gate_decay){.lo = 32502, .hi = 32502}) == WY_RISK_CUTOFF);
+    CHECK(wy_gate_decay_bin((wy_gate_decay){.lo = 32501, .hi = 32502}) == WY_RISK_AMBIG);
+    const uint32_t near_quarter = UINT32_C(0x3e800001);
+    float g;
+    memcpy(&g, &near_quarter, sizeof(g));
+    d = (wy_gate_decay){0};
+    for (int i = 0; i < 63; i++) wy_gate_decay_add(&d, &g);
+    CHECK(d.lo < 126 * 256 && d.hi == 126 * 256 && wy_gate_decay_bin(d) == WY_RISK_AMBIG);
+    const uint32_t invalid[] = {UINT32_C(0xbf800000), UINT32_C(0x3f800001), UINT32_C(0x7f800001), UINT32_C(1)};
+    const unsigned flags[] = {WY_RISK_NEG, WY_RISK_GT1, WY_RISK_NONFINITE, WY_RISK_SUBGATE};
+    for (int i = 0; i < 4; i++) {
+        memcpy(&g, invalid+i, sizeof(g));
+        d = (wy_gate_decay){0};
+        wy_gate_decay_add(&d, &g);
+        CHECK(d.unknown == flags[i] && wy_gate_decay_bin(d) == WY_RISK_UNKNOWN);
+    }
+
+    enum { RISK_ROWS = 147 };
+    static float gates[RISK_ROWS * QWEN4_SSM_V_HEADS];
+    for (int i = 0; i < RISK_ROWS * QWEN4_SSM_V_HEADS; i++) gates[i] = 1.0f;
+    gates[0] = -0.0f; /* first gate is in end, but not any scaled-row suffix */
+    memcpy(&gates[63 * QWEN4_SSM_V_HEADS + QWEN4_SSM_K_HEADS], invalid+2, sizeof(float));
+    const int indices[] = {63, 70}; /* tile end and active interior snapshot */
+    float *bases[] = {gates, gates};
+    wy_gate_pair_risk pair = {0};
+    wy_gate_risk_scan(&pair, gates, RISK_ROWS, 0, 2, indices, bases);
+    CHECK(pair.full == 1 && pair.partial == 1 && pair.interior == 1 && pair.short_tiles == 0);
+    CHECK(pair.v[0].end[WY_RISK_ZERO] == 1 && pair.v[0].end[WY_RISK_LT96] == 1);
+    CHECK(pair.v[0].suffix[WY_RISK_ZERO] == 0 && pair.v[0].suffix[WY_RISK_LT96] == 81);
+    CHECK(pair.v[1].end[WY_RISK_UNKNOWN] == 1 && pair.v[1].suffix[WY_RISK_UNKNOWN] == 63);
+    CHECK(pair.v[1].unknown == WY_RISK_NONFINITE && pair.v[1].suffix[WY_RISK_LT96] == 18);
+    gates[0] = 1.0f;
+    gates[63 * QWEN4_SSM_V_HEADS] = 0.0f;
+    bases[1] = NULL; /* Inactive snapshot must not suppress the second full tile. */
+    pair = (wy_gate_pair_risk){0};
+    wy_gate_risk_scan(&pair, gates, 137, 0, 2, indices, bases);
+    CHECK(pair.full == 2 && pair.short_tiles == 1 && pair.partial == 0 && pair.interior == 0);
+    CHECK(pair.v[0].suffix[WY_RISK_ZERO] == 63 && pair.v[0].suffix[WY_RISK_LT96] == 63);
+    CHECK(fetestexcept(FE_ALL_EXCEPT) == fp_before);
+}
+
+static void risk_fixture(ssm_ctx *ctx) {
+    static float input[1024 * QWEN4_N_EMBD];
+    for (int t = 0; t < 1024; t++) input[t * QWEN4_N_EMBD] = (float)(t % 9 - 4) * 0.015625f;
+    CHECK(unsetenv("QWEN4_TRACE_WY_DETAIL") == 0);
+#ifdef _OPENMP
+    omp_set_dynamic(0);
+    omp_set_num_threads(WY_XOVER_TEAM);
+#endif
+    const unsigned map_mask = (1u << WY_XOVER_TEAM) - 1;
+#if QWEN4_WY_CROSSOVER_TEST == 1
+    const int mapping_ok = 1;
+#else
+    const int mapping_ok = 0;
+#endif
+    risk_unit();
+    for (int rows = 512; rows <= 1024; rows *= 2) {
+        ctx->block_idx = rows == 512 ? 4 : 38; /* span the fused scope, not only X17 blocks */
+        CHECK(unsetenv("QWEN4_WY_RISK") == 0);
+        result off = run(ctx, input, rows, 1, NULL, 0);
+        CHECK(!risk_capture.events && !risk_capture.workers && !risk_capture.features);
+        /* Block 4 would otherwise emit the detailed timing/count events. */
+        CHECK(setenv("QWEN4_TRACE_WY_DETAIL", "timing", 1) == 0);
+        CHECK(setenv("QWEN4_WY_RISK", "timing", 1) == 0);
+        result timing = run(ctx, input, rows, 1, NULL, 1);
+        CHECK(risk_capture.events == 1 && risk_capture.timing && risk_capture.valid == mapping_ok);
+        CHECK(risk_capture.workers == map_mask && risk_capture.stable == (mapping_ok ? map_mask : 0));
+        CHECK(risk_capture.features == 0 && !capture.v_timing && !capture.v_counts);
+        CHECK(setenv("QWEN4_TRACE_WY_DETAIL", "counts", 1) == 0);
+        CHECK(setenv("QWEN4_WY_RISK", "features", 1) == 0);
+        result features = run(ctx, input, rows, 1, NULL, 1);
+        CHECK(risk_capture.events == 1 && !risk_capture.timing && risk_capture.valid == mapping_ok);
+        CHECK(!capture.v_timing && !capture.v_counts);
+        CHECK(unsetenv("QWEN4_TRACE_WY_DETAIL") == 0);
+        CHECK(risk_capture.workers == map_mask && risk_capture.features == (1u << QWEN4_SSM_K_HEADS) - 1);
+        CHECK(risk_capture.full == (rows == 512 ? 8 : 15) && risk_capture.interior == (rows == 1024));
+        same(off, timing);
+        same(off, features);
+        release(timing);
+        release(features);
+#if QWEN4_WY_CROSSOVER_TEST == 1
+        if (rows == 512) {
+            cross_case = CROSS_POST;
+            result invalid = run(ctx, input, rows, 1, NULL, 1);
+            CHECK(risk_capture.events == 1 && !risk_capture.valid && risk_capture.stable == (map_mask ^ (1u << 1)));
+            CHECK(risk_capture.features == (1u << QWEN4_SSM_K_HEADS) - 1);
+            same(off, invalid);
+            release(invalid);
+            cross_case = CROSS_OK;
+        }
+#endif
+#ifdef _OPENMP
+        if (rows == 512) {
+            omp_set_num_threads(4);
+            CHECK(setenv("QWEN4_WY_RISK", "timing", 1) == 0);
+            result small_team = run(ctx, input, rows, 1, NULL, 1);
+            CHECK(risk_capture.events == 1 && risk_capture.nth == 4 && !risk_capture.valid);
+            CHECK(!risk_capture.workers && !risk_capture.features);
+            same(off, small_team);
+            release(small_team);
+            omp_set_num_threads(WY_XOVER_TEAM);
+        }
+#endif
+        release(off);
+    }
+    release(run(ctx, input, ROWS, 1, NULL, 0));
+    CHECK(!risk_capture.events && !risk_capture.features);
+    release(run(ctx, input, 512, 0, NULL, 0));
+    CHECK(!risk_capture.events && !risk_capture.features);
+    sink_open = 0;
+    release(run(ctx, input, 512, 1, NULL, 0));
+    CHECK(!risk_capture.events && !risk_capture.features);
+    sink_open = 1;
+    fail_output = 1;
+    release(run(ctx, input, 512, 1, NULL, 0));
+    CHECK(!risk_capture.events && !risk_capture.features);
+    fail_output = 0;
+    puts("PASS: WY risk hand bins/coverage, whole-team mapping, unique records, and byte-exact state");
 }
 #endif
 
@@ -483,8 +689,11 @@ int main(void) {
     release(run(&ctx, input, ROWS, 1, NULL, 0));
     CHECK(capture.v_timing == 0 && capture.v_counts == 0);
     puts("PASS: WY trace scope, per-V-head timing/counts, bitwise synthetic output and CoW state");
-#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#ifdef TEST_WY_CROSSOVER
     crossover_fixture(&ctx, compiled);
+#endif
+#ifdef TEST_WY_RISK
+    risk_fixture(&ctx);
 #endif
     return 0;
 }
