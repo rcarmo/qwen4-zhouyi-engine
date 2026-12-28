@@ -224,6 +224,13 @@ int  ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cac
 int  ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                       int seq_len, int n_snaps, const int *snap_indices,
                       qwen4_ssm_snapshot *const *out_snaps);
+/* Prompt-prefill variant: the only entry point that may use opt-in GPU mixers. */
+void ssm_profile_reset(void);
+void ssm_profile_report(int seq_len, double total_ms);
+
+int  ssm_run_prefill_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                              int seq_len, int n_snaps, const int *snap_indices,
+                              qwen4_ssm_snapshot *const *out_snaps);
 int  ssm_run_tree2_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                       qwen4_ssm_snapshot *out_snap0);
 int  ssm_fast_forward(const ssm_ctx *ctx, void *state_cache, int count);
@@ -308,6 +315,9 @@ void  qwen4_attention_state_free(void *cache);
 int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
 int  attention_run(attention_ctx *ctx, const float *input, float *output,
                    void *kv_cache, int pos_offset, int seq_len);
+/* Prompt-prefill variant: the only entry point that may use opt-in GPU sparse attention. */
+int  attention_run_prefill(attention_ctx *ctx, const float *input, float *output,
+                           void *kv_cache, int pos_offset, int seq_len);
 int  attention_run_tree2(attention_ctx *ctx, const float *input, float *output,
                          void *kv_cache, int pos_offset);
 int  attention_commit_tree2_branch2(const attention_ctx *ctx, void *kv_cache, int pos_t0);

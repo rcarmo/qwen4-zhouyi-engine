@@ -36,6 +36,13 @@ static double profile_now_ms(void) {
     return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
 }
 
+typedef struct {
+    double prep_ms, submit_ms, shared_ms, cpu_ms, wait_ms, combine_ms;
+    size_t blocks, tokens, assigns, unique_experts, cpu_rows, dev_rows, cpu_slices;
+    size_t hist[5];
+} moe_profile_state;
+static _Thread_local moe_profile_state g_moe_prof;
+
 #include "gpu_weights.h"
 
 int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
@@ -583,6 +590,8 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
         return -1;
 
     const qwen4_block_ctx *blk = &ctx->blocks[block_idx];
+    const int do_prof = getenv("QWEN4_PROFILE_MOE_DETAIL") != NULL;
+    double t_entry = do_prof ? profile_now_ms() : 0.0;
     float scores_stack[QWEN4_N_EXPERTS];
     int   sel_ids_stack[QWEN4_TOP_K];
     float sel_w_stack[QWEN4_TOP_K];
@@ -963,14 +972,24 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     /* Partition >=8-row expert slices onto Zhouyi NPU (2-bit Q2_K + 4-bit Q4_K) when batch >= 16 */
     size_t cpu_start[QWEN4_N_EXPERTS];
     size_t cpu_cnt[QWEN4_N_EXPERTS];
+    if (do_prof) {
+        double now = profile_now_ms();
+        g_moe_prof.prep_ms += now - t_entry;
+        g_moe_prof.blocks++;
+        g_moe_prof.tokens += n_rows;
+        g_moe_prof.assigns += total_assign;
+        g_moe_prof.unique_experts += n_active;
+        t_entry = now;
+    }
     const int log_route = ctx->npu_prefill && getenv("QWEN4_PROFILE_MOE");
     const int time_route = log_route || (ctx->npu_prefill && npu_adapt_routes(n_rows));
-    double submit_start = time_route ? profile_now_ms() : 0;
+    double submit_start = (time_route || do_prof) ? profile_now_ms() : 0;
     int npu_submitted = npu_submit_moe(ctx, blk, block_idx, ffn_in, n_rows, sel_w,
                                        n_active, active_eids, exp_offs, assign_tok,
                                        assign_slot, cpu_start, cpu_cnt);
 
-    double submit_end = time_route ? profile_now_ms() : 0;
+    double submit_end = (time_route || do_prof) ? profile_now_ms() : 0;
+    if (do_prof) g_moe_prof.submit_ms += submit_end - submit_start;
     if (!npu_submitted) {
         for (size_t u = 0; u < n_active; u++) {
             cpu_start[u] = exp_offs[u];
@@ -979,7 +998,10 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     }
 
     /* Run Q8_0 shared expert on CPU CONCURRENTLY with Zhouyi NPU routed tiles! */
-    if (shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out) != 0) {
+    double t_shared = do_prof ? profile_now_ms() : 0.0;
+    int shared_rc = shared_expert_run_rows(&blk->shared_expert, ffn_in, n_rows, sh_out);
+    if (do_prof) g_moe_prof.shared_ms += profile_now_ms() - t_shared;
+    if (shared_rc != 0) {
         if (npu_submitted) (void) npu_wait_async(ctx->npu_prefill);
         return -1;
     }
@@ -1060,8 +1082,21 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 total_cpu_rows += cpu_cnt[u];
             }
         }
+        if (do_prof && pass == 0) {
+            for (size_t u = 0; u < n_active; u++) {
+                size_t cnt = cpu_cnt[u];
+                if (cnt == 0) continue;
+                g_moe_prof.cpu_slices++;
+                if (cnt < 8) g_moe_prof.hist[0]++;
+                else if (cnt < 16) g_moe_prof.hist[1]++;
+                else if (cnt < 24) g_moe_prof.hist[2]++;
+                else if (cnt < 32) g_moe_prof.hist[3]++;
+                else g_moe_prof.hist[4]++;
+            }
+        }
 
         if (n_cpu_u > 0) {
+            double t_cpu = do_prof ? profile_now_ms() : 0.0;
             if (!q8_prepared) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (!omp_in_parallel() && n_rows >= 8)
@@ -1202,11 +1237,19 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                 return -1;
             }
             npu_count_cpu(ctx->npu_prefill, total_cpu_rows);
+            if (do_prof) g_moe_prof.cpu_ms += profile_now_ms() - t_cpu;
+        }
+        if (do_prof && pass == 0) {
+            g_moe_prof.cpu_rows += total_cpu_rows;
+            g_moe_prof.dev_rows += total_assign - total_cpu_rows;
         }
 
         if (pass == 0 && npu_submitted) {
             double wait_start = time_route ? profile_now_ms() : 0;
-            if (npu_wait_async(ctx->npu_prefill) == 0) {
+            double t_wait = do_prof ? profile_now_ms() : 0.0;
+            int wait_rc = npu_wait_async(ctx->npu_prefill);
+            if (do_prof) g_moe_prof.wait_ms += profile_now_ms() - t_wait;
+            if (wait_rc == 0) {
                 unsigned next = npu_route_feedback(ctx->npu_prefill, n_rows, total_assign - total_cpu_rows,
                                                    submit_end, wait_start);
                 if (log_route) {
@@ -1230,6 +1273,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
     }
 
     /* Combine shared expert + NPU routed tiles + CPU routed remainders */
+    double t_comb = do_prof ? profile_now_ms() : 0.0;
     if (npu_submitted) {
         for (size_t i = 0; i < n_rows * QWEN4_N_EMBD; i++) {
             ffn_out[i] = sh_out[i] + ctx->moe_npu_accum[i];
@@ -1262,6 +1306,7 @@ int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
             }
         }
     }
+    if (do_prof) g_moe_prof.combine_ms += profile_now_ms() - t_comb;
     return 0;
 }
 
@@ -1270,8 +1315,8 @@ static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_
                          float *last_norm, float *output_logits, int *out_argmax_ids);
 
 static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
-                                 int seq_len, int tree_fork, int head_all, float *output_logits,
-                                 int *out_argmax_ids, float *out_h_nextn,
+                                 int seq_len, int tree_fork, int prefill, int head_all,
+                                 float *output_logits, int *out_argmax_ids, float *out_h_nextn,
                                  int n_snaps, const int *snap_indices,
                                  qwen4_state_checkpoint *const *out_ckpts) {
     if (!ctx || !input_tokens || seq_len <= 0) return -1;
@@ -1306,6 +1351,8 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     int rc = -1;
     int do_profile = getenv("QWEN4_PROFILE") != NULL;
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
+    if (do_profile) memset(&g_moe_prof, 0, sizeof(g_moe_prof));
+    ssm_profile_reset();
 
     for (int s = 0; s < valid_snaps; s++) {
         qwen4_checkpoint_release(eff_ckpts[s]);
@@ -1375,7 +1422,9 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         if (blk->is_qsa) {
             int arc = tree_fork
                 ? attention_run_tree2(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos)
-                : attention_run(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len);
+                : (prefill
+                   ? attention_run_prefill(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len)
+                   : attention_run(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len));
             if (arc != 0) goto cleanup;
         } else {
             int sslot = qwen4_ssm_slot(b);
@@ -1386,9 +1435,12 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
             } else {
                 qwen4_ssm_snapshot *ssnaps[QWEN4_MAX_INLINE_SNAPS];
                 for (int s = 0; s < valid_snaps; s++) ssnaps[s] = &eff_ckpts[s]->ssm[sslot];
-                if (ssm_run_multi_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
-                                     valid_snaps, eff_indices, ssnaps) != 0)
-                    goto cleanup;
+                int src = prefill
+                    ? ssm_run_prefill_multi_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
+                                               valid_snaps, eff_indices, ssnaps)
+                    : ssm_run_multi_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b], seq_len,
+                                       valid_snaps, eff_indices, ssnaps);
+                if (src != 0) goto cleanup;
             }
         }
         if (do_profile) {
@@ -1438,6 +1490,18 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     if (do_profile) {
         fprintf(stderr, "profile forward(T=%d): HC=%.3fms GDN=%.3fms QSA=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
                 seq_len, t_hc, t_ssm, t_qsa, t_moe, t_head, t_hc + t_mix + t_moe + t_head);
+        ssm_profile_report(seq_len, t_ssm);
+        if (g_moe_prof.blocks > 0) {
+            double known = g_moe_prof.prep_ms + g_moe_prof.submit_ms + g_moe_prof.shared_ms +
+                           g_moe_prof.cpu_ms + g_moe_prof.wait_ms + g_moe_prof.combine_ms;
+            fprintf(stderr, "profile moe(T=%d): total=%.3fms prep=%.3fms submit=%.3fms shared=%.3fms cpu=%.3fms wait=%.3fms combine=%.3fms other=%.3fms blocks=%zu tokens=%zu assigns=%zu unique=%zu cpu_rows=%zu dev_rows=%zu cpu_slices=%zu hist=%zu/%zu/%zu/%zu/%zu\n",
+                    seq_len, t_moe, g_moe_prof.prep_ms, g_moe_prof.submit_ms, g_moe_prof.shared_ms,
+                    g_moe_prof.cpu_ms, g_moe_prof.wait_ms, g_moe_prof.combine_ms, t_moe - known,
+                    g_moe_prof.blocks, g_moe_prof.tokens, g_moe_prof.assigns, g_moe_prof.unique_experts,
+                    g_moe_prof.cpu_rows, g_moe_prof.dev_rows, g_moe_prof.cpu_slices,
+                    g_moe_prof.hist[0], g_moe_prof.hist[1], g_moe_prof.hist[2], g_moe_prof.hist[3],
+                    g_moe_prof.hist[4]);
+        }
     }
     ctx->pos += tree_fork ? 2 : seq_len;
     rc = 0;
@@ -1504,7 +1568,16 @@ int forward_pass_run_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
                               int seq_len, int logits_all, float *output_logits,
                               float *out_h_nextn, int n_snaps, const int *snap_indices,
                               qwen4_state_checkpoint *const *out_ckpts) {
-    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, logits_all,
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 0, logits_all,
+                                 output_logits, NULL, out_h_nextn,
+                                 n_snaps, snap_indices, out_ckpts);
+}
+
+int forward_pass_run_prefill_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                                      int seq_len, int logits_all, float *output_logits,
+                                      float *out_h_nextn, int n_snaps, const int *snap_indices,
+                                      qwen4_state_checkpoint *const *out_ckpts) {
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 1, logits_all,
                                  output_logits, NULL, out_h_nextn,
                                  n_snaps, snap_indices, out_ckpts);
 }
@@ -1513,7 +1586,16 @@ int forward_pass_run_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tok
                                      int seq_len, int argmax_all, int *out_argmax_ids,
                                      float *out_h_nextn, int n_snaps, const int *snap_indices,
                                      qwen4_state_checkpoint *const *out_ckpts) {
-    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, argmax_all,
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 0, argmax_all,
+                                 NULL, out_argmax_ids, out_h_nextn,
+                                 n_snaps, snap_indices, out_ckpts);
+}
+
+int forward_pass_run_prefill_greedy_multi_ex(forward_pass_ctx *ctx, const int *input_tokens,
+                                             int seq_len, int argmax_all, int *out_argmax_ids,
+                                             float *out_h_nextn, int n_snaps, const int *snap_indices,
+                                             qwen4_state_checkpoint *const *out_ckpts) {
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 1, argmax_all,
                                  NULL, out_argmax_ids, out_h_nextn,
                                  n_snaps, snap_indices, out_ckpts);
 }
@@ -1524,7 +1606,7 @@ int forward_pass_run_tree2_greedy(forward_pass_ctx *ctx, const int tokens[3],
     if (!out_ckpt0 || !out_argmax_ids) return -1;
     const int s0 = 0;
     qwen4_state_checkpoint *arr[1] = {out_ckpt0};
-    return forward_pass_run_impl(ctx, tokens, 3, 1, 1, NULL, out_argmax_ids, out_h_nextn,
+    return forward_pass_run_impl(ctx, tokens, 3, 1, 0, 1, NULL, out_argmax_ids, out_h_nextn,
                                  1, &s0, arr);
 }
 
@@ -1534,7 +1616,7 @@ int forward_pass_run_tree2_ex(forward_pass_ctx *ctx, const int tokens[3],
     if (!out_ckpt0 || !output_logits) return -1;
     const int s0 = 0;
     qwen4_state_checkpoint *arr[1] = {out_ckpt0};
-    return forward_pass_run_impl(ctx, tokens, 3, 1, 1, output_logits, NULL, out_h_nextn,
+    return forward_pass_run_impl(ctx, tokens, 3, 1, 0, 1, output_logits, NULL, out_h_nextn,
                                  1, &s0, arr);
 }
 
@@ -1544,10 +1626,10 @@ int forward_pass_run_ex(forward_pass_ctx *ctx, const int *input_tokens,
                         qwen4_state_checkpoint *out_ckpt) {
     if (out_ckpt && snap_idx >= 0) {
         qwen4_state_checkpoint *arr[1] = {out_ckpt};
-        return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, logits_all,
+        return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 0, logits_all,
                                      output_logits, NULL, out_h_nextn, 1, &snap_idx, arr);
     }
-    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, logits_all,
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 0, logits_all,
                                  output_logits, NULL, out_h_nextn, 0, NULL, NULL);
 }
 
@@ -1557,10 +1639,10 @@ int forward_pass_run_greedy_ex(forward_pass_ctx *ctx, const int *input_tokens,
                                qwen4_state_checkpoint *out_ckpt) {
     if (out_ckpt && snap_idx >= 0) {
         qwen4_state_checkpoint *arr[1] = {out_ckpt};
-        return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, argmax_all,
+        return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 0, argmax_all,
                                      NULL, out_argmax_ids, out_h_nextn, 1, &snap_idx, arr);
     }
-    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, argmax_all,
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 0, argmax_all,
                                  NULL, out_argmax_ids, out_h_nextn, 0, NULL, NULL);
 }
 
@@ -1568,4 +1650,11 @@ int forward_pass_run(forward_pass_ctx *ctx, const int *input_tokens,
                      int seq_len, float *output_logits) {
     if (!output_logits) return -1;
     return forward_pass_run_ex(ctx, input_tokens, seq_len, 0, output_logits, NULL, -1, NULL);
+}
+
+int forward_pass_run_prefill(forward_pass_ctx *ctx, const int *input_tokens,
+                             int seq_len, float *output_logits) {
+    if (!output_logits) return -1;
+    return forward_pass_run_impl(ctx, input_tokens, seq_len, 0, 1, 0,
+                                 output_logits, NULL, NULL, 0, NULL, NULL);
 }

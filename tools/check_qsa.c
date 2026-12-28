@@ -41,10 +41,10 @@ static int fixture(int offset, int rows, int bench) {
         for (int i = 0; i < rows * 512; i++)
             ctx.scratch_iq[i] = (int)((seed = seed * 1664525u + 1013904223u) >> 24) - 128;
     }
-    CHECK(attention_mix(&ctx, st, offset, rows, 0) == 0);
+    CHECK(attention_mix(&ctx, st, offset, rows, 0, 0) == 0);
     if (bench) {
         double start = now_ms();
-        for (int i = 0; i < 3; i++) CHECK(attention_mix(&ctx, st, offset, rows, 0) == 0);
+        for (int i = 0; i < 3; i++) CHECK(attention_mix(&ctx, st, offset, rows, 0, 0) == 0);
         printf("offset=%d rows=%d ms=%.4f checksum=", offset, rows, (now_ms() - start) / 3);
         double sum = 0;
         for (int i = 0; i < rows * 4096; i++) sum += ctx.scratch_attnflat[i];

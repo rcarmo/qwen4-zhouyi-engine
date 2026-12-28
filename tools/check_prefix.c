@@ -1,13 +1,17 @@
 /* Exercise the production checkpoint allocator without loading weights or a device. */
 #define forward_pass_run_multi_ex cancelled_trunk
+#define forward_pass_run_prefill_multi_ex cancelled_trunk
 #define forward_pass_run_greedy_multi_ex fixture_prompt
+#define forward_pass_run_prefill_greedy_multi_ex fixture_prompt
 #define forward_pass_run_greedy_ex fixture_decode
 #define forward_pass_run_ex fixture_sample
 #include "speculative.c"
 #undef forward_pass_run_ex
 #undef forward_pass_run_greedy_multi_ex
+#undef forward_pass_run_prefill_greedy_multi_ex
 #undef forward_pass_run_greedy_ex
 #undef forward_pass_run_multi_ex
+#undef forward_pass_run_prefill_multi_ex
 
 /* Simulate a disconnect after some layers have mutated, before MTP catch-up.
  * Leave checkpoint save/restore, cursor management and CoW to the real code. */
