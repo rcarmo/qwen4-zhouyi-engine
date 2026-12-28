@@ -169,6 +169,28 @@ hw-xe-tile: $(BUILD)/check_xe_tile
 	$(RUN_ENV) && "$<"
 endif
 
+# Sigma only: never load a model or touch a device in the build-only target.
+# Give the worker probes private objects so a prior normal build cannot mask
+# them (and subsequent production links cannot pick them up).
+ifeq ($(GPU_BACKEND)-$(CPU_ISA),xe-x86_64)
+STATE_PROBES := layers quant trace
+STATE_OBJS := $(filter-out $(addprefix $(OBJDIR)/,$(addsuffix .o,$(STATE_PROBES))),$(CORE_OBJS)) \
+              $(addprefix $(OBJDIR)/state/,$(addsuffix .o,$(STATE_PROBES)))
+$(OBJDIR)/state/%.o: src/%.c | $(OBJDIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UQWEN4_TRACE_Q8_WORKERS -DQWEN4_TRACE_Q8_WORKERS=1 -c -o $@ $<
+$(OBJDIR)/check_xe_q8_state.tool.o: CFLAGS += -UQWEN4_TRACE_Q8_WORKERS -DQWEN4_TRACE_Q8_WORKERS=1
+$(BUILD)/check_xe_q8_state: $(OBJDIR)/check_xe_q8_state.tool.o $(STATE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: xe-q8-state-build hw-xe-q8-state
+xe-q8-state-build: $(BUILD)/check_xe_q8_state
+# Explicit opt-in only, with live service stopped. Supply STATE_PROMPTS,
+# QWEN4_PLE_PATH (external table), and the three SHARDS in order.
+hw-xe-q8-state: $(BUILD)/check_xe_q8_state
+	$(RUN_ENV) && test -n "$(STATE_PROMPTS)" && \
+		python3 -B tools/check_xe_q8_state.py --hardware "$<" "$(STATE_PROMPTS)" $(SHARDS)
+endif
+
 $(BUILD)/xe_moe_bench: $(OBJDIR)/xe_moe_bench.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -349,7 +371,7 @@ clean:
 		*) echo "Refusing to clean unsafe BUILD='$(BUILD)' outside $(PROJECT_TMP_ROOT)/build/" >&2; exit 1 ;; \
 	esac
 
--include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d $(OBJDIR)/cpu/$(CPU_ISA)/*.d
+-include $(OBJDIR)/*.d $(OBJDIR)/cix/*.d $(OBJDIR)/xe/*.d $(OBJDIR)/cpu/$(CPU_ISA)/*.d $(OBJDIR)/state/*.d
 
 .PHONY: all paths validate-paths check-offline check-shards check-webui hw-m1 hw-m2-replay hw-prefill hw-xe stage-runtime install-service clean
 
