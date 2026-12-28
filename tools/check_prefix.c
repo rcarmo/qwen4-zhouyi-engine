@@ -109,7 +109,7 @@ static int check_cancel(void) {
  * No repeated 8-gram in any 512-token window and no short exact period. */
 static int structured;
 static int fixture_token(int i) {
-    if (structured == 2 || structured == 4) return 300 + i % 10;
+    if (structured == 2 || structured == 4 || structured == 5) return 300 + i % 10;
     if (structured == 3) return 248068 + i % 2;
     if (structured) return i % 48 < 44 ? 100 + i % 48 : 1000 + i;
     return i % 541 ? i % 541 : 1000 + i / 541;
@@ -130,15 +130,22 @@ int fixture_decode(forward_pass_ctx *ctx, const int *ids, int n, int all, int *o
     return 0;
 }
 
-/* Deterministic top-k=1. The repeated continuation outranks the exit. */
+/* Row-wise synthetic target, including sampled multi-row verification. The
+ * structured=5 case makes the alternative negligible, so every proposed token
+ * is accepted; rejection/restore and an MTP draft are not modelled here. */
+static int sampled_batch_calls;
 int fixture_sample(forward_pass_ctx *ctx, const int *ids, int n, int all, float *logits,
                    float *h, int idx, qwen4_state_checkpoint *snap) {
     (void)all; (void)h; (void)idx; (void)snap;
-    if (n != 1) return -1;
-    memset(logits, 0, QWEN4_VOCAB_SIZE * sizeof(float));
-    logits[ids[0] == 777 && structured == 2 ? 248046 : fixture_token(ctx->pos)] = 20;
-    logits[777] = 10;
-    ctx->pos++;
+    if (n < 1) return -1;
+    if (n > 1) sampled_batch_calls++;
+    for (int r = 0; r < n; r++) {
+        float *row = logits + (size_t)r * QWEN4_VOCAB_SIZE;
+        memset(row, 0, QWEN4_VOCAB_SIZE * sizeof(float));
+        row[ids[r] == 777 && structured == 2 ? 248046 : fixture_token(ctx->pos)] = 20;
+        row[777] = structured == 5 ? -20 : 10;
+        ctx->pos++;
+    }
     return 0;
 }
 
@@ -238,8 +245,28 @@ static int check_loop(void) {
     CHECK(setenv("QWEN4_SPEC_ECON", "1", 1) == 0);
     CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_on, 128, NULL, NULL, &r) == 0);
     CHECK(r.generated_tokens == 128 && !memcmp(econ_off, econ_on, sizeof(econ_off)));
+    /* Exercise the actual sampled verify wiring with accepted n-gram drafts,
+     * comparing against MTP-disabled target-only and policy-off controls. */
+    structured = 5;
+    gp.temperature = 0.7f;
+    gp.top_k = 2;
+    gp.enable_ngram = 0;
+    unsetenv("QWEN4_SPEC_ECON");
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_off, 128, NULL, NULL, &r) == 0);
+    CHECK(r.generated_tokens == 128 && !r.ngram_offered && !r.mtp_offered);
+    gp.enable_ngram = 1;
+    sampled_batch_calls = 0;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_on, 128, NULL, NULL, &r) == 0);
+    CHECK(r.ngram_offered && r.ngram_accepted && sampled_batch_calls &&
+          !memcmp(econ_off, econ_on, sizeof(econ_off)));
+    sampled_batch_calls = 0;
+    CHECK(setenv("QWEN4_SPEC_ECON", "1", 1) == 0);
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, econ_on, 128, NULL, NULL, &r) == 0);
+    CHECK(r.ngram_offered && r.ngram_accepted && sampled_batch_calls &&
+          !memcmp(econ_off, econ_on, sizeof(econ_off)));
     unsetenv("QWEN4_SPEC_ECON");
     structured = 0;
+    puts("PASS: sampled accepted n-gram verify and MTP-disabled target-only fixture parity");
     puts("PASS: opt-in economics preserves batched n-gram and seeded target-only fixture outputs");
     puts("PASS: control-marker cycle, sampled redirection to natural EOS, no forced tool alternatives");
     /* Repeated headings followed by distinct text must not stop a reply. */

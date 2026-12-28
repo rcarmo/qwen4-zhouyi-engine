@@ -35,5 +35,7 @@ entries are borrowed pointers and metadata hits do not establish page
 residency. Real-model replay, page-fault/load telemetry and matched throughput
 are required to evaluate it.
 
+The cache statistics separately count successful **owned dequantizations**, their output bytes and subsequent owned-buffer hits. These count actual calls avoided on that API, not disk I/O. `QWEN4_EXPERT_COST_PROFILE=1` additionally measures monotonic elapsed time inside successful dequantization (excluding allocation); it may include CPU work and source page faults and is not an I/O measurement. The current engine MoE path calls only the borrowed raw API; owned dequantization is exercised by offline fixtures and these counters should remain zero during ordinary raw-only decode. This instrumentation is not cost-aware admission. No runtime load-cost estimate or speedup is inferred from metadata hits; a safe, useful admission policy needs a measured materialization path and explicit fallback/ownership semantics.
+
 Offline policy and cache fixtures are part of `bash scripts/project-env.sh
-make check-offline`; none opens `/dev/aipu`.
+make check-offline`; none opens `/dev/aipu`. The [held-out CPU procedure](benchmarks/portable-cpu/README.md) requires a separately authorised isolated model window.

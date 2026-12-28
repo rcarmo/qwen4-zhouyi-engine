@@ -839,6 +839,23 @@ static int test_b2_numerics(void) {
             ASSERT_TRUE(fabsf(d2_g[i] - c2_e8[i]) < 1e-4f, "dual q2k gate matches exact");
             ASSERT_TRUE(fabsf(d4_g[i] - c4_e8[i]) < 1e-4f, "dual q4k gate matches exact");
         }
+        /* #9 decision fixture: same expert weights and same arithmetic shape,
+         * but differing input bytes must not be treated as a reusable result.
+         * This calls the real dual expert projection; no runtime work is skipped. */
+        {
+            float first_g[8], first_u[8], repeat_g[8], repeat_u[8], other_g[8], other_u[8];
+            ASSERT_TRUE(memcmp(tx, tx + tk, tk * sizeof(float)) != 0, "distinct per-layer input bytes");
+            ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w, first_g, first_u, 1, 8, tk) == 0,
+                        "reuse fixture first expert projection");
+            ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w, repeat_g, repeat_u, 1, 8, tk) == 0,
+                        "reuse fixture repeated expert projection");
+            ASSERT_TRUE(!memcmp(first_g, repeat_g, sizeof(first_g)) && !memcmp(first_u, repeat_u, sizeof(first_u)),
+                        "identical input and path projection bit identity");
+            ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k + 2u * 292u, tq2_w, tq2_w, other_g, other_u, 1, 8, tk) == 0,
+                        "reuse fixture same expert different input");
+            ASSERT_TRUE(memcmp(first_g, other_g, sizeof(first_g)) != 0,
+                        "equal expert ID alone does not identify result");
+        }
         float d2_m3g[24], d2_m3u[24], d4_m3g[24], d4_m3u[24];
         ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w, d2_m3g, d2_m3u, 3u, 8u, tk) == 0, "dual q2k M=3");
         ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k, tq4_w, tq4_w, d4_m3g, d4_m3u, 3u, 8u, tk) == 0, "dual q4k M=3");
@@ -964,8 +981,15 @@ static int test_c2_c3_router_and_cache(void) {
     memcpy(q4_dummy, &h1, 2);
     q4_dummy[4] = 2; q4_dummy[16] = 3;
 
-    /* Cap at 3 panels (3 * 1024 B = 3072 B) */
+    /* Cap at 3 panels (3 * 1024 B = 3072 B). Opt in to timing only
+     * for this fixture, restoring any caller's setting after initialization. */
+    const char *old_cost_profile = getenv("QWEN4_EXPERT_COST_PROFILE");
+    char *saved_cost_profile = old_cost_profile ? strdup(old_cost_profile) : NULL;
+    ASSERT_TRUE(!old_cost_profile || saved_cost_profile, "save cost profile setting");
+    ASSERT_TRUE(setenv("QWEN4_EXPERT_COST_PROFILE", "1", 1) == 0, "enable materialization timer");
     ASSERT_TRUE(expert_cache_init(&cache, 4, 3 * 256 * sizeof(float)) == 0, "cache init");
+    if (saved_cost_profile) { setenv("QWEN4_EXPERT_COST_PROFILE", saved_cost_profile, 1); free(saved_cost_profile); }
+    else unsetenv("QWEN4_EXPERT_COST_PROFILE");
 
     /* Reject wrong quant types (audit bug: Q6_K=14, Q4_0=2, Q8_0=8 were accepted) */
     ASSERT_TRUE(expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q6_K) == NULL,
@@ -975,10 +999,15 @@ static int test_c2_c3_router_and_cache(void) {
 
     const float *g1 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K);
     ASSERT_TRUE(g1 != NULL && cache.cache_misses == 1 && cache.cache_hits == 0, "block 3 first miss");
+    ASSERT_TRUE(cache.materializations == 1 && cache.materialized_bytes == 256 * sizeof(float) &&
+                cache.materialized_hits == 0 && cache.timed_materializations == 1 && cache.materialize_ms >= 0.0,
+                "owned dequantization counters on miss");
     ASSERT_TRUE(expert_cache_release(&cache, g1) == 0, "release g1");
 
     const float *g2 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_GATE, q2_dummy, 84, GGML_T_Q2_K);
     ASSERT_TRUE(g2 == g1 && cache.cache_hits == 1 && cache.cache_misses == 1, "block 3 second hit");
+    ASSERT_TRUE(cache.materializations == 1 && cache.timed_materializations == 1 && cache.materialized_hits == 1,
+                "owned cache avoids repeat dequantization");
 
     /* Keep g2 pinned, acquire up and down (filling 3/3 byte budget), then a 4th while all 3 pinned must fail */
     const float *u1 = expert_cache_acquire(&cache, 3, 5, EXPERT_COMP_UP,   q2_dummy, 84,  GGML_T_Q2_K);
@@ -1021,6 +1050,8 @@ static int test_c2_c3_router_and_cache(void) {
                 memcmp(before_entries, cache.entries, sizeof(before_entries)) == 0,
                 "transient scan preserves all metadata and live pin");
     ASSERT_TRUE(expert_cache_release_key(&cache, 3, 5, EXPERT_COMP_GATE) == 0, "raw pinned release");
+    ASSERT_TRUE(cache.cache_hits == 1 && cache.materializations == 0 && cache.materialized_bytes == 0 &&
+                cache.materialized_hits == 0, "raw metadata hits are not owned dequantizations");
     expert_cache_cleanup(&cache);
     return 0;
 }

@@ -1,0 +1,10 @@
+Continue this C test suite with distinct test functions in the same format. Each function should test a different integer input and expected result. Do not add explanatory prose.
+
+static void test_01(void) { assert(transform(1) == 4); }
+static void test_02(void) { assert(transform(2) == 7); }
+static void test_03(void) { assert(transform(3) == 10); }
+static void test_04(void) { assert(transform(4) == 13); }
+static void test_05(void) { assert(transform(5) == 16); }
+static void test_06(void) { assert(transform(6) == 19); }
+static void test_07(void) { assert(transform(7) == 22); }
+static void test_08(void) { assert(transform(8) == 25); }

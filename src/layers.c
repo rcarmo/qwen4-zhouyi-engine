@@ -4374,6 +4374,8 @@ int expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t max_byte
     cache->hot_tail  = -1;
     cache->max_entries = max_entries;
     cache->max_bytes = max_bytes;
+    const char *profile = getenv("QWEN4_EXPERT_COST_PROFILE");
+    cache->measure_materialize = profile && strcmp(profile, "1") == 0;
     return 0;
 }
 
@@ -4459,6 +4461,7 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
         e->pin_count++;
         lru_push_tail(cache, hit_idx);
         cache->cache_hits++;
+        if (!e->borrowed) cache->materialized_hits++;
         return e->data_ptr;
     }
 
@@ -4471,11 +4474,23 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     float *buf = malloc(need_bytes);
     if (!buf) return NULL;
 
+    struct timespec before, after;
+    int timed = cache->measure_materialize && clock_gettime(CLOCK_MONOTONIC, &before) == 0;
     if (ggml_dequant_row_f32(tensor_type, source_data, buf, n_elems) != 0) {
         free(buf);
         return NULL;
     }
+    if (timed && clock_gettime(CLOCK_MONOTONIC, &after) == 0) {
+        double elapsed = (double)(after.tv_sec - before.tv_sec) * 1000.0 +
+                         (double)(after.tv_nsec - before.tv_nsec) * 1e-6;
+        if (elapsed >= 0.0) {
+            cache->timed_materializations++;
+            cache->materialize_ms += elapsed;
+        }
+    }
 
+    cache->materializations++;
+    cache->materialized_bytes += need_bytes;
     size_t idx = cache->num_cached;
     cached_expert_t *slot = &cache->entries[idx];
     memset(slot, 0, sizeof(*slot));
@@ -4595,6 +4610,13 @@ void expert_cache_print_stats(const expert_cache_t *cache) {
             (unsigned long long) cache->cache_hits,
             (unsigned long long) cache->cache_misses,
             (unsigned long long) cache->evictions, rate);
+    fprintf(stderr, "expert_cache: owned_dequant_calls=%llu owned_dequant_bytes=%llu owned_dequant_hits=%llu (raw hits are metadata only)\n",
+            (unsigned long long) cache->materializations,
+            (unsigned long long) cache->materialized_bytes,
+            (unsigned long long) cache->materialized_hits);
+    if (cache->measure_materialize)
+        fprintf(stderr, "expert_cache: timed_owned_dequant_calls=%llu elapsed_ms=%.6f (not raw I/O)\n",
+                (unsigned long long) cache->timed_materializations, cache->materialize_ms);
 }
 
 void expert_cache_cleanup(expert_cache_t *cache) {

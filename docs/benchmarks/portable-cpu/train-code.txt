@@ -1,0 +1,1 @@
+Implement a bounded FIFO queue in portable C. Show initialization, push, pop, and cleanup. Reject invalid input and allocation failures and preserve the queue on errors.

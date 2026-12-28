@@ -1,0 +1,1 @@
+Write a detailed incident analysis of a fictional intermittent transaction ordering bug. Explain how clock skew, retries, independent queues, and delayed acknowledgements could interact. Use varied prose, contrasting hypotheses and examples. Do not quote or repeat this prompt; do not use a list template. Continue until the requested output limit.

@@ -410,6 +410,13 @@ typedef struct qwen4_expert_cache {
     uint64_t         cache_hits;
     uint64_t         cache_misses;
     uint64_t         evictions;
+    /* Owned dequantization only; raw pointer metadata hits do not imply I/O savings. */
+    uint64_t         materializations;
+    uint64_t         materialized_bytes;
+    uint64_t         materialized_hits;
+    uint64_t         timed_materializations;
+    double           materialize_ms;
+    int              measure_materialize; /* opt-in CLOCK_MONOTONIC instrumentation */
 } expert_cache_t;
 
 int          expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t max_bytes);

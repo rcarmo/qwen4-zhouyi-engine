@@ -316,6 +316,16 @@ check-spec-economics: $(BUILD)/check_spec_economics
 	$(RUN_ENV) && "$<"
 check-offline: check-spec-economics
 
+.PHONY: check-heldout-cpu
+check-heldout-cpu:
+	source "$(CURDIR)/scripts/project-env.sh" >/dev/null && qwen4_init_paths && qwen4_prepare_paths && python3 -B tools/check_heldout_cpu.py
+check-offline: check-heldout-cpu
+
+.PHONY: check-staged-cpu
+check-staged-cpu:
+	source "$(CURDIR)/scripts/project-env.sh" >/dev/null && qwen4_init_paths && qwen4_prepare_paths && python3 -B tools/check_staged_cpu.py && python3 -B tools/check_sigma_window.py && python3 -B tools/check_pgo_phases.py && python3 -B tools/check_cpu_builds.py
+check-offline: check-staged-cpu
+
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 # The synthetic fixture includes the private attention kernels, like check_xe_safety.
 $(BUILD)/check_qsa: $(OBJDIR)/check_qsa.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)

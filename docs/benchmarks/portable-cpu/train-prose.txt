@@ -1,0 +1,1 @@
+Explain the trade-offs between durable logs and in-memory queues for a small single-node service. Include a failure scenario and a careful recovery sequence in natural language.
