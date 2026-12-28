@@ -1602,6 +1602,19 @@ static inline int is_eos_tok(const qwen4_generate_params *params, int tok) {
     return 0;
 }
 
+/* The caller is responsible for opting in only to a fresh, non-tool chat
+ * without explicit stop strings or already-visible content. Never alter an EOS
+ * when there is no room for a subsequent token or cancellation is pending. */
+static inline int eos_think_transition(const qwen4_generate_params *params,
+                               const qwen4_session *sess, int armed, int in_think,
+                               int end_think_tok, int remaining, int tok) {
+    if (armed && in_think && remaining > 1 && params->stop_on_eos &&
+        is_eos_tok(params, tok) &&
+        !__atomic_load_n(&sess->cancel_requested, __ATOMIC_SEQ_CST))
+        return end_think_tok;
+    return tok;
+}
+
 static inline int is_protected_exit_tok(const qwen4_generate_params *params, int tok) {
     if (!params || tok < 0) return 0;
     if (is_eos_tok(params, tok)) return 1;
@@ -2960,6 +2973,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     }
     const int end_think_tok = (params->think_end_id >= 0) ? params->think_end_id : sess->end_think_id;
     int in_think = params->starts_in_think;
+    /* Once reasoning has ended, this request can never be redirected again. */
+    int eos_think_armed = params->end_think_on_eos && in_think &&
+                          params->n_tool_call_end_ids == 0 && end_think_tok >= 0 &&
+                          end_think_tok < QWEN4_VOCAB_SIZE && !is_eos_tok(params, end_think_tok) &&
+                          end_think_tok != params->think_start_id;
     int think_left = params->thinking_budget;
     size_t next_passage_check = 288, redirected_at = 0;
     size_t think_start_pos = n_prompt;
@@ -2967,6 +2985,10 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     int id_last = (in_think && think_left == 0 && end_think_tok >= 0) ? end_think_tok
                 : fast_greedy ? prefill_argmax
                 : sample_token_from_logits(logits_buf, QWEN4_VOCAB_SIZE, params, &rng);
+    const int first_sample = id_last;
+    id_last = eos_think_transition(params, sess, eos_think_armed, in_think,
+                                   end_think_tok, params->max_tokens, id_last);
+    res.reasoning_eos_redirected = id_last != first_sample;
     int ngenerated = 1;
     if (out_tokens && out_cap > 0) out_tokens[0] = id_last;
     if (params->think_start_id >= 0 && id_last == params->think_start_id) {
@@ -2974,6 +2996,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         think_start_pos = n_prompt + 1u;
     } else if (end_think_tok >= 0 && id_last == end_think_tok) {
         in_think = 0;
+        eos_think_armed = 0;
         body_start_pos = n_prompt + 1u;
     } else if (in_think && think_left > 0) think_left--;
 
@@ -3259,7 +3282,6 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     accepted = 0;
                     next_tok = draft[0];
                     hit_stop = 1;
-                    res.stopped_eos = 1;
                 } else {
                     accepted = 1;
                     if (fast_greedy) {
@@ -3282,7 +3304,6 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                     accepted = 0;
                     next_tok = alt_tok0;
                     hit_stop = 1;
-                    res.stopped_eos = 1;
                 } else {
                     if (forward_pass_select_tree2_branch2(sess->engine, sess->step_ckpt,
                                                           alt_tok0) != 0) {
@@ -3334,7 +3355,6 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                         next_tok = sampled;
                         accepted--;
                         hit_stop = 1;
-                        res.stopped_eos = 1;
                         break;
                     }
                 } else {
@@ -3429,6 +3449,17 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
 
         int max_add = params->max_tokens - ngenerated;
         int acc_emit = accepted < max_add ? accepted : max_add;
+        /* Even a matching speculative EOS is rolled back above and is never
+         * in the committed prefix. Only replace this uncommitted tail, after
+         * checking whether an accepted draft already closed reasoning. */
+        if (eos_think_armed && is_eos_tok(params, next_tok)) {
+            for (int i = 0; i < acc_emit; i++)
+                if (draft[i] == end_think_tok) eos_think_armed = 0;
+            const int sampled = next_tok;
+            next_tok = eos_think_transition(params, sess, eos_think_armed, in_think,
+                                             end_think_tok, max_add - acc_emit, sampled);
+            if (next_tok != sampled) res.reasoning_eos_redirected = 1;
+        }
         int has_next_cb = (acc_emit < max_add) &&
                           !(params->stop_on_eos && is_eos_tok(params, next_tok));
         int total_cb_in_batch = acc_emit + (has_next_cb ? 1 : 0);
@@ -3446,6 +3477,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                 think_start_pos = base_pos + 2u + (size_t) a;
             } else if (end_think_tok >= 0 && tok == end_think_tok) {
                 in_think = 0;
+                eos_think_armed = 0;
                 body_start_pos = base_pos + 2u + (size_t) a;
             } else if (in_think && think_left > 0) think_left--;
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = tok;
@@ -3467,6 +3499,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                 think_start_pos = sess->n_cached + 1u;
             } else if (end_think_tok >= 0 && id_last == end_think_tok) {
                 in_think = 0;
+                eos_think_armed = 0;
                 body_start_pos = sess->n_cached + 1u;
             } else if (in_think && think_left > 0) think_left--;
             if (out_tokens && ngenerated < out_cap) out_tokens[ngenerated] = id_last;
@@ -3495,7 +3528,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
     res.generated_tokens = ngenerated;
     res.decode_tokens = ngenerated > 1 ? (ngenerated - 1) : 0;
 
-    if (params->use_prefix_cache && sess->n_cached > 0) {
+    /* A callback may interrupt a verified batch before all committed tokens
+     * reached the client. Never advertise that suffix as a completed turn. */
+    if (res.stopped_callback || res.stopped_loop) {
+        sess->lineage_full_len = 0;
+    } else if (params->use_prefix_cache && sess->n_cached > 0) {
         /* Reasoning-aware checkpoint eviction & lineage update at finish (`vllm#75697` / RFC #75847):
          *   - Always refresh `req_prompt_slot` (`stamp = ++ckpt_clock`) so decode duration never ages it out.
          *   - Save `out_slot` (`CKPT_ROLE_OUTPUT`) and prioritize `lineage_base_slot`, `req_prompt_slot`,

@@ -5,13 +5,48 @@
 #define forward_pass_run_prefill_greedy_multi_ex fixture_prompt
 #define forward_pass_run_greedy_ex fixture_decode
 #define forward_pass_run_ex fixture_sample
+#define qwen4_checkpoint_restore fixture_restore
+#define forward_pass_fast_forward_accepted fixture_fast_forward
 #include "speculative.c"
+#undef qwen4_checkpoint_restore
+#undef forward_pass_fast_forward_accepted
 #undef forward_pass_run_ex
 #undef forward_pass_run_greedy_multi_ex
 #undef forward_pass_run_prefill_greedy_multi_ex
 #undef forward_pass_run_greedy_ex
 #undef forward_pass_run_multi_ex
 #undef forward_pass_run_prefill_multi_ex
+
+/* The macro-renamed declarations above are fixture prototypes; retain the
+ * real engine entry points for the pre-existing cancellation fixture. */
+int qwen4_checkpoint_restore(forward_pass_ctx *, float *, const qwen4_state_checkpoint *);
+int forward_pass_fast_forward_accepted(forward_pass_ctx *, const qwen4_state_checkpoint *,
+                                      const int *, int);
+
+static int structured;
+static int fixture_token(int i);
+static int fixture_first_eos;
+static int fixture_second_eos;
+static int fixture_eos_id = 248046;
+static int fixture_restores, fixture_fast_forwards;
+
+/* Synthetic position-only checkpoint for structured=6; all other fixtures use
+ * the real recurrent/KV checkpoint implementation. */
+int fixture_restore(forward_pass_ctx *ctx, float *h, const qwen4_state_checkpoint *snap) {
+    if (structured != 6) return qwen4_checkpoint_restore(ctx, h, snap);
+    if (!snap || !snap->valid) return -1;
+    ctx->pos = snap->pos;
+    fixture_restores++;
+    return 0;
+}
+int fixture_fast_forward(forward_pass_ctx *ctx, const qwen4_state_checkpoint *snap,
+                         const int *tokens, int accepted) {
+    if (structured != 6) return forward_pass_fast_forward_accepted(ctx, snap, tokens, accepted);
+    if (!snap || !snap->valid || accepted <= 0) return -1;
+    ctx->pos = snap->pos + accepted;
+    fixture_fast_forwards++;
+    return 0;
+}
 
 /* Simulate a disconnect after some layers have mutated, before MTP catch-up.
  * Leave checkpoint save/restore, cursor management and CoW to the real code. */
@@ -20,7 +55,7 @@ int cancelled_trunk(forward_pass_ctx *ctx, const int *ids, int n, int all, float
     (void)ids; (void)all; (void)hidden; (void)indices;
     if (logits) {
         memset(logits, 0, QWEN4_VOCAB_SIZE * sizeof(float));
-        logits[300] = 20;
+        logits[structured == 6 ? fixture_token(0) : 300] = 20;
         ctx->pos += n;
         return 0;
     }
@@ -107,8 +142,11 @@ static int check_cancel(void) {
 
 /* Deterministic target: repeat a 541-token paragraph with a changed counter.
  * No repeated 8-gram in any 512-token window and no short exact period. */
-static int structured;
 static int fixture_token(int i) {
+    if (structured == 6) {
+        if (i == fixture_first_eos || i == fixture_second_eos) return fixture_eos_id;
+        return 300 + i % 10;
+    }
     if (structured == 2 || structured == 4 || structured == 5) return 300 + i % 10;
     if (structured == 3) return 248068 + i % 2;
     if (structured) return i % 48 < 44 ? 100 + i % 48 : 1000 + i;
@@ -125,8 +163,11 @@ int fixture_prompt(forward_pass_ctx *ctx, const int *ids, int n, int all, int *o
 
 int fixture_decode(forward_pass_ctx *ctx, const int *ids, int n, int all, int *out,
                    float *h, int idx, qwen4_state_checkpoint *snap) {
-    (void)ids; (void)all; (void)h; (void)idx; (void)snap;
-    for (int i = 0; i < n; i++) out[i] = fixture_token(ctx->pos++);
+    (void)ids; (void)all; (void)h; (void)idx;
+    for (int i = 0; i < n; i++) {
+        out[i] = fixture_token(ctx->pos++);
+        if (structured == 6 && i == 0 && snap) { snap->pos = ctx->pos; snap->valid = 1; }
+    }
     return 0;
 }
 
@@ -136,7 +177,7 @@ int fixture_decode(forward_pass_ctx *ctx, const int *ids, int n, int all, int *o
 static int sampled_batch_calls;
 int fixture_sample(forward_pass_ctx *ctx, const int *ids, int n, int all, float *logits,
                    float *h, int idx, qwen4_state_checkpoint *snap) {
-    (void)all; (void)h; (void)idx; (void)snap;
+    (void)all; (void)h; (void)idx;
     if (n < 1) return -1;
     if (n > 1) sampled_batch_calls++;
     for (int r = 0; r < n; r++) {
@@ -145,7 +186,106 @@ int fixture_sample(forward_pass_ctx *ctx, const int *ids, int n, int all, float 
         row[ids[r] == 777 && structured == 2 ? 248046 : fixture_token(ctx->pos)] = 20;
         row[777] = structured == 5 ? -20 : 10;
         ctx->pos++;
+        if (structured == 6 && r == 0 && snap) { snap->pos = ctx->pos; snap->valid = 1; }
     }
+    return 0;
+}
+
+static int stop_immediately(int tok, int index, void *user) {
+    (void)tok; (void)index;
+    qwen4_session *s = user;
+    __atomic_store_n(&s->cancel_requested, 1, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
+static int check_eos_thinking(void) {
+    forward_pass_ctx *f = calloc(1, sizeof(*f));
+    qwen4_session s;
+    CHECK(f);
+    f->context_len = 512;
+    CHECK(qwen4_session_init(&s, f, NULL) == 0);
+    qwen4_generate_params gp;
+    qwen4_generate_params_default(&gp, 248046);
+    CHECK(!gp.end_think_on_eos);
+    gp.use_prefix_cache = gp.enable_mtp = gp.enable_ngram = 0;
+    gp.starts_in_think = 1;
+    gp.think_start_id = 248068;
+    gp.think_end_id = 248069;
+    gp.max_tokens = 8;
+    int prompt = 7, out[128];
+    qwen4_generate_result r;
+    structured = 6;
+    fixture_first_eos = 0;
+    fixture_second_eos = 1;
+    fixture_eos_id = 248046;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.stopped_eos && r.generated_tokens == 1 && out[0] == fixture_eos_id);
+    gp.end_think_on_eos = 1;
+    for (int alt = 0; alt <= 1; alt++) {
+        fixture_eos_id = alt ? 248044 : 248046;
+        CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+        CHECK(r.reasoning_eos_redirected && r.stopped_eos && r.generated_tokens == 2 && out[0] == gp.think_end_id && out[1] == fixture_eos_id);
+    }
+    /* No spare output token, disabled stops, tools or an invalid end marker:
+     * no substitution. The caller must additionally gate tools and stop strings. */
+    gp.max_tokens = 1;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.stopped_eos && out[0] == fixture_eos_id);
+    gp.max_tokens = 8;
+    gp.n_tool_call_end_ids = 1;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.stopped_eos && out[0] == fixture_eos_id);
+    gp.n_tool_call_end_ids = 0;
+    gp.think_end_id = fixture_eos_id;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.stopped_eos && out[0] == fixture_eos_id);
+    gp.think_end_id = 248069;
+    gp.starts_in_think = 0;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(r.stopped_eos && out[0] == fixture_eos_id);
+    gp.starts_in_think = 1;
+    gp.stop_on_eos = 0;
+    gp.max_tokens = 2;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(!r.stopped_eos && out[0] == fixture_eos_id);
+    gp.stop_on_eos = 1;
+    gp.max_tokens = 8;
+    fixture_first_eos = 1;
+    fixture_second_eos = -1;
+    gp.thinking_budget = 0;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(out[0] == gp.think_end_id && out[1] == fixture_eos_id && r.stopped_eos);
+    fixture_first_eos = 2;
+    gp.thinking_budget = 1;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+    CHECK(out[0] == 300 && out[1] == gp.think_end_id && out[2] == fixture_eos_id && r.stopped_eos);
+    gp.thinking_budget = -1;
+    fixture_first_eos = 1;
+    CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, stop_immediately, &s, &r) == 0);
+    CHECK(r.stopped_callback && r.generated_tokens == 1 && out[0] == 300);
+    CHECK(eos_think_transition(&gp, &s, 1, 1, gp.think_end_id, 8, fixture_eos_id) == fixture_eos_id);
+    __atomic_store_n(&s.cancel_requested, 0, __ATOMIC_SEQ_CST);
+
+    /* Real verifier wiring, synthetic target + position-only rollback. Exercise
+     * greedy and sampled n-gram drafts with an EOS inside a speculative batch. */
+    gp.max_tokens = 64;
+    gp.enable_ngram = 1;
+    fixture_first_eos = 27;
+    fixture_second_eos = 29;
+    for (int sampled = 0; sampled <= 1; sampled++) {
+        gp.temperature = sampled ? 0.7f : 0.0f;
+        gp.top_k = 1;
+        fixture_restores = fixture_fast_forwards = 0;
+        CHECK(qwen4_session_generate(&s, &prompt, 1, &gp, out, 128, NULL, NULL, &r) == 0);
+        CHECK(r.stopped_eos && r.generated_tokens == 30 && r.ngram_offered && r.ngram_accepted);
+        CHECK(r.reasoning_eos_redirected && out[27] == gp.think_end_id && out[29] == fixture_eos_id);
+        CHECK(r.zero_replay_rejects && fixture_restores + fixture_fast_forwards > 0);
+        CHECK((size_t)f->pos == s.n_cached);
+    }
+    structured = 0;
+    qwen4_session_cleanup(&s);
+    free(f);
+    puts("PASS: bounded thinking EOS transition, limits, callback and speculative rollback");
     return 0;
 }
 
@@ -287,6 +427,7 @@ static int check_loop(void) {
 
 int main(void) {
     CHECK(check_cancel() == 0);
+    CHECK(check_eos_thinking() == 0);
     CHECK(check_loop() == 0);
     enum { length = 27288 };
     int *ids = calloc(length, sizeof(int));

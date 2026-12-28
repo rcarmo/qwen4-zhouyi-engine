@@ -966,6 +966,55 @@ static int schema_only_non_string(const jval *prop) {
     return 1;
 }
 
+/* Only the argument-level types used by the XML bridge; callers still
+ * validate their full JSON Schema before executing a tool. */
+static int tool_type_matches(const char *type, const jval *v) {
+    if (!type) return 0;
+    if (!strcmp(type, "integer")) return v->type == J_NUM && trunc(v->nval) == v->nval;
+    if (!strcmp(type, "number")) return v->type == J_NUM;
+    if (!strcmp(type, "boolean")) return v->type == J_BOOL;
+    if (!strcmp(type, "array")) return v->type == J_ARR;
+    if (!strcmp(type, "object")) return v->type == J_OBJ;
+    if (!strcmp(type, "null")) return v->type == J_NULL;
+    return !strcmp(type, "string") && v->type == J_STR;
+}
+
+static int tool_value_matches(const jval *prop, const jval *v) {
+    if (!prop || !v) return 0;
+    if (v->type == J_NULL && jobj_bool(prop, "nullable", 0)) return 1;
+    const jval *type = jobj_get(prop, "type");
+    if (type && type->type == J_STR && !tool_type_matches(type->sval, v)) return 0;
+    if (type && type->type == J_ARR) {
+        size_t i = 0;
+        while (i < type->count && !tool_type_matches(type->items[i]->sval, v)) i++;
+        if (i == type->count) return 0;
+    }
+    const jval *any = jobj_get(prop, "anyOf");
+    if (!any) return 1;
+    if (any->type != J_ARR) return 0;
+    for (size_t i = 0; i < any->count; i++)
+        if (tool_value_matches(any->items[i], v)) return 1;
+    return 0;
+}
+
+static int valid_tool_args(const jval *fn, const jbuf *args) {
+    const jval *params = jobj_get(fn, "parameters");
+    const jval *props = jobj_get(params, "properties");
+    const jval *required = jobj_get(params, "required");
+    jval *obj = json_parse(args->data, args->len);
+    int ok = obj && obj->type == J_OBJ && (!required || required->type == J_ARR);
+    for (size_t i = 0; ok && i < obj->count; i++) {
+        const char *key = obj->keys[i];
+        /* jobj_get returns the first instance; a later duplicate is ambiguous. */
+        ok = jobj_get(obj, key) == obj->items[i] &&
+             tool_value_matches(jobj_get(props, key), obj->items[i]);
+    }
+    for (size_t i = 0; ok && required && i < required->count; i++)
+        ok = jobj_get(obj, required->items[i]->sval) != NULL;
+    jval_free(obj);
+    return ok;
+}
+
 static const struct {
     const char *open_tag;
     const char *close_tag;
@@ -1174,7 +1223,7 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
             if (!xml_take(&p, "</tool_call>") && !(allow_unclosed_outer && !*p)) ok = 0;
         }
         jbuf_append_str(&args, "}");
-        if (!ok || args.oom) { free(name); jbuf_free(&args); break; }
+        if (!ok || args.oom || !valid_tool_args(fn, &args)) { free(name); jbuf_free(&args); break; }
         calls[*count].name = name;
         calls[*count].arguments_json = args.data;
         (*count)++;
@@ -1194,6 +1243,36 @@ static int is_explicit_zero_predict(const jval *req) {
         }
     }
     return 0;
+}
+
+/* OpenAI-compatible clients can flatten a failed tool result to plain
+ * text without isError. Do not penalise a corrected retry as a duplicate of
+ * successful work. This changes sampling history only, never dispatch. */
+static int failed_tool_result(const jval *message) {
+    if (jobj_bool(message, "isError", 0) || jobj_bool(message, "is_error", 0)) return 1;
+    jbuf text = {0};
+    extract_content_text(jobj_get(message, "content"), &text);
+    const char *s = text.data ? text.data : "";
+    int failed = text.oom || strstr(s, "\"error\"") || !strncmp(s, "edit:", 5) ||
+                 !strncmp(s, "write:", 6) || !strncmp(s, "read:", 5) || !strncmp(s, "bash:", 5);
+    /* Pi harness trailer or the server's own agent_tools.c exit/timeout line. */
+    const char *end = s + text.len;
+    while (end > s && isspace((unsigned char)end[-1])) end--;
+    const char *line = end;
+    while (line > s && line[-1] != '\n') line--;
+    if ((size_t)(end - line) == sizeof("</harness>") - 1 && xml_take(&line, "</harness>")) {
+        failed |= strstr(s, "<harness>\n[error]") != NULL;
+    } else if (xml_take(&line, "Command exited with code ")) {
+        char *tail = NULL;
+        long code = strtol(line, &tail, 10);
+        failed |= code != 0 && tail == end;
+    } else if (xml_take(&line, "Command timed out after ")) {
+        char *tail = NULL;
+        (void) strtol(line, &tail, 10);
+        failed |= tail > line && tail < end && *tail == 's' && tail + 1 == end;
+    }
+    jbuf_free(&text);
+    return failed;
 }
 
 static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const qwen4_special_ids *sp,
@@ -1263,7 +1342,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
     jbuf_printf(&hdr, "system\nReasoning effort is set to %s.", effort);
     if (hdr.data) tv_push_text(tv, tok, hdr.data);
     jbuf_free(&hdr);
-    append_tools_section_tokens(tv, tok, sp, req_tools);
+    if (active_tools) append_tools_section_tokens(tv, tok, sp, req_tools);
     tv_push_id(tv, sp->id_im_end);
     tv_push_text(tv, tok, "\n");
 
@@ -1489,18 +1568,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                         const char *tr_role = (tm && tm->type == J_OBJ) ? jobj_str(tm, "role") : NULL;
                         if (!tr_role || strcmp(tr_role, "tool") != 0) break;
                         results++;
-                        jbuf tb;
-                        jbuf_init(&tb);
-                        extract_content_text(jobj_get(tm, "content"), &tb);
-                        if (tb.data && (strstr(tb.data, "\"error\"") != NULL ||
-                                        strncmp(tb.data, "edit:", 5) == 0 ||
-                                        strncmp(tb.data, "write:", 6) == 0 ||
-                                        strncmp(tb.data, "read:", 5) == 0 ||
-                                        strncmp(tb.data, "bash:", 5) == 0)) {
-                            tool_failed = 1;
-                        }
-                        if (tb.oom || jobj_bool(tm, "isError", 0)) tool_failed = 1;
-                        jbuf_free(&tb);
+                        if (failed_tool_result(tm)) tool_failed = 1;
                     }
                     if (results != tcalls->count) tool_failed = 1;
                 }
@@ -1558,63 +1626,6 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
         *out_starts_in_think = 1;
     }
     return tv->err ? -1 : 0;
-}
-
-static int parse_qwen4_tool_xml(const char *xml, size_t len, parsed_tool_call *out) {
-    memset(out, 0, sizeof(*out));
-    const char *end = xml + len;
-    const char *fstart = memmem(xml, len, "<function=", 10);
-    if (!fstart) return -1;
-    fstart += 10;
-    const char *fgt = memchr(fstart, '>', (size_t) (end - fstart));
-    if (!fgt) return -1;
-    size_t nlen = (size_t) (fgt - fstart);
-    out->name = malloc(nlen + 1u);
-    if (!out->name) return -1;
-    memcpy(out->name, fstart, nlen);
-    out->name[nlen] = '\0';
-
-    jbuf args;
-    jbuf_init(&args);
-    jbuf_append_str(&args, "{");
-    int first = 1;
-    const char *cur = fgt + 1;
-    while (cur < end) {
-        const char *ps = memmem(cur, (size_t) (end - cur), "<parameter=", 11);
-        if (!ps) break;
-        ps += 11;
-        const char *pgt = memchr(ps, '>', (size_t) (end - ps));
-        if (!pgt) break;
-        size_t klen = (size_t) (pgt - ps);
-        const char *vstart = pgt + 1;
-        if (vstart < end && *vstart == '\n') vstart++;
-        const char *pend = memmem(vstart, (size_t) (end - vstart), "</parameter>", 12);
-        if (!pend) break;
-        size_t vlen = (size_t) (pend - vstart);
-        if (vlen > 0 && vstart[vlen - 1] == '\n') vlen--;
-
-        if (!first) jbuf_append_str(&args, ",");
-        first = 0;
-        jbuf_append_json_str_n(&args, ps, klen);
-        jbuf_append_str(&args, ":");
-
-        /* Preserve valid JSON literals/objects/arrays/numbers when parameter is non-string JSON */
-        jval *probe = vlen > 0 ? json_parse(vstart, vlen) : NULL;
-        if (probe && probe->type != J_STR) {
-            jbuf_append_mem(&args, vstart, vlen);
-        } else {
-            jbuf_append_json_str_n(&args, vstart, vlen);
-        }
-        jval_free(probe);
-        cur = pend + 12;
-    }
-    jbuf_append_str(&args, "}");
-    if (args.oom) {
-        free(out->name); out->name = NULL; jbuf_free(&args);
-        return -1;
-    }
-    out->arguments_json = args.data;
-    return 0;
 }
 
 /* ============================================================================
@@ -1709,10 +1720,14 @@ typedef struct {
     const char              *model_name;
     long                     created_ts;
 
+    int                      started_thinking;
     int                      in_think;
     int                      in_tool;
+    int                      invalid_tool;
+    int                      require_tool;
+    const char              *forced_tool;
     const jval              *request_tools;       /* borrowed for this request only */
-    size_t                   tool_xml_skip_until; /* advance past rejected text XML */
+    size_t                   tool_xml_skip_until; /* never parse inline reasoning as a tool */
     int                      sent_role;
     int                      hit_stop_seq;
     int                      send_failed;
@@ -1725,12 +1740,13 @@ typedef struct {
     jbuf                     content_buf;
     size_t                   content_flushed;
     jbuf                     tool_cur_xml;
+    parsed_tool_call         pending[MAX_TOOL_CALLS];
+    int                      n_pending;
     parsed_tool_call         tools[MAX_TOOL_CALLS];
     int                      n_tools;
     int                      tools_from_text; /* canonicalize replay instead of raw XML ids */
 
-    char                     utf8_pend[8];
-    size_t                   utf8_pend_len;
+    size_t                   reasoning_flushed;
 } stream_gen_state;
 
 static double srv_now_ms(void) {
@@ -1904,20 +1920,36 @@ static size_t stop_guard_tail(const stream_gen_state *st, const char *buf, size_
     return hold;
 }
 
-static int check_and_trim_stops(stream_gen_state *st) {
-    if (st->n_stops == 0 || !st->content_buf.data) return 0;
-    for (int s = 0; s < st->n_stops; s++) {
-        size_t slen = st->stop_lens[s];
-        if (slen == 0 || st->content_buf.len < slen) continue;
-        char *found = memmem(st->content_buf.data, st->content_buf.len, st->stops[s], slen);
-        if (found) {
-            st->content_buf.len = (size_t) (found - st->content_buf.data);
-            st->content_buf.data[st->content_buf.len] = '\0';
-            st->hit_stop_seq = 1;
-            return 1;
-        }
+/* Only the newly appended bytes and a possible partial prefix can match.
+ * If multiple sequences finish in one token, stop at the earliest start. */
+static int check_and_trim_stops(stream_gen_state *st, jbuf *buf, size_t appended) {
+    size_t cut = buf->len;
+    for (int i = 0; i < st->n_stops; i++) {
+        size_t len = st->stop_lens[i];
+        if (!len || buf->len < len) continue;
+        size_t span = appended + len - 1;
+        if (span > buf->len) span = buf->len;
+        const char *found = memmem(buf->data + buf->len - span, span, st->stops[i], len);
+        if (found && (size_t)(found - buf->data) < cut) cut = (size_t)(found - buf->data);
     }
-    return 0;
+    if (cut == buf->len) return 0;
+    buf->len = cut;
+    buf->data[cut] = '\0';
+    st->hit_stop_seq = 1;
+    return 1;
+}
+
+static int flush_reasoning(stream_gen_state *st, int final) {
+    jbuf *buf = &st->reasoning_buf;
+    if (!st->stream || !buf->len) return 0;
+    size_t end = buf->len;
+    if (!final) end -= stop_guard_tail(st, buf->data, end);
+    end -= incomplete_utf8_tail(buf->data, end);
+    if (end <= st->reasoning_flushed) return 0;
+    int rc = sse_send_chat_delta(st, "reasoning_content", buf->data + st->reasoning_flushed,
+                                 end - st->reasoning_flushed);
+    st->reasoning_flushed = end;
+    return rc;
 }
 
 static int flush_safe_content(stream_gen_state *st, int force_all) {
@@ -1982,14 +2014,27 @@ static int publish_tool_call(stream_gen_state *st, parsed_tool_call tc) {
     return rc;
 }
 
+static int tool_choice_matches(const stream_gen_state *st, const parsed_tool_call *calls, int count) {
+    for (int i = 0; i < count; i++)
+        if (st->forced_tool && strcmp(st->forced_tool, calls[i].name)) return 0;
+    return 1;
+}
+
 /* Returns 1 if tool calls were parsed & published, 0 if not a valid tool batch, -1 on send error. */
 static int try_emit_text_tool_calls(stream_gen_state *st, size_t tag_off, int allow_unclosed_outer) {
-    if (!st->content_buf.data || tag_off > st->content_buf.len || st->n_tools > 0) return 0;
+    if (st->in_think || st->in_tool || st->n_pending || st->invalid_tool ||
+        !st->content_buf.data || tag_off > st->content_buf.len || st->n_tools > 0 ||
+        memchr(st->content_buf.data, 0, st->content_buf.len)) return 0;
     parsed_tool_call calls[MAX_TOOL_CALLS];
     int count = 0;
     if (parse_text_tool_calls(st->content_buf.data + tag_off, st->request_tools,
                               allow_unclosed_outer, calls, &count) != 0) {
         return 0;
+    }
+    if (!tool_choice_matches(st, calls, count)) {
+        free_parsed_tool_calls(calls, count);
+        st->invalid_tool = 1;
+        return -1;
     }
     size_t keep_len = tag_off;
     while (keep_len > st->content_flushed &&
@@ -2014,24 +2059,9 @@ static int try_emit_text_tool_calls(stream_gen_state *st, size_t tag_off, int al
 
 static int on_server_content(stream_gen_state *st, const char *piece, size_t piece_n) {
     jbuf_append_mem(&st->content_buf, piece, piece_n);
-    if (st->content_buf.oom) { __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE); return 1; }
-    if (check_and_trim_stops(st)) {
-        (void) flush_safe_content(st, 1);
-        return 1;
-    }
-    if (st->is_chat && st->request_tools && st->n_tools == 0 && st->content_buf.data) {
-        const char *close_tag = NULL;
-        ssize_t tag_off = find_unquoted_tool_xml_start(
-            st->content_buf.data, st->content_buf.len, st->tool_xml_skip_until, &close_tag);
-        if (tag_off >= 0 && close_tag != NULL) {
-            const char *cend = strstr(st->content_buf.data + (size_t) tag_off, close_tag);
-            if (cend) {
-                int rc = try_emit_text_tool_calls(st, (size_t) tag_off, 0);
-                if (rc != 0) return 1;
-                st->tool_xml_skip_until = (size_t) ((cend + strlen(close_tag)) - st->content_buf.data);
-            }
-        }
-    }
+    if (st->content_buf.oom) return 1;
+    if (check_and_trim_stops(st, &st->content_buf, piece_n)) return 1;
+    /* Even a complete closing wrapper is provisional until clean EOS. */
     return flush_safe_content(st, 0) != 0;
 }
 
@@ -2050,52 +2080,62 @@ static int on_server_token(int token_id, int index, void *user_data) {
     st->tokens_emitted = index + 1;
 
     if (st->is_chat) {
+        if (st->in_tool && (token_id == st->sp->id_think_start || token_id == st->sp->id_think_end)) {
+            st->invalid_tool = 1;
+            return 1;
+        }
         if (token_id == st->sp->id_think_start) {
+            st->in_think = 1;
             if (st->raw_reasoning_inline) {
                 jbuf_append_str(&st->content_buf, "<think>");
                 return flush_safe_content(st, 0);
             }
-            st->in_think = 1;
             return 0;
         }
         if (token_id == st->sp->id_think_end) {
+            st->in_think = 0;
             if (st->raw_reasoning_inline) {
                 jbuf_append_str(&st->content_buf, "</think>");
+                st->tool_xml_skip_until = st->content_buf.len;
                 return flush_safe_content(st, 0);
             }
-            if (st->stream && st->utf8_pend_len > 0) {
-                if (sse_send_chat_delta(st, "reasoning_content", st->utf8_pend, st->utf8_pend_len) != 0)
-                    return 1;
-                st->utf8_pend_len = 0;
-            }
-            st->in_think = 0;
-            return 0;
+            return flush_reasoning(st, 1) != 0;
         }
-        if (token_id == st->sp->id_tool_start) {
-            if (flush_safe_content(st, 1) != 0) return 1;
-            st->in_tool = 1;
-            st->tool_cur_xml.len = 0;
-            if (st->tool_cur_xml.data) st->tool_cur_xml.data[0] = '\0';
-            return 0;
-        }
-        if (token_id == st->sp->id_tool_end) {
-            if (st->in_tool && st->n_tools < MAX_TOOL_CALLS && st->tool_cur_xml.data) {
-                parsed_tool_call tc;
-                if (parse_qwen4_tool_xml(st->tool_cur_xml.data, st->tool_cur_xml.len, &tc) == 0 &&
-                    publish_tool_call(st, tc) != 0) {
-                    return 1;
-                }
-            } else if (!st->in_think && st->request_tools && st->content_buf.data &&
-                       find_unquoted_tool_xml_start(st->content_buf.data, st->content_buf.len,
-                                                    st->tool_xml_skip_until, NULL) >= 0) {
-                /* Asymmetric case: `<tool_call>` opened via BPE text tokens and closed via `sp->id_tool_end`. */
-                jbuf_append_str(&st->content_buf, "</tool_call>");
+        /* Never turn examples in reasoning into tool calls. Keep the entire
+         * native batch private until clean EOS, including multiple calls. */
+        if (token_id == st->sp->id_tool_start || token_id == st->sp->id_tool_end) {
+            if (st->in_think) return 0;
+            int opening = token_id == st->sp->id_tool_start;
+            if (!opening && !st->in_tool && st->request_tools && st->content_buf.data &&
+                find_unquoted_tool_xml_start(st->content_buf.data, st->content_buf.len,
+                                             st->tool_xml_skip_until, NULL) >= 0) {
+                return on_server_content(st, "</tool_call>", sizeof("</tool_call>") - 1);
             }
-            st->in_tool = 0;
+            if (!st->request_tools || opening == st->in_tool) {
+                st->invalid_tool = 1;
+                return 1;
+            }
+            st->in_tool = opening;
+            if (opening) return 0;
+            parsed_tool_call calls[MAX_TOOL_CALLS];
+            int count = 0;
+            const char *xml = st->tool_cur_xml.data;
+            if (xml) xml_skip_space(&xml);
+            if (!xml || st->n_pending >= MAX_TOOL_CALLS || strncmp(xml, "<function=", 10) ||
+                memchr(st->tool_cur_xml.data, 0, st->tool_cur_xml.len) ||
+                parse_text_tool_calls(xml, st->request_tools, 0, calls, &count) ||
+                count != 1 || !tool_choice_matches(st, calls, count)) {
+                free_parsed_tool_calls(calls, count);
+                st->invalid_tool = 1;
+                return 1;
+            }
+            st->pending[st->n_pending++] = calls[0];
+            jbuf_free(&st->tool_cur_xml);
             return 0;
         }
         if (tokenizer_is_special(st->tok, token_id)) {
-            return 0;
+            if (st->in_tool) st->invalid_tool = 1;
+            return st->invalid_tool;
         }
     } else if (tokenizer_is_special(st->tok, token_id)) {
         return 0;
@@ -2103,33 +2143,95 @@ static int on_server_token(int token_id, int index, void *user_data) {
 
     char piece[1024];
     size_t piece_n = 0;
-    if (tokenizer_decode(st->tok, &token_id, 1, piece, sizeof(piece), &piece_n) != 0 || piece_n == 0)
-        return 0;
+    if (tokenizer_decode(st->tok, &token_id, 1, piece, sizeof(piece), &piece_n) != 0 || !piece_n) {
+        if (st->in_tool) st->invalid_tool = 1;
+        return st->invalid_tool;
+    }
 
     if (st->is_chat && st->in_tool) {
         jbuf_append_mem(&st->tool_cur_xml, piece, piece_n);
-        return 0;
+        return st->tool_cur_xml.oom || check_and_trim_stops(st, &st->tool_cur_xml, piece_n);
     }
 
     if (st->is_chat && st->in_think && !st->raw_reasoning_inline) {
         jbuf_append_mem(&st->reasoning_buf, piece, piece_n);
-        if (st->stream) {
-            char merged[1040];
-            memcpy(merged, st->utf8_pend, st->utf8_pend_len);
-            memcpy(merged + st->utf8_pend_len, piece, piece_n);
-            size_t mlen = st->utf8_pend_len + piece_n;
-            size_t tail = incomplete_utf8_tail(merged, mlen);
-            size_t send_n = mlen - tail;
-            if (send_n > 0) {
-                if (sse_send_chat_delta(st, "reasoning_content", merged, send_n) != 0) return 1;
-            }
-            memcpy(st->utf8_pend, merged + send_n, tail);
-            st->utf8_pend_len = tail;
-        }
-        return 0;
+        if (st->reasoning_buf.oom || check_and_trim_stops(st, &st->reasoning_buf, piece_n)) return 1;
+        return flush_reasoning(st, 0) != 0;
     }
 
     return on_server_content(st, piece, piece_n);
+}
+
+/* Only clean EOS may release a deferred native batch or recover a missing
+ * outer text wrapper. A stop string, cancellation or limit is not EOS. */
+static void finish_chat_tools(stream_gen_state *st, const qwen4_generate_result *r) {
+    if (!st->is_chat || !st->request_tools || st->n_tools || !r->stopped_eos ||
+        st->hit_stop_seq || r->stopped_callback || r->stopped_loop || st->in_think ||
+        st->in_tool || st->invalid_tool || __atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
+    ssize_t tag = find_unquoted_tool_xml_start(st->content_buf.data, st->content_buf.len,
+                                              st->tool_xml_skip_until, NULL);
+    if (!st->n_pending) {
+        if (tag >= 0 && try_emit_text_tool_calls(st, (size_t) tag, 1) == 0) {
+            /* An unquoted invocation beginning a line must not silently
+             * become a successful prose-only reply on parse failure. */
+            size_t pos = (size_t)tag;
+            while (pos && (st->content_buf.data[pos-1] == ' ' || st->content_buf.data[pos-1] == '\t')) pos--;
+            if (!pos || st->content_buf.data[pos-1] == '\n') st->invalid_tool = 1;
+        }
+        return;
+    }
+    if (tag >= 0) { st->invalid_tool = 1; return; } /* ambiguous mixed batch */
+    if (flush_safe_content(st, 1)) return;
+    for (int i = 0; i < st->n_pending; i++) {
+        parsed_tool_call call = st->pending[i];
+        st->pending[i] = (parsed_tool_call){0}; /* publish takes ownership even on write failure */
+        if (publish_tool_call(st, call)) return;
+    }
+    st->n_pending = 0;
+}
+
+typedef struct {
+    const char *finish;  /* OpenAI finish_reason, or NULL for a failed response */
+    const char *cause;   /* fixed diagnostic label; never include request text */
+} termination;
+
+static termination classify_termination(const stream_gen_state *st, const qwen4_generate_result *r,
+                                        int gen_rc, int cancelled) {
+    if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return (termination){NULL, "send_failed"};
+    if (gen_rc) return (termination){NULL, "engine_error"};
+    if (st->tool_cur_xml.oom || st->reasoning_buf.oom || st->content_buf.oom)
+        return (termination){NULL, "buffer_error"};
+    if (cancelled) return (termination){"length", "cancelled"};
+    if (st->invalid_tool) return (termination){NULL, "invalid_tool"};
+    if (r->stopped_loop) return (termination){"length", "output_loop"};
+    if (st->hit_stop_seq) {
+        int incomplete = st->in_tool || st->in_think || st->n_pending || st->require_tool;
+        return (termination){incomplete ? "length" : "stop", "stop_sequence"};
+    }
+    if (st->n_tools) return (termination){"tool_calls", "tool_calls"};
+    if (r->stopped_callback) return (termination){"length", "callback"};
+    if (!r->stopped_eos) return (termination){"length", "token_limit"};
+    if (st->in_think) return (termination){NULL, "eos_in_reasoning"};
+    if (st->in_tool || st->n_pending) return (termination){NULL, "incomplete_tool"};
+    if (st->require_tool) return (termination){NULL, "missing_required_tool"};
+    if (st->is_chat && !st->raw_reasoning_inline && (st->started_thinking || st->reasoning_buf.len)) {
+        const char *body = st->content_buf.data;
+        if (body) xml_skip_space(&body);
+        if (!body || !*body) return (termination){NULL, "reasoning_only"};
+    }
+    return (termination){"stop", "eos"};
+}
+
+static void send_generation_error(stream_gen_state *st, const char *cause) {
+    if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
+    if (!st->stream) {
+        send_openai_error(st->client_fd, 500, "Internal Server Error", "server_error", cause);
+        return;
+    }
+    char event[256];
+    int n = snprintf(event, sizeof(event),
+        "data: {\"error\":{\"type\":\"server_error\",\"message\":\"%s\",\"code\":500}}\n\ndata: [DONE]\n\n", cause);
+    if (n > 0 && (size_t)n < sizeof(event)) (void) st_send_locked(st, event, (size_t)n);
 }
 
 static void stream_gen_state_cleanup(stream_gen_state *st) {
@@ -2140,6 +2242,7 @@ static void stream_gen_state_cleanup(stream_gen_state *st) {
     jbuf_free(&st->reasoning_buf);
     jbuf_free(&st->content_buf);
     jbuf_free(&st->tool_cur_xml);
+    free_parsed_tool_calls(st->pending, st->n_pending);
     for (int i = 0; i < st->n_tools; i++) {
         free(st->tools[i].name);
         free(st->tools[i].arguments_json);
@@ -2585,6 +2688,19 @@ static void parse_stop_sequences(const jval *req, stream_gen_state *st) {
     }
 }
 
+static int allow_initial_think_exit(const jval *req, const qwen4_generate_params *gp) {
+    if (!gp->starts_in_think || gp->temperature <= 0 || gp->thinking_budget >= 0 ||
+        jobj_get(req, "tools") || jobj_get(req, "tool_choice") || jobj_get(req, "stop") ||
+        jobj_get(req, "response_format") || jobj_get(req, "tool_call_end_token_ids") ||
+        !jobj_bool(req, "end_think_on_eos", 1)) return 0;
+    const char *format = jobj_str(req, "reasoning_format");
+    if (format && !strcmp(format, "none")) return 0;
+    const jval *messages = jobj_get(req, "messages");
+    if (!messages || messages->type != J_ARR || !messages->count) return 0;
+    const char *last = jobj_str(messages->items[messages->count-1], "role");
+    return last && !strcmp(last, "user");
+}
+
 static void fill_sampling_params(const server_ctx *srv, const jval *req,
                                  size_t prompt_len, int is_chat, int starts_in_think,
                                  qwen4_generate_params *gp) {
@@ -2650,6 +2766,7 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->think_start_id     = srv->sp.id_think_start;
     gp->think_end_id       = srv->sp.id_think_end;
     gp->starts_in_think    = is_chat ? starts_in_think : 0;
+    gp->end_think_on_eos   = allow_initial_think_exit(req, gp);
     const double seed = jobj_num(req, "seed", -1.0);
     gp->seed = seed >= 0 && seed < 0x1p64 ? (uint64_t) seed : 1000003ULL + srv->req_seq;
     gp->enable_ngram       = srv->enable_ngram;
@@ -2935,6 +3052,13 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     const char *tool_choice = jobj_str(req, "tool_choice");
     if (is_chat && request_tools && request_tools->type == J_ARR && request_tools->count > 0 &&
         (!tool_choice || strcmp(tool_choice, "none") != 0)) st.request_tools = request_tools;
+    const jval *choice = jobj_get(req, "tool_choice");
+    st.require_tool = is_chat && ((tool_choice && !strcmp(tool_choice, "required")) ||
+                                  (choice && choice->type == J_OBJ));
+    if (choice && choice->type == J_OBJ) {
+        st.forced_tool = jobj_str(jobj_get(choice, "function"), "name");
+        if (!st.forced_tool) st.request_tools = NULL;
+    }
     st.stream               = stream;
     st.timings_per_token    = timings_per_token;
     st.raw_reasoning_inline = raw_reasoning_inline;
@@ -2942,6 +3066,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     st.req_id               = req_id;
     st.model_name           = model_name;
     st.created_ts           = (long) time(NULL);
+    st.started_thinking     = starts_in_think;
     st.in_think             = starts_in_think;
     parse_stop_sequences(req, &st);
 
@@ -2989,20 +3114,20 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     free(same_turn_tv.ids);
     prior_asst_tv.ids = NULL;
     same_turn_tv.ids = NULL;
-    /* At clean EOS/stop, decode completed `<tool_calls><block><invoke>` batches even if the
-     * model omitted the outer `</tool_calls>` tag before `<|im_end|>`; never execute `length` cuts. */
-    if (gen_rc == 0 && is_chat && st.request_tools && st.n_tools == 0 &&
-        (gres.stopped_eos || st.hit_stop_seq) && st.content_buf.data) {
-        const char *unused_close = NULL;
-        ssize_t tag_off = find_unquoted_tool_xml_start(
-            st.content_buf.data, st.content_buf.len, st.tool_xml_skip_until, &unused_close);
-        if (tag_off >= 0) {
-            (void) try_emit_text_tool_calls(&st, (size_t) tag_off, 1);
-        }
-    }
-    if (gen_rc == 0 && is_chat && gres.generated_tokens > 0) srv->has_chat = 1;
-    if (gen_rc == 0 && is_chat && !gres.stopped_loop && !gres.stopped_callback && !st.in_tool &&
-        !st.hit_stop_seq && !st.tools_from_text && !raw_reasoning_inline) {
+    /* Close the cancellation window before publishing any deferred tools. */
+    pthread_mutex_lock(&srv->exec_mu);
+    int cancelled = __atomic_load_n(&srv->session.cancel_requested, __ATOMIC_ACQUIRE);
+    srv->active_req_id[0] = srv->active_conv_id[0] = '\0';
+    pthread_mutex_unlock(&srv->exec_mu);
+    st.in_generation = 0;
+    st.sess = NULL;
+    if (!gen_rc && !cancelled) finish_chat_tools(&st, &gres);
+    const termination term = classify_termination(&st, &gres, gen_rc, cancelled);
+    const char *finish_reason = term.finish;
+    if (finish_reason && is_chat && gres.generated_tokens > 0) srv->has_chat = 1;
+    if (finish_reason && is_chat && gres.stopped_eos && !cancelled && !gres.stopped_loop &&
+        !gres.stopped_callback && !st.in_tool && !st.in_think && !st.hit_stop_seq &&
+        !st.tools_from_text && !raw_reasoning_inline) {
         record_reply_cache(srv, starts_in_think, &st,
                            st.content_buf.data ? st.content_buf.data : "", st.content_buf.len,
                            st.reasoning_buf.data ? st.reasoning_buf.data : "", st.reasoning_buf.len,
@@ -3011,29 +3136,14 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     free(gen_ids);
     srv->session.on_prefill_progress = NULL;
     srv->session.prefill_cb_user     = NULL;
-    pthread_mutex_lock(&srv->exec_mu);
-    srv->active_req_id[0] = srv->active_conv_id[0] = '\0';
-    pthread_mutex_unlock(&srv->exec_mu);
     publish_stats(srv);
-    st.in_generation                 = 0;
-    st.sess = NULL; /* A late SSE send failure must not cancel the next request. */
-    srv->is_processing               = 0;
+    srv->is_processing = 0;
     pthread_mutex_unlock(&srv->infer_lock);
-    if (gen_rc != 0) {
-        if (!stream) {
-            send_openai_error(client_fd, 500, "Internal Server Error", "server_error",
-                              "Engine forward pass failed");
-        }
-        stream_gen_state_cleanup(&st);
-        free(prompt_tv.ids);
-        jval_free(req);
-        return;
-    }
-
-    if (stream && !__atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE)) {
+    if (!finish_reason) {
+        send_generation_error(&st, term.cause);
+    } else if (stream) {
+        (void) flush_reasoning(&st, 1);
         (void) flush_safe_content(&st, 1);
-        const char *finish_reason = st.n_tools > 0 ? "tool_calls"
-                                  : ((gres.stopped_eos || gres.stopped_loop || st.hit_stop_seq) ? "stop" : "length");
         jbuf fin;
         jbuf_init(&fin);
         jbuf_printf(&fin,
@@ -3052,9 +3162,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         jbuf_append_str(&fin, "}\n\ndata: [DONE]\n\n");
         if (fin.data) (void) st_send_locked(&st, fin.data, fin.len);
         jbuf_free(&fin);
-    } else if (!stream) {
-        const char *finish_reason = st.n_tools > 0 ? "tool_calls"
-                                  : ((gres.stopped_eos || gres.stopped_loop || st.hit_stop_seq) ? "stop" : "length");
+    } else {
         jbuf resp;
         jbuf_init(&resp);
         jbuf_printf(&resp,
@@ -3107,11 +3215,22 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     fprintf(stderr,
             "[engine_server] %s prompt=%zu (cached=%zu, eval=%zu in %.1f ms) gen=%d (%.2f tok/s) "
             "passes=%" PRIu64 " ngram=%" PRIu64 "/%" PRIu64 " mtp=%" PRIu64 "/%" PRIu64 " engram=%" PRIu64
-            " think_loops=%" PRIu64 " output_loop=%d\n",
+            " think_loops=%" PRIu64 " output_loop=%d finish=%s cause=%s max_tokens=%d"
+            " limit_source=%s thinking_budget=%d started_thinking=%d in_think=%d eos_redirect=%d tools=%d"
+            " same_turn_penalty_tokens=%zu prior_penalty_tokens=%zu"
+            " stream=%d send_failed=%d prefill_tps=%.2f decode_ms=%.1f\n",
             req_id, gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
             gres.prefill_ms, gres.generated_tokens, pred_tps, gres.target_passes,
             gres.ngram_accepted, gres.ngram_offered, gres.mtp_accepted, gres.mtp_offered,
-            gres.engram_hits_delta, gres.think_loop_breaks, gres.stopped_loop);
+            gres.engram_hits_delta, gres.think_loop_breaks, gres.stopped_loop,
+            finish_reason ? finish_reason : "error", term.cause, gp.max_tokens,
+            prompt_tv.len + (size_t)gp.max_tokens == srv->session.capacity ? "context" : "request",
+            gp.thinking_budget,
+            starts_in_think, st.in_think, gres.reasoning_eos_redirected, st.n_tools,
+            gp.n_same_turn_tokens, gp.n_prior_assistant_tokens, stream,
+            __atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE),
+            gres.prefill_ms > 0 ? 1000.0 * gres.evaluated_prompt_tokens / gres.prefill_ms : 0.0,
+            gres.decode_ms);
 
     stream_gen_state_cleanup(&st);
     free(prompt_tv.ids);
@@ -4330,7 +4449,167 @@ static int resolve_webui_dir(const char *arg_dir, const char *argv0, char out[PA
     return 0;
 }
 
+/* Tiny tokenizer and socket pairs: exercise real callbacks, not a model or
+ * a tool executor. The native start/end markers are distinct token IDs. */
+static int test_termination(void) {
+#define VERIFY(expr) do { if (!(expr)) { fprintf(stderr, "termination test failed: %s:%d: %s\n", \
+                                        __FILE__, __LINE__, #expr); return 1; } } while (0)
+    const char *schema = "[{\"function\":{\"name\":\"bash\",\"parameters\":{\"required\":[\"command\"],"
+                         "\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}}}}}]";
+    jval *tools = json_parse(schema, strlen(schema));
+    VERIFY(tools);
+    qwen4_special_ids sp = {.id_tool_start = 1, .id_tool_end = 2, .id_think_start = 3, .id_think_end = 4};
+    char *bytes[] = {"<function=bash><parameter=command>123</parameter></function>"};
+    uint16_t lengths[] = {(uint16_t)strlen(bytes[0])};
+    int32_t types[] = {1};
+    qwen_tokenizer tok = {.count = 1, .bytes = bytes, .lengths = lengths, .types = types};
+    for (int i = 0; i < 128; i++) tok.cp_to_byte[i] = i;
+    stream_gen_state base = {.is_chat = 1, .request_tools = tools, .tok = &tok, .sp = &sp,
+                             .req_id = "test", .model_name = "fixture"};
+    const qwen4_generate_result eos = {.stopped_eos = 1};
+    const qwen4_generate_result cut = {0}, loop = {.stopped_loop = 1}, cb = {.stopped_callback = 1};
+    const char *bad[] = {
+        "<function=bash><parameter=command>abc",
+        "<function=bash><parameter=command>abc</parameter>",
+        "<function=undeclared></function>", "<function=bash></function>",
+        "<function=bash><parameter=command>a</parameter><parameter=command>b</parameter></function>",
+        "<function=bash><parameter=command>a</parameter><parameter=timeout>true</parameter></function>",
+        "<function=bash><parameter=command>a</parameter><parameter=timeout>1.5</parameter></function>"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
+        stream_gen_state st = base;
+        VERIFY(!on_server_content(&st, bad[i], strlen(bad[i])));
+        finish_chat_tools(&st, &eos);
+        VERIFY(st.invalid_tool && !st.n_tools);
+        stream_gen_state_cleanup(&st);
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st));
+        jbuf_append_str(&st.tool_cur_xml, bad[i]);
+        VERIFY(on_server_token(2, 1, &st) && st.invalid_tool && !st.n_tools);
+        VERIFY(!classify_termination(&st, &cb, 0, 0).finish);
+        stream_gen_state_cleanup(&st);
+    }
+    stream_gen_state st = base;
+    st.require_tool = 1;
+    VERIFY(!strcmp(classify_termination(&st, &eos, 0, 0).cause, "missing_required_tool"));
+    st = base;
+    st.request_tools = NULL; /* tool_choice:none */
+    VERIFY(on_server_token(1, 0, &st) && st.invalid_tool);
+    st = base;
+    st.forced_tool = "read";
+    VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st));
+    VERIFY(on_server_token(2, 2, &st) && st.invalid_tool);
+    stream_gen_state_cleanup(&st);
+    for (int stream = 0; stream <= 1; stream++) {
+        int fd[2];
+        VERIFY(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+        st = base;
+        st.stream = stream;
+        st.client_fd = fd[0];
+        st.in_think = st.started_thinking = 1;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st) && !on_server_token(2, 2, &st));
+        VERIFY(!st.in_tool && !st.n_pending && !st.n_tools && st.reasoning_buf.len);
+        VERIFY(!classify_termination(&st, &eos, 0, 0).finish);
+        VERIFY(!strcmp(classify_termination(&st, &cut, 0, 0).finish, "length"));
+        VERIFY(!strcmp(classify_termination(&st, &loop, 0, 0).cause, "output_loop"));
+        VERIFY(!strcmp(classify_termination(&st, &cb, 0, 1).cause, "cancelled"));
+        VERIFY(!on_server_token(4, 3, &st));
+        VERIFY(!strcmp(classify_termination(&st, &eos, 0, 0).cause, "reasoning_only"));
+        const termination failure = classify_termination(&st, &cut, -1, 0);
+        VERIFY(!failure.finish);
+        send_generation_error(&st, failure.cause);
+        close(fd[0]);
+        char wire[4096] = {0};
+        VERIFY(recv(fd[1], wire, sizeof(wire)-1, MSG_WAITALL) > 0);
+        close(fd[1]);
+        VERIFY(strstr(wire, "\"error\"") && strstr(wire, "engine_error") && !strstr(wire, "\"tool_calls\""));
+        VERIFY(stream ? strstr(wire, "data: [DONE]") != NULL : strstr(wire, "HTTP/1.1 500") != NULL);
+        stream_gen_state_cleanup(&st);
+    }
+    st = base;
+    VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st));
+    VERIFY(!classify_termination(&st, &eos, 0, 0).finish);
+    VERIFY(!on_server_token(2, 2, &st) && st.n_pending == 1 && !st.n_tools);
+    finish_chat_tools(&st, &cut);
+    VERIFY(!st.n_tools && !strcmp(classify_termination(&st, &cut, 0, 0).finish, "length"));
+    finish_chat_tools(&st, &eos);
+    VERIFY(st.n_tools == 1 && !strcmp(st.tools[0].arguments_json, "{\"command\":\"123\"}"));
+    VERIFY(!strcmp(classify_termination(&st, &eos, 0, 0).finish, "tool_calls"));
+    stream_gen_state_cleanup(&st);
+    st = base;
+    strcpy(st.stops[0], "HALT"); st.stop_lens[0] = 4; st.n_stops = 1;
+    const char *stop = "<tool_calls><function=bash><parameter=command>abc</parameter></function>HALT";
+    VERIFY(on_server_content(&st, stop, strlen(stop)) && st.hit_stop_seq);
+    finish_chat_tools(&st, &cb);
+    VERIFY(!st.n_tools && !strcmp(classify_termination(&st, &cb, 0, 0).cause, "stop_sequence"));
+    stream_gen_state_cleanup(&st);
+    st = base;
+    VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st) && !on_server_token(2, 2, &st));
+    const char *mixed = "<tool_calls><function=bash><parameter=command>abc</parameter></function></tool_calls>";
+    VERIFY(!on_server_content(&st, mixed, strlen(mixed)) && !st.n_tools);
+    finish_chat_tools(&st, &eos);
+    VERIFY(st.invalid_tool && !st.n_tools);
+    stream_gen_state_cleanup(&st);
+    for (int thinking = 0; thinking <= 1; thinking++) {
+        st = base;
+        strcpy(st.stops[0], "123"); st.stop_lens[0] = 3; st.n_stops = 1;
+        if (thinking) st.in_think = 1;
+        else VERIFY(!on_server_token(1, 0, &st));
+        VERIFY(on_server_token(0, 1, &st) && st.hit_stop_seq);
+        finish_chat_tools(&st, &cb);
+        VERIFY(!st.n_tools && !strcmp(classify_termination(&st, &cb, 0, 0).finish, "length"));
+        stream_gen_state_cleanup(&st);
+    }
+    jval_free(tools);
+
+    const char *results[] = {"{\"content\":\"out\\n<harness>\\n[error] Command exited with code 2\\n</harness>\"}",
+        "{\"content\":\"out\\n\\nCommand exited with code 2\"}", "{\"content\":\"Command timed out after 3s\"}",
+        "{\"isError\":true}", "{\"content\":\"Command exited with code 0\"}", "{\"content\":\"ordinary output\"}"};
+    for (size_t i = 0; i < sizeof(results)/sizeof(*results); i++) {
+        jval *msg = json_parse(results[i], strlen(results[i]));
+        VERIFY(msg && failed_tool_result(msg) == (i < 4));
+        jval_free(msg);
+    }
+    /* Drive the actual chat history split with a one-symbol BPE vocabulary:
+     * token identity is irrelevant, only routing to the penalty window matters. */
+    int only_id = 0;
+    char *symbol = "x";
+    uint16_t one = 1;
+    qwen_tokenizer tiny = {.count = 1, .capacity = 1, .table = &only_id,
+                           .bytes = &symbol, .lengths = &one};
+    for (int i = 0; i < 256; i++) tiny.byte_to_cp[i] = 'x';
+    for (int failed = 0; failed <= 1; failed++) {
+        char body[512];
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"status\"},"
+                 "{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},"
+                 "{\"role\":\"tool\",\"content\":\"out%s\"}]}",
+                 failed ? "\\n<harness>\\n[error] Command exited with code 2\\n</harness>" : "");
+        jval *req = json_parse(body, strlen(body));
+        tok_vec prompt = {0}, prior = {0}, same = {0};
+        int thinking = 0;
+        VERIFY(req && !encode_chat_prompt(NULL, &tiny, &sp, NULL, req, "low", &prompt,
+                                         &prior, &same, &thinking, NULL, NULL, NULL, NULL, NULL));
+        VERIFY(thinking && (failed ? (prior.len && !same.len) : (same.len && !prior.len)));
+        free(prompt.ids); free(prior.ids); free(same.ids);
+        jval_free(req);
+    }
+    const char *options[] = {"", ",\"tools\":[{}],\"tool_call_end_token_ids\":[]", ",\"stop\":\"END\"",
+        ",\"reasoning_format\":\"none\"", ",\"end_think_on_eos\":false", ",\"response_format\":{}"};
+    qwen4_generate_params gp = {.starts_in_think = 1, .temperature = 0.6f, .thinking_budget = -1};
+    for (size_t i = 0; i < sizeof(options)/sizeof(*options); i++) {
+        char req[200];
+        snprintf(req, sizeof(req), "{\"messages\":[{\"role\":\"user\"}]%s}", options[i]);
+        jval *obj = json_parse(req, strlen(req));
+        VERIFY(obj && allow_initial_think_exit(obj, &gp) == (i == 0));
+        jval_free(obj);
+    }
+    puts("PASS: native tool validation, termination, SSE/JSON errors, failed retries and reasoning gates");
+#undef VERIFY
+    return 0;
+}
+
 static int run_tool_xml_self_tests(void) {
+    if (test_termination()) return 1;
     const char *tools_json =
         "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":"
         "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},"
@@ -4356,6 +4635,8 @@ static int run_tool_xml_self_tests(void) {
         size_t step = n - i < 3 ? n - i : 3;
         stopped = on_server_content(&st, sample1 + i, step);
     }
+    if (st.n_tools) return 1;
+    finish_chat_tools(&st, &(qwen4_generate_result){.stopped_eos = 1});
     close(sv[0]);
     char wire[8192];
     size_t wlen = 0;
@@ -4367,7 +4648,7 @@ static int run_tool_xml_self_tests(void) {
     }
     close(sv[1]);
     wire[wlen] = '\0';
-    int ok1 = stopped == 1 && st.n_tools == 2 &&
+    int ok1 = !stopped && st.n_tools == 2 &&
               st.content_buf.data != NULL &&
               strstr(st.content_buf.data, "<br>") != NULL &&
               strstr(st.content_buf.data, "<tool_calls>") == NULL &&

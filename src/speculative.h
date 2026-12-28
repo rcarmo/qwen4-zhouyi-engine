@@ -184,6 +184,8 @@ typedef struct {
     int      think_start_id;    /* <think> token ID (248068) or -1 */
     int      think_end_id;      /* </think> token ID (248069) or -1 */
     int      starts_in_think;   /* 1 when prompt ends inside an open <think> block */
+    int      end_think_on_eos;  /* opt-in: one EOS -> </think>; caller must exclude tools, stops,
+                                 * prior visible output/tool calls and inline reasoning */
     const int *prior_assistant_tokens;   /* optional rolling tail of prior assistant body/tool tokens */
     size_t     n_prior_assistant_tokens; /* >0 enables cross-turn assistant/tool-call DRY & n-gram guard */
     const int *same_turn_tokens;         /* assistant prose + succeeded tool calls already emitted in THIS user turn */
@@ -207,6 +209,7 @@ typedef struct {
     size_t   evaluated_prompt_tokens;
     int      generated_tokens;
     int      stopped_eos;
+    int      reasoning_eos_redirected; /* initial EOS replaced by </think> once */
     int      stopped_loop;
     int      loop_redirects;
     int      stopped_callback;
