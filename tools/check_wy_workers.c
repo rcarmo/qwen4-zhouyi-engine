@@ -3,7 +3,9 @@
  * Link CPU-only layers, quant, quant_generic, CPU SIMD and gguf; compile with
  * -ffunction-sections and link with --gc-sections (no trace.o; this file
  * supplies the trace sink) and wraps for matmul_bf16_f32 and matmul_any_f32.
- * Run builds with QWEN4_TRACE_WY_WORKERS=0 and =1. */
+ * Run builds with QWEN4_TRACE_WY_WORKERS=0 and =1. For the crossover,
+ * use a private build with QWEN4_WY_CROSSOVER=1 and
+ * QWEN4_WY_CROSSOVER_TEST=1 (mock x86 probe) or =2 (generic stub). */
 #define _POSIX_C_SOURCE 200809L
 #include "layers.h"
 #include "quant.h"
@@ -18,10 +20,60 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+#include "wy_crossover.h"
+#if QWEN4_WY_CROSSOVER_TEST == 1
+#include "cpu/x86_64/wy_crossover_probe.h"
+#endif
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "WY fixture:%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 static int sink_open = 1, fail_output, decay_case;
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+static struct {
+    unsigned workers;
+    int events, nth, hot, p, e, applied, valid, hot_p;
+    int kh[WY_XOVER_TEAM], pre_cpu[WY_XOVER_TEAM], post_cpu[WY_XOVER_TEAM];
+    int pre_ok[WY_XOVER_TEAM], post_ok[WY_XOVER_TEAM];
+    int visit[QWEN4_SSM_K_HEADS], owner[QWEN4_SSM_K_HEADS];
+} cross_capture;
+
+void qwen4_test_wy_xover_pair(int kh, int tid) {
+    CHECK(kh >= 0 && kh < QWEN4_SSM_K_HEADS);
+    CHECK(__atomic_fetch_add(&cross_capture.visit[kh], 1, __ATOMIC_RELAXED) == 0);
+    cross_capture.owner[kh] = tid;
+}
+
+#if QWEN4_WY_CROSSOVER_TEST == 1
+static const int cross_cpu[] = {11, 6, 0, 9, 13, 8, 2, 12, 10, 4, 14, 15};
+enum { CROSS_OK, CROSS_AFFINITY, CROSS_NO_CPUID, CROSS_VENDOR, CROSS_LEAF, CROSS_TYPE,
+       CROSS_UNEXPECTED_CPU, CROSS_DUPLICATE, CROSS_FP, CROSS_UNIFORM_FP, CROSS_POST };
+static int cross_case;
+
+wy_xover_probe_data qwen4_test_wy_xover_probe(int tid, int after) {
+    const int cpu = cross_cpu[tid];
+    wy_xover_probe_data d = {.singleton_cpu = cpu, .before_cpu = cpu, .after_cpu = cpu,
+                            .cpuid_allowed = 1, .intel = 1, .hybrid = 1, .max_leaf = 0x1a,
+                            .native_type = cpu < 8 ? 0x40 : 0x20, .mxcsr = 0x1f80u | (after ? 0x30u : 0)};
+    if (after && cpu == 6 && cross_case == CROSS_POST) d.after_cpu = 11;
+    if (cross_case == CROSS_UNIFORM_FP) d.mxcsr |= 1u << 15;
+    if (!after && cpu == 6) {
+        switch (cross_case) {
+        case CROSS_AFFINITY: d.singleton_cpu = -1; break;
+        case CROSS_NO_CPUID: d.cpuid_allowed = 0; break;
+        case CROSS_VENDOR: d.intel = 0; break;
+        case CROSS_LEAF: d.max_leaf = 7; break;
+        case CROSS_TYPE: d.native_type = 0; break;
+        case CROSS_UNEXPECTED_CPU: d.singleton_cpu = d.before_cpu = d.after_cpu = 1; break;
+        case CROSS_DUPLICATE: d.singleton_cpu = d.before_cpu = d.after_cpu = 0; break;
+        case CROSS_FP: d.mxcsr ^= 1u << 13; break;
+        }
+    }
+    return d;
+}
+#endif
+#endif
 static struct {
     unsigned seen;
     uint32_t v_timing, v_counts;
@@ -56,6 +108,31 @@ void qwen4_trace_event(const char *event, double stamp, const char *fields, ...)
         CHECK(sscanf(line, "\"total_ms\":%lf,\"nth\":%d,\"pairs\":%d", &capture.total, &capture.nth, &pairs) == 3);
         CHECK(pairs == QWEN4_SSM_K_HEADS && capture.nth > 0 && capture.total >= 0);
         capture.stamp = stamp;
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+    } else if (!strcmp(event, "wy_crossover")) {
+        char mode;
+        CHECK(cross_capture.events++ == 0);
+        CHECK(sscanf(line, "\"mode\":\"hot-%c\",\"nth\":%d,\"hot_kh\":%d,\"p_tid\":%d,\"e_tid\":%d,\"applied\":%d,\"valid\":%d",
+                     &mode, &cross_capture.nth, &cross_capture.hot, &cross_capture.p, &cross_capture.e,
+                     &cross_capture.applied, &cross_capture.valid) == 7);
+        CHECK(mode == 'p' || mode == 'e');
+        cross_capture.hot_p = mode == 'p';
+    } else if (!strcmp(event, "wy_crossover_worker")) {
+        int tid, kh, cpu, kind, ok, post_cpu, post_kind, post_ok;
+        unsigned fp, post_fp;
+        CHECK(sscanf(line, "\"tid\":%d,\"reserved_kh\":%d,\"pre_cpu\":%d,\"pre_kind\":%d,\"pre_fp\":%u,\"pre_ok\":%d,"
+                     "\"post_cpu\":%d,\"post_kind\":%d,\"post_fp\":%u,\"post_ok\":%d",
+                     &tid, &kh, &cpu, &kind, &fp, &ok, &post_cpu, &post_kind, &post_fp, &post_ok) == 10);
+        CHECK(tid >= 0 && tid < WY_XOVER_TEAM && !(cross_capture.workers & (1u << tid)));
+        cross_capture.workers |= 1u << tid;
+        cross_capture.kh[tid] = kh;
+        cross_capture.pre_cpu[tid] = cpu;
+        cross_capture.post_cpu[tid] = post_cpu;
+        cross_capture.pre_ok[tid] = ok;
+        cross_capture.post_ok[tid] = post_ok;
+        if (kh >= 0) CHECK(ok && (cpu == 6 || cpu == 8) && fp == 0x1f80 && post_fp == fp);
+        else CHECK(post_cpu == -1 && post_ok == 0);
+#endif
     } else if (!strcmp(event, "wy_head")) {
         int kh, tid;
         double ready, start, finish;
@@ -132,24 +209,30 @@ int __wrap_matmul_any_f32(const float *a, const void *b, uint32_t type, float *c
 
 enum { ROWS = 129, SNAPS = 3 };
 static const size_t slab_bytes = (size_t)QWEN4_SSM_DELTA_FLOATS * sizeof(float);
-static const size_t out_bytes = ROWS * (size_t)QWEN4_N_EMBD * sizeof(float);
 
 typedef struct {
     qwen4_recurrent_state *state;
     qwen4_ssm_snapshot *snap;
     float *out;
+    int rows;
 } result;
 
 static result run(ssm_ctx *ctx, const float *input, int rows, int prefill, const char *env, int expect_trace) {
-    const int indices[SNAPS] = {31, 127, 128}; /* interior, tile boundary, final CoW */
-    result r = {qwen4_recurrent_state_create(), calloc(SNAPS, sizeof(*r.snap)), malloc(out_bytes)};
+    const int default_indices[SNAPS] = {31, 127, 128}; /* interior, tile boundary, final CoW */
+    const int cross_indices[SNAPS] = {255, 447, 511}; /* X17 full-tile checkpoints */
+    const int *indices = rows == 512 ? cross_indices : default_indices;
+    result r = {qwen4_recurrent_state_create(), calloc(SNAPS, sizeof(*r.snap)),
+                malloc((size_t)rows * QWEN4_N_EMBD * sizeof(float)), rows};
     CHECK(r.state && r.snap && r.out);
     qwen4_ssm_snapshot *snaps[SNAPS];
     for (int s = 0; s < SNAPS; s++) snaps[s] = r.snap + s;
     CHECK((env ? setenv("QWEN4_TRACE_WY_WORKERS", env, 1) : unsetenv("QWEN4_TRACE_WY_WORKERS")) == 0);
     memset(&capture, 0, sizeof(capture));
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+    memset(&cross_capture, 0, sizeof(cross_capture));
+#endif
     capture.block = ctx->block_idx;
-    int n = rows == ROWS ? SNAPS : 0;
+    int n = (rows == ROWS || rows == 512) ? SNAPS : 0;
     int rc = prefill ? ssm_run_prefill_multi_ex(ctx, input, r.out, r.state, rows, n, indices, snaps)
                      : ssm_run_multi_ex(ctx, input, r.out, r.state, rows, n, indices, snaps);
     CHECK(rc == (fail_output ? -1 : 0));
@@ -173,6 +256,8 @@ static void release(result r) {
 }
 
 static void same(result a, result b) {
+    CHECK(a.rows == b.rows);
+    const size_t out_bytes = (size_t)a.rows * QWEN4_N_EMBD * sizeof(float);
     CHECK(!memcmp(a.out, b.out, out_bytes));
     CHECK(!memcmp(a.state->conv_history, b.state->conv_history, sizeof(a.state->conv_history)));
     CHECK(!memcmp(a.state->slabs[a.state->active_slab], b.state->slabs[b.state->active_slab], slab_bytes));
@@ -189,15 +274,114 @@ static void same(result a, result b) {
     CHECK(max_abs > 0.01f);
 }
 
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+static void check_cross(int nth, int hot, int applied, int valid, int hot_p) {
+    CHECK(cross_capture.events == 1 && cross_capture.nth == nth && cross_capture.hot == hot);
+    CHECK(cross_capture.applied == applied && cross_capture.valid == valid && cross_capture.hot_p == hot_p);
+    CHECK(cross_capture.workers == (nth == WY_XOVER_TEAM ? (1u << WY_XOVER_TEAM) - 1 : 0));
+    for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) CHECK(cross_capture.visit[kh] == 1);
+    if (!applied) {
+        CHECK(cross_capture.p == -1 && cross_capture.e == -1);
+        for (int i = 0; i < nth; i++) CHECK(cross_capture.workers == 0 || cross_capture.kh[i] == -1);
+        return;
+    }
+    const int p = cross_capture.p, e = cross_capture.e;
+    CHECK(p == 1 && e == 5); /* Deliberately shuffled, not P-first. */
+    CHECK(cross_capture.pre_cpu[p] == 6 && cross_capture.pre_cpu[e] == 8);
+    CHECK(cross_capture.post_cpu[p] == 6 && cross_capture.post_cpu[e] == 8);
+    CHECK(cross_capture.post_ok[p] == valid && cross_capture.post_ok[e]);
+    CHECK(cross_capture.kh[p] == (hot_p ? hot : 0) && cross_capture.kh[e] == (hot_p ? 0 : hot));
+    CHECK(cross_capture.owner[hot] == (hot_p ? p : e) && cross_capture.owner[0] == (hot_p ? e : p));
+    for (int i = 0; i < nth; i++) if (i != p && i != e) CHECK(cross_capture.kh[i] == -1);
+}
+
+static void check_no_cross(void) {
+    CHECK(cross_capture.events == 0 && cross_capture.workers == 0);
+    for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) CHECK(cross_capture.visit[kh] == 0);
+}
+
+static void crossover_fixture(ssm_ctx *ctx, int trace) {
+    static float input[512 * QWEN4_N_EMBD];
+    for (int t = 0; t < 512; t++) input[t * QWEN4_N_EMBD] = (float)(t % 9 - 4) * 0.015625f;
+    CHECK(unsetenv("QWEN4_TRACE_WY_DETAIL") == 0);
+#ifdef _OPENMP
+    omp_set_dynamic(0);
+    omp_set_num_threads(WY_XOVER_TEAM);
+#endif
+    const char *heads = trace ? "1" : NULL;
+    for (int block = 4; block <= 34; block += 30) {
+        ctx->block_idx = block;
+        int hot = block == 4 ? 9 : 4;
+        CHECK(unsetenv("QWEN4_WY_CROSSOVER") == 0);
+        result off = run(ctx, input, 512, 1, heads, trace);
+        check_no_cross();
+        for (int mode = 0; mode < 2; mode++) {
+            CHECK(setenv("QWEN4_WY_CROSSOVER", mode ? "hot-p" : "hot-e", 1) == 0);
+            result r = run(ctx, input, 512, 1, heads, trace);
+#if QWEN4_WY_CROSSOVER_TEST == 1
+            check_cross(WY_XOVER_TEAM, hot, 1, 1, mode);
+#else
+            check_cross(WY_XOVER_TEAM, hot, 0, 0, mode); /* generic provider stub */
+#endif
+            same(off, r);
+            release(r);
+        }
+#if QWEN4_WY_CROSSOVER_TEST == 1
+        if (block == 4) {
+            for (cross_case = CROSS_AFFINITY; cross_case <= CROSS_POST; cross_case++) {
+                result r = run(ctx, input, 512, 1, heads, trace);
+                check_cross(WY_XOVER_TEAM, hot, cross_case == CROSS_POST, 0, 1);
+                same(off, r);
+                release(r);
+            }
+            cross_case = CROSS_OK;
+#ifdef _OPENMP
+            omp_set_num_threads(4);
+            result wrong_team = run(ctx, input, 512, 1, heads, trace);
+            check_cross(4, hot, 0, 0, 1);
+            same(off, wrong_team);
+            release(wrong_team);
+            omp_set_num_threads(WY_XOVER_TEAM);
+#endif
+        }
+#endif
+        release(off);
+    }
+    release(run(ctx, input, ROWS, 1, heads, trace));
+    check_no_cross();
+    release(run(ctx, input, 512, 0, heads, 0));
+    check_no_cross();
+    ctx->block_idx = 2;
+    release(run(ctx, input, 512, 1, heads, trace));
+    check_no_cross();
+    ctx->block_idx = 4;
+    sink_open = 0;
+    release(run(ctx, input, 512, 1, heads, 0));
+    check_no_cross();
+    sink_open = 1;
+    fail_output = 1;
+    release(run(ctx, input, 512, 1, heads, 0));
+    CHECK(cross_capture.events == 0 && cross_capture.workers == 0);
+    for (int kh = 0; kh < QWEN4_SSM_K_HEADS; kh++) CHECK(cross_capture.visit[kh] == 1);
+    fail_output = 0;
+    puts("PASS: WY crossover exact state/snapshots, once-only owners, verified-plan fallbacks");
+}
+#endif
+
 int main(void) {
     static float input[ROWS * QWEN4_N_EMBD], conv[4 * QWEN4_SSM_CONV_CHANNELS], a[32], dt[32], norm[128];
+    static float conv_original[4 * QWEN4_SSM_CONV_CHANNELS];
     static const uint16_t dummy = 0;
     for (int t = 0; t < ROWS; t++) input[t * QWEN4_N_EMBD] = (float)(t % 9 - 4) * 0.015625f;
-    for (size_t d = 0; d < sizeof(conv) / sizeof(*conv); d++) conv[d] = (float)(1 + d % 13) * 0.03125f;
+    for (int k = 0; k < 4; k++) for (int c = 0; c < QWEN4_SSM_CONV_CHANNELS; c++) {
+        const int d = k * QWEN4_SSM_CONV_CHANNELS + c;
+        conv_original[c * 4 + k] = conv[d] = (float)(1 + d % 13) * 0.03125f;
+    }
     for (int d = 0; d < 32; d++) a[d] = -0.5f - (float)d * 0.015625f;
     for (int d = 0; d < 128; d++) norm[d] = 1.0f;
     ssm_ctx ctx = {.qkv_gate_weight = &dummy, .beta_alpha_weight = &dummy, .out_weight = &dummy,
-                   .ssm_a = a, .dt_bias = dt, .norm_weight = norm, .owned_conv_t = conv, .rms_eps = 1e-5f};
+                   .ssm_a = a, .dt_bias = dt, .norm_weight = norm, .conv1d_weight = conv_original,
+                   .owned_conv_t = conv, .rms_eps = 1e-5f};
     CHECK(unsetenv("QWEN4_PROFILE_GDN") == 0 && unsetenv("QWEN4_DISABLE_WY_GDN") == 0);
     CHECK(setenv("QWEN4_COMPACT_HC", "1", 1) == 0);
     (void)qwen4_refresh_compact_hc();
@@ -299,5 +483,8 @@ int main(void) {
     release(run(&ctx, input, ROWS, 1, NULL, 0));
     CHECK(capture.v_timing == 0 && capture.v_counts == 0);
     puts("PASS: WY trace scope, per-V-head timing/counts, bitwise synthetic output and CoW state");
+#if defined(QWEN4_WY_CROSSOVER_TEST) && QWEN4_WY_CROSSOVER_TEST
+    crossover_fixture(&ctx, compiled);
+#endif
     return 0;
 }
