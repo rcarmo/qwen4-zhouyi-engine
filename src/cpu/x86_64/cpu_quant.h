@@ -1,6 +1,10 @@
 /* Private x86_64 implementation; included by the shared module. */
 #pragma once
 
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+#include "trace.h"
+#endif
+
 static int g_q8_pack_busy = 0;
 static size_t g_q8_pack_cap = 0;
 static qwen4_q8_pack8_blk *g_q8_pack_buf = NULL;
@@ -40,10 +44,50 @@ static void q8_release_pack8_ws(qwen4_q8_pack8_blk *p, int claimed) {
         free(p);
 }
 
+/* Only this provider has a cooperative packed-Q8 partition. The scope is a
+ * call argument, never shared or inherited by another matmul on the caller. */
+#define CPU_Q8_COOP_ROWS 1
+static inline int q8_coop_eligible(size_t M, size_t N, size_t K, size_t full_m) {
+    return full_m >= 512u && M >= 8u && M < full_m && K == 2048u && (N == 12288u || N == 8192u);
+}
+
+static uint32_t q8_coop_weight(const char *s) {
+    if (!s || s[0] < '1' || s[0] > '8' || s[1] < '0' || s[1] > '9' ||
+        s[2] < '0' || s[2] > '9' || s[3]) return 0;
+    unsigned w = 100u * (s[0] - '0') + 10u * (s[1] - '0') + (s[2] - '0');
+    return w <= 800u ? w : 0;
+}
+
+static uint32_t q8_coop_cum[QWEN4_MAX_OMP_SLOTS + 1];
+static void q8_coop_init(void) {
+    uint32_t w = q8_coop_weight(getenv("QWEN4_XE_Q8_PE_WEIGHT"));
+    if (!w) return;
+    pthread_once(&g_omp_w_once, init_omp_weights);
+    if (!g_omp_hetero || g_omp_n_cpus < 2 || g_omp_n_cpus > QWEN4_MAX_OMP_SLOTS) return;
+    for (int i = 0; i < g_omp_n_cpus; i++)
+        q8_coop_cum[i + 1] = q8_coop_cum[i] + (g_omp_is_perf[i] ? w : 100u);
+}
+
+static const uint32_t *q8_coop_weights(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, q8_coop_init);
+    return q8_coop_cum[1] ? q8_coop_cum : NULL;
+}
+
+static inline void q8_coop_range(const uint32_t *cum, size_t total, int tid, int nth,
+                                 size_t *beg, size_t *end) {
+    if (!cum || nth <= 1 || nth != g_omp_n_cpus || nth > QWEN4_MAX_OMP_SLOTS || tid < 0 || tid >= nth) {
+        qwen4_omp_range(total, tid, nth, beg, end);
+        return;
+    }
+    /* At most 3072 quads, each partition boundary rounded down identically. */
+    *beg = (size_t)((uint64_t)total * cum[tid] / cum[nth]);
+    *end = (size_t)((uint64_t)total * cum[tid + 1] / cum[nth]);
+}
+
 static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t ldc,
-                              size_t nb, size_t row_bytes, size_t K, size_t *done) {
+                              size_t nb, size_t row_bytes, size_t K, size_t *done, size_t full_m) {
     size_t tail = 0;
-    (void)K;
     const qwen4_x86_kernels *xk = qwen4_x86_get_kernels();
     if (M >= 8u && nb <= 256u && N >= 4u && xk->q8_pack8 && xk->q8_pack8x8 && xk->q8_pack8x4 && xk->q8_mx4 &&
         xk->q8_prep) {
@@ -55,6 +99,7 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
         int claimed_pk = 0;
         qwen4_q8_pack8_blk *ap = q8_acquire_pack8_ws(max_m8 * nb, &claimed_pk);
         if (ap) {
+            const uint32_t *cum = q8_coop_eligible(M, N, K, full_m) ? q8_coop_weights() : NULL;
             float ad_tail[8 * 256];
             int32_t as_tail[8 * 256];
             for (size_t m0 = 0; m0 < M; m0 += bm_step) {
@@ -62,12 +107,26 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
                 const size_t n_m8 = m_len / 8u;
                 const size_t m8 = n_m8 * 8u;
                 const size_t m_rem = m_len - m8;
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                /* Only the primary projection has the dispatch's full output stride. */
+                qwen4_q8_chunk *chunk = NULL;
+                if (K == 2048u && ldc == qwen4_trace_q8_ldc) {
+                    int capacity = 1;
+#ifdef _OPENMP
+                    capacity = omp_get_max_threads();
+#endif
+                    chunk = qwen4_trace_q8_chunk(m0, m_len, N, capacity);
+                }
+#endif
                 if (n_m8 > 0) {
                     xk->q8_pack8(aq + m0 * row_bytes, row_bytes, m8, nb, ap);
                 }
                 if (m_rem > 0) {
                     xk->q8_prep(aq + (m0 + m8) * row_bytes, row_bytes, m_rem, nb, ad_tail, as_tail);
                 }
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                if (chunk) chunk->gemm = qwen4_trace_now_ms();
+#endif
 #ifdef _OPENMP
 #pragma omp parallel if (QUANT_CAN_OMP(N, K))
 #endif
@@ -78,13 +137,25 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
 #else
                     int tid = 0, nth = 1;
 #endif
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                    qwen4_q8_worker *w = chunk && tid < chunk->capacity ? &chunk->workers[tid] : NULL;
+                    if (w) {
+                        if (tid == 0) chunk->nth = nth;
+                        w->cpu_start = qwen4_trace_cpu_id();
+                        w->start = qwen4_trace_now_ms();
+                        w->tiles8 = w->tail_quads = 0;
+                    }
+#endif
                     if (n_m8 > 0 && octs > 0) {
                         size_t o_beg = 0, o_end = octs;
-                        qwen4_omp_range(octs, tid, nth, &o_beg, &o_end);
+                        q8_coop_range(cum, octs, tid, nth, &o_beg, &o_end);
                         for (size_t o = o_beg; o < o_end; o++) {
                             const size_t nn = 8u * o;
                             xk->q8_pack8x8(ap, n_m8, B_q8 + nn * row_bytes, nb, &C[m0 * ldc + nn], ldc);
                         }
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                        if (w) w->tiles8 = o_end - o_beg;
+#endif
                         if (has_q4 && tid == 0) {
                             const size_t nn = octs * 8u;
                             xk->q8_pack8x4(ap, n_m8, B_q8 + nn * row_bytes, nb, &C[m0 * ldc + nn], ldc);
@@ -94,7 +165,7 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
                     }
                     if (m_rem > 0) {
                         size_t q_beg = 0, q_end = quads;
-                        qwen4_omp_range(quads, tid, nth, &q_beg, &q_end);
+                        q8_coop_range(cum, quads, tid, nth, &q_beg, &q_end);
                         for (size_t q = q_beg; q < q_end; q++) {
                             const size_t nn = 4u * q;
                             const uint8_t *b0 = B_q8 + (nn + 0u) * row_bytes;
@@ -117,8 +188,21 @@ static inline int cpu_q8_cols(const uint8_t *aq, const uint8_t *B_q8, float *C, 
                                            r > 2u ? &C[(m0 + m8 + tm + 2u) * ldc + nn] : NULL, NULL);
                             }
                         }
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                        if (w) w->tail_quads = q_end - q_beg;
+#endif
                     }
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                    if (w) {
+                        w->finish = qwen4_trace_now_ms();
+                        w->cpu_finish = qwen4_trace_cpu_id();
+                        w->tiles4 = n_m8 && has_q4 && tid == 0;
+                    }
+#endif
                 }
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+                if (chunk) chunk->end = qwen4_trace_now_ms();
+#endif
             }
             q8_release_pack8_ws(ap, claimed_pk);
             tail = quads * 4u;

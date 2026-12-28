@@ -18,6 +18,38 @@ void qwen4_trace_event(const char *event, double start, const char *fields, ...)
 #endif
     ;
 
+/* Diagnostic builds only: wrap the synchronous dispatch after trace_shape.
+ * Workers fill disjoint slots. Only the caller emits, after provider unlock. */
+#if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
+typedef struct {
+    _Alignas(64) double start;
+    double finish;
+    int cpu_start, cpu_finish;
+    size_t tiles8, tiles4, tail_quads;
+} qwen4_q8_worker;
+typedef struct qwen4_q8_chunk {
+    struct qwen4_q8_chunk *next;
+    size_t m0, rows, cols;
+    double pack, gemm, end;
+    int nth, capacity;
+    qwen4_q8_worker workers[];
+} qwen4_q8_chunk;
+_Static_assert(_Alignof(qwen4_q8_worker) == 64 && sizeof(qwen4_q8_worker) == 64,
+               "each worker must own a complete cache line");
+_Static_assert(_Alignof(qwen4_q8_chunk) == 64 && sizeof(qwen4_q8_chunk) % 64 == 0 &&
+               offsetof(qwen4_q8_chunk, workers) % 64 == 0, "misaligned worker array");
+int qwen4_trace_q8_workers_enabled(void);
+void qwen4_trace_q8_begin(void);
+void qwen4_trace_q8_end(void);
+int qwen4_trace_cpu_id(void);
+extern _Thread_local size_t qwen4_trace_q8_ldc;
+qwen4_q8_chunk *qwen4_trace_q8_chunk(size_t m0, size_t rows, size_t cols, int capacity);
+#else
+static inline int qwen4_trace_q8_workers_enabled(void) { return 0; }
+static inline void qwen4_trace_q8_begin(void) {}
+static inline void qwen4_trace_q8_end(void) {}
+#endif
+
 static inline void qwen4_trace_set_pass(size_t rows) {
     qwen4_trace = (qwen4_trace_context){.pass_rows = rows, .block = -1,
                                         .phase = rows ? "pass" : "other"};

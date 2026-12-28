@@ -81,6 +81,10 @@ int     iq4_nl_dequant_row(const uint8_t *src, float *dst, size_t num_elements);
 int matmul_f32(const float *A, const float *B, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant(const uint8_t *A_q8, const uint8_t *B_q8, float *C, size_t M, size_t N, size_t K);
 int matmul_q8_0_prequant_cpu(const uint8_t *A, const uint8_t *B, float *C, size_t M, size_t N, size_t K);
+/* Primary cooperative row suffix only. M is CPU-owned; full_m is the
+ * pre-split prompt length. Other providers use the ordinary CPU partition. */
+int matmul_q8_0_prequant_coop_cpu(const uint8_t *A, const uint8_t *B, float *C,
+                                 size_t M, size_t N, size_t K, size_t full_m);
 int matmul_q8_0_prequant_cols_cpu(const uint8_t *A_q8, const uint8_t *B_q8, float *C,
                                   size_t M, size_t N, size_t ldc, size_t K);
 int matmul_multi_q8_0_prequant_cpu(const uint8_t *A_q8, size_t n_mats,

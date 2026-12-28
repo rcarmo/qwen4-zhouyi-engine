@@ -74,6 +74,10 @@ struct qwen4_xe_ctx {
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipeline_layout;
     VkPipeline pipeline, q8_batch_pipeline[5], moe_pipeline[4];
+#ifdef VK_BATCH_PHASE2_TILED_SHADER
+    VkPipeline q8_phase2_tiled;
+    int phase2_tiling_disabled;
+#endif
     VkPipeline mixers[VK_MIX_COUNT];
     int subgroup_shuffle;
     VkDescriptorPool descriptor_pool;
@@ -107,8 +111,28 @@ static pthread_mutex_t g_xe_lock = PTHREAD_MUTEX_INITIALIZER;
 static xe_mapping *g_mappings;
 static qwen4_xe_ctx *g_xe;
 static int g_xe_enabled, g_xe_init_attempted;
+static pthread_once_t g_balance_once = PTHREAD_ONCE_INIT;
+static int g_balance_enabled;
+static _Thread_local qwen4_xe_coop_timing g_last_coop = { .device_ms = -1.0, .rc = 1 };
+
+static void xe_balance_init(void) {
+    const char *s = getenv("QWEN4_XE_BALANCE");
+    g_balance_enabled = (s && strcmp(s, "1") == 0);
+}
+
+int qwen4_xe_balance_enabled(void) {
+    pthread_once(&g_balance_once, xe_balance_init);
+    return g_balance_enabled;
+}
+
+int qwen4_xe_last_coop_timing(qwen4_xe_coop_timing *out) {
+    if (!out) return -1;
+    *out = g_last_coop;
+    return g_last_coop.rc == 0 ? 0 : -1;
+}
 static size_t g_attempts, g_successes, g_shape_skips, g_map_skips, g_unavailable, g_failures, g_quarantined;
 static size_t g_q8b_attempts, g_q8b_successes, g_q8b_arena_hits, g_q8b_map_skips, g_q8b_failures;
+static size_t g_q8b_tiled_successes;
 static size_t g_moe_attempts, g_moe_successes, g_moe_arena_hits, g_moe_map_skips, g_moe_failures;
 
 static size_t g_hits, g_imports, g_evictions, g_peak_cache;
@@ -576,6 +600,9 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
         xe_release_import(ctx, &ctx->moe_scratch);
         for (unsigned p = 0; p < 4; ++p) if (ctx->moe_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->moe_pipeline[p], NULL);
         for (unsigned p = 0; p < 5; ++p) if (ctx->q8_batch_pipeline[p]) vkDestroyPipeline(ctx->device, ctx->q8_batch_pipeline[p], NULL);
+#ifdef VK_BATCH_PHASE2_TILED_SHADER
+        if (ctx->q8_phase2_tiled) vkDestroyPipeline(ctx->device, ctx->q8_phase2_tiled, NULL);
+#endif
         if (ctx->descriptor_pool) vkDestroyDescriptorPool(ctx->device, ctx->descriptor_pool, NULL);
         for (unsigned i = 0; i < VK_MIX_COUNT; ++i)
             if (ctx->mixers[i]) vkDestroyPipeline(ctx->device, ctx->mixers[i], NULL);
@@ -1214,16 +1241,65 @@ static __attribute__((target("avx2,fma"))) inline int xe_moe_reduce8_split_avx2(
 }
 #endif
 
+/* Shared by the serialized Q8 and MoE paths under g_xe_lock. A missing pool
+ * is a valid fallback; Vulkan can leave the output handle undefined on error. */
+static VkResult xe_timestamps_ensure(qwen4_xe_ctx *ctx) {
+    if (!ctx->timestamp_bits || ctx->timestamp_bits > 64u) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (ctx->moe_timestamps) return VK_SUCCESS;
+    VkQueryPoolCreateInfo query = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+    VkQueryPool pool = VK_NULL_HANDLE;
+    VkResult rc = vkCreateQueryPool(ctx->device, &query, NULL, &pool);
+    if (rc == VK_SUCCESS) ctx->moe_timestamps = pool;
+    else if (rc == VK_ERROR_DEVICE_LOST) ctx->quarantined = 1;
+    return rc;
+}
+
+/* Called only after a successful fence wait. Device loss still quarantines
+ * the queue but does not imply outstanding work on this completed fence. */
+static VkResult xe_timestamps_read(qwen4_xe_ctx *ctx, double *device_ms) {
+    uint64_t ticks[2];
+    *device_ms = -1.0;
+    VkResult rc = vkGetQueryPoolResults(ctx->device, ctx->moe_timestamps, 0, 2,
+                                        sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+    if (rc == VK_SUCCESS) {
+        uint64_t mask = UINT64_MAX >> (64u - ctx->timestamp_bits);
+        double ms = (double)((ticks[1] - ticks[0]) & mask) * ctx->limits.timestampPeriod / 1e6;
+        if (isfinite(ms) && ms > 0) *device_ms = ms;
+    } else if (rc == VK_ERROR_DEVICE_LOST) {
+        ctx->quarantined = 1;
+    }
+    return rc;
+}
+
+#ifdef VK_BATCH_PHASE2_TILED_SHADER
+/* Called under g_xe_lock only for K=4096. Keep the original pipeline when
+ * the setting is absent/invalid, only one tile fits, or the grid is too big.
+ * m is the Xe slab height, not necessarily the full prefill row count. */
+static uint32_t xe_phase2_tile_rows(const qwen4_xe_ctx *ctx, size_t m) {
+    if (ctx->phase2_tiling_disabled) return 0;
+    const char *s = getenv("QWEN4_XE_PHASE2_TILE_ROWS");
+    if (!s || !*s) return 0;
+    uint32_t rows = !strcmp(s, "16") ? 16u : !strcmp(s, "32") ? 32u :
+                    !strcmp(s, "64") ? 64u : !strcmp(s, "128") ? 128u : 0u;
+    if (!rows || m <= rows || 1u + (m - 1u) / rows > ctx->limits.maxComputeWorkGroupCount[1]) return 0;
+    return rows;
+}
+#endif
+
 static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
                               const uint8_t *b_q8, float *c,
                               size_t m, size_t n, size_t ldc, size_t k,
                               float *argmax_vals, int *argmax_ids,
                               int (*work)(void *), void *arg) {
     const int trace = qwen4_trace_enabled();
-    double start = 0, pack_ms = 0;
+    const int sample = trace || qwen4_xe_balance_enabled();
+    if (sample) g_last_coop = (qwen4_xe_coop_timing){ .device_ms = -1.0, .rc = 1 };
+    double start = 0, pack_ms = 0, device_ms = -1.0;
     size_t full_m = m, full_n = ldc ? ldc : n;
+    uint32_t phase2_tile_rows = 0;
     xe_submit_trace st;
-    if (trace) {
+    if (sample) {
         start = qwen4_trace_now_ms();
         st = (xe_submit_trace){0};
         if (qwen4_trace.full_m) full_m = qwen4_trace.full_m;
@@ -1233,7 +1309,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     if (!g_xe_enabled || (!a_q8 && !a_f32) || !b_q8) return 1;
     const int is_argmax = (argmax_vals != NULL && argmax_ids != NULL);
     if (!is_argmax && (!c || ldc < n)) return 1;
-    if (m < 1u || m > 4096u || n < 64u || (n & 3u) != 0 || k < 64u || (k & 63u) != 0) return 1;
+    if (m < 1u || m > 4096u || n < 64u || n > 65535u || (n & 3u) != 0 || k < 64u || (k & 63u) != 0) return 1;
     const size_t npairs = k / 64u;
     if (npairs > 4096u) return 1;
     const size_t w_row_bytes = npairs * 68u;
@@ -1261,11 +1337,10 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
                        : (uint32_t)((n + VK_BATCH_TILE_COLS - 1u) / VK_BATCH_TILE_COLS);
     const uint32_t tile_rows = ctx->batch_local_y * 4u;
     if (tile_rows && (k != 2048u || n % VK_BATCH_TILE_COLS)) goto unlock;
-    const uint32_t wg_y = tile_rows ? (uint32_t)((m + tile_rows - 1) / tile_rows)
-                                   : (q8_phase != 3u) ? 1u : (uint32_t)((m + 31u) / 32u);
+    uint32_t wg_y = tile_rows ? (uint32_t)((m + tile_rows - 1) / tile_rows)
+                              : (q8_phase != 3u) ? 1u : (uint32_t)((m + 31u) / 32u);
     if (wg_x > ctx->limits.maxComputeWorkGroupCount[0] ||
         wg_y > ctx->limits.maxComputeWorkGroupCount[1] ||
-        n > 65535u || npairs > 65535u ||
         w_bytes > ctx->limits.maxStorageBufferRange ||
         a_bytes > ctx->limits.maxStorageBufferRange ||
         c_bytes > ctx->limits.maxStorageBufferRange) goto unlock;
@@ -1283,14 +1358,37 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     g_q8b_attempts++;
     if (in_arena) g_q8b_arena_hits++;
 
-    const uint32_t pipe_idx = q8_phase - 1u;
-    if (!ctx->q8_batch_pipeline[pipe_idx]) {
-        VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(q8_phase) };
-        VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
-                                      .dataSize = sizeof(q8_phase), .pData = &q8_phase };
-        if (tile_rows) spec.pData = &ctx->batch_local_y;
-        status = xe_pipeline(ctx, VK_BATCH_SHADER, sizeof(VK_BATCH_SHADER),
-                             &ctx->q8_batch_pipeline[pipe_idx], &spec);
+    const int device_ts = sample && xe_timestamps_ensure(ctx) == VK_SUCCESS;
+    if (ctx->quarantined) { status = VK_ERROR_DEVICE_LOST; goto done; }
+    VkPipeline *pipeline = &ctx->q8_batch_pipeline[q8_phase - 1u];
+    VkSpecializationMapEntry entry = { .constantID = 0, .offset = 0, .size = sizeof(q8_phase) };
+    VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
+                                  .dataSize = sizeof(q8_phase), .pData = &q8_phase };
+    if (tile_rows) spec.pData = &ctx->batch_local_y;
+#ifdef VK_BATCH_PHASE2_TILED_SHADER
+    if (q8_phase == 2u) {
+        uint32_t rows = xe_phase2_tile_rows(ctx, m);
+        if (rows && !ctx->q8_phase2_tiled) {
+            VkPipeline tiled = VK_NULL_HANDLE;
+            status = xe_pipeline(ctx, VK_BATCH_PHASE2_TILED_SHADER, sizeof(VK_BATCH_PHASE2_TILED_SHADER),
+                                 &tiled, &spec);
+            if (status == VK_ERROR_DEVICE_LOST) goto done;
+            if (status == VK_SUCCESS) ctx->q8_phase2_tiled = tiled;
+            else {
+                fprintf(stderr, "xe: phase-2 tiled pipeline unavailable (%d); using original\n", status);
+                ctx->phase2_tiling_disabled = 1;
+                status = VK_SUCCESS;
+            }
+        }
+        if (rows && ctx->q8_phase2_tiled) {
+            pipeline = &ctx->q8_phase2_tiled;
+            phase2_tile_rows = rows;
+            wg_y = 1u + (uint32_t)((m - 1u) / rows);
+        }
+    }
+#endif
+    if (!*pipeline) {
+        status = xe_pipeline(ctx, VK_BATCH_SHADER, sizeof(VK_BATCH_SHADER), pipeline, &spec);
         if (status != VK_SUCCESS) goto done;
     }
 
@@ -1379,24 +1477,35 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     status = vkBeginCommandBuffer(ctx->cmd, &begin);
     if (status != VK_SUCCESS) goto done;
-    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->q8_batch_pipeline[pipe_idx]);
+    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
     vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout,
                             0, 1, &ctx->set, 0, NULL);
-    uint32_t pc[2] = { (uint32_t) m, (uint32_t) n | ((uint32_t) npairs << 16) };
+    if (device_ts) {
+        vkCmdResetQueryPool(ctx->cmd, ctx->moe_timestamps, 0, 2);
+        vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->moe_timestamps, 0);
+    }
+    /* Only the phase-2 variant uses the high half as a row tile; the
+     * original shader still gets npairs. Both fields are bounded above. */
+    const uint32_t high = phase2_tile_rows ? phase2_tile_rows : (uint32_t)npairs;
+    uint32_t pc[2] = { (uint32_t) m, (uint32_t) n | (high << 16) };
     vkCmdPushConstants(ctx->cmd, ctx->pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
     vkCmdDispatch(ctx->cmd, wg_x, wg_y, 1u);
     VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
     vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    if (device_ts)
+        vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->moe_timestamps, 1);
     status = vkEndCommandBuffer(ctx->cmd);
     if (status != VK_SUCCESS) goto done;
 
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
     int work_rc = 0;
     status = xe_submit_work(ctx, map ? &map : NULL, map ? 1u : 0u, &si, ctx->fence, work, arg,
-                            &work_rc, trace ? &st : NULL);
+                            &work_rc, sample ? &st : NULL);
     if (ctx->unresolved) goto unlock;
+    if (status == VK_SUCCESS && device_ts && xe_timestamps_read(ctx, &device_ms) == VK_ERROR_DEVICE_LOST)
+        status = VK_ERROR_DEVICE_LOST;
     if (work_rc) fprintf(stderr, "Vulkan Q8 CPU tail failed: %d\n", work_rc);
     if (status != VK_SUCCESS || work_rc != 0) goto done;
 
@@ -1447,6 +1556,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         goto done;
     }
     g_q8b_successes++;
+    if (phase2_tile_rows) g_q8b_tiled_successes++;
     rc = 0;
 
 done:
@@ -1459,15 +1569,25 @@ done:
     if (!in_arena) xe_release_import(ctx, &w_imp);
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
+    const double end = sample ? qwen4_trace_now_ms() : 0.0;
+    if (sample) {
+        g_last_coop = (qwen4_xe_coop_timing){
+            .cpu_ms = st.cpu_ms,
+            .wait_ms = st.wait_ms,
+            .device_ms = device_ms,
+            .total_ms = end - start,
+            .rc = rc,
+        };
+    }
     if (trace) {
-        const double end = qwen4_trace_now_ms();
         qwen4_trace_event("xe_dense", start,
             "\"m\":%zu,\"n\":%zu,\"ldc\":%zu,\"k\":%zu,\"full_m\":%zu,\"full_n\":%zu,"
             "\"split\":\"%s\",\"path\":\"%s\",\"rc\":%d,\"prep_ms\":%.6f,\"pack_ms\":%.6f,"
-            "\"submit_ms\":%.6f,\"cpu_ms\":%.6f,\"wait_ms\":%.6f,\"copy_ms\":%.6f,\"total_ms\":%.6f",
+            "\"submit_ms\":%.6f,\"cpu_ms\":%.6f,\"wait_ms\":%.6f,\"device_ms\":%.6f,"
+            "\"copy_ms\":%.6f,\"total_ms\":%.6f,\"phase2_tile_rows\":%u",
             m, n, ldc, k, full_m, full_n, ldc != n ? "n" : "m", is_argmax ? "argmax" : a_f32 ? "f32" : "q8",
             rc, (st.start ? st.start : end) - start - pack_ms, pack_ms, st.submit_ms, st.cpu_ms, st.wait_ms,
-            st.end ? end - st.end : 0, end - start);
+            device_ms, st.end ? end - st.end : 0, end - start, phase2_tile_rows);
     }
     return rc;
 }
@@ -1518,10 +1638,12 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
                         const size_t *slots, const float *mix,
                         const float *cpu_parts, const size_t *slot_to_p) {
     const int trace = qwen4_trace_enabled();
-    const double start = trace ? qwen4_trace_now_ms() : 0;
+    const int sample = trace || qwen4_xe_balance_enabled();
+    if (sample) g_last_coop = (qwen4_xe_coop_timing){ .device_ms = -1.0, .rc = 1 };
+    const double start = sample ? qwen4_trace_now_ms() : 0;
     double device_ms = -1;
     xe_submit_trace st;
-    if (trace) st = (xe_submit_trace){0};
+    if (sample) st = (xe_submit_trace){0};
     if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > QWEN4_XE_MOE_MAX_ROWS ||
         experts < 1 || experts > QWEN4_XE_MOE_MAX_EXPERTS || count < 1 || count > rows * 8) return 1;
     for (size_t i = 0; i < count; ++i)
@@ -1580,12 +1702,8 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         status = xe_pipeline(ctx, qwen4_xe_moe_spv, sizeof(qwen4_xe_moe_spv), &ctx->moe_pipeline[phase], &spec);
         if (status != VK_SUCCESS) goto done;
     }
-    if (ctx->timestamp_bits && !ctx->moe_timestamps) {
-        VkQueryPoolCreateInfo query = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
-        status = vkCreateQueryPool(ctx->device, &query, NULL, &ctx->moe_timestamps);
-        if (status != VK_SUCCESS) goto done;
-    }
+    const int device_ts = (timing || sample) && xe_timestamps_ensure(ctx) == VK_SUCCESS;
+    if (ctx->quarantined) { status = VK_ERROR_DEVICE_LOST; goto done; }
     /* The scratch regions share one native coherent buffer with disjoint aligned ranges. */
     size_t off[8] = {0}, scratch = 0;
     for (unsigned i = 0; i < 8; ++i) {
@@ -1628,7 +1746,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     status = vkBeginCommandBuffer(ctx->cmd, &begin);
     if (status != VK_SUCCESS) goto done;
     vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipeline_layout, 0, 1, &ctx->set, 0, NULL);
-    if (ctx->moe_timestamps) {
+    if (device_ts) {
         vkCmdResetQueryPool(ctx->cmd, ctx->moe_timestamps, 0, 2);
         vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->moe_timestamps, 0);
     }
@@ -1644,28 +1762,24 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             step == 2 ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     }
-    if (ctx->moe_timestamps)
+    if (device_ts)
         vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->moe_timestamps, 1);
     status = vkEndCommandBuffer(ctx->cmd);
     if (status != VK_SUCCESS) goto done;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
     const double t = timing ? xe_now_ms() : 0;
     int work_rc = 0;
-    status = xe_submit_work(ctx, maps, 3, &si, ctx->fence, work, arg, &work_rc, trace ? &st : NULL);
+    status = xe_submit_work(ctx, maps, 3, &si, ctx->fence, work, arg, &work_rc, sample ? &st : NULL);
     if (timing) timing->submit_ms += xe_now_ms() - t;
     /* The command can still reference all three import objects and scratch. */
     if (ctx->unresolved) goto unlock;
     if (status != VK_SUCCESS) goto done;
-    if ((timing || trace) && ctx->moe_timestamps) {
-        uint64_t ticks[2];
-        VkResult query = vkGetQueryPoolResults(ctx->device, ctx->moe_timestamps, 0, 2,
-                                              sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+    if (device_ts) {
+        VkResult query = xe_timestamps_read(ctx, &device_ms);
         if (query == VK_SUCCESS) {
-            uint64_t mask = UINT64_MAX >> (64u - ctx->timestamp_bits);
-            device_ms = (double)((ticks[1] - ticks[0]) & mask) * ctx->limits.timestampPeriod / 1e6;
-            if (timing) timing->device_ms += device_ms;
-        } else if (timing) {
-            /* Preserve the benchmark API's error path. Trace-only reads are observational. */
+            if (timing && device_ms >= 0.0) timing->device_ms += device_ms;
+        } else if (query == VK_ERROR_DEVICE_LOST || timing) {
+            /* Preserve the explicit benchmark API's query-read error path. */
             status = query;
             goto done;
         }
@@ -1765,8 +1879,17 @@ done:
     for (unsigned i = 0; i < 3; ++i) if (!in_arena[i]) xe_release_import(ctx, &w[i]);
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
+    const double end = sample ? qwen4_trace_now_ms() : 0.0;
+    if (sample) {
+        g_last_coop = (qwen4_xe_coop_timing){
+            .cpu_ms = st.cpu_ms,
+            .wait_ms = st.wait_ms,
+            .device_ms = device_ms,
+            .total_ms = end - start,
+            .rc = rc,
+        };
+    }
     if (trace) {
-        const double end = qwen4_trace_now_ms();
         qwen4_trace_event("xe_moe", start,
             "\"rows\":%zu,\"experts\":%zu,\"gpu_count\":%zu,\"q4k_gu\":%d,\"rc\":%d,\"prep_ms\":%.6f,"
             "\"submit_ms\":%.6f,\"cpu_ms\":%.6f,\"wait_ms\":%.6f,\"device_ms\":%.6f,"

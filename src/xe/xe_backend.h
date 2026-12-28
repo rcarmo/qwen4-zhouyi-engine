@@ -7,6 +7,17 @@
 /* Call once, before opening models or starting inference threads. */
 int qwen4_xe_enable(void);
 int qwen4_xe_is_enabled(void);
+/* Opt-in QWEN4_XE_BALANCE=1 adaptive CPU/Xe prefill split feedback. */
+int qwen4_xe_balance_enabled(void);
+typedef struct {
+    double cpu_ms, wait_ms, device_ms, total_ms;
+    int rc;
+} qwen4_xe_coop_timing;
+/* Timing from the calling thread's most recent cooperative Xe operation.
+ * device_ms measures only the interval between on-device timestamps (-1 if
+ * unavailable), not time from host submit to completion. wait_ms measures the
+ * host fence call after cpu_ms and includes synchronization overhead. */
+int qwen4_xe_last_coop_timing(qwen4_xe_coop_timing *out);
 /* Explicit reflink opt-in, independent of dispatch so CPU controls can use the same mappings. */
 const char *qwen4_xe_shared_gguf_dir(void);
 void qwen4_xe_track_mapping(const void *base, size_t size, size_t shared_bytes);

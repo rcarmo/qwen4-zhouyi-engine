@@ -159,6 +159,16 @@ endif
 $(BUILD)/xe_selftest: $(OBJDIR)/xe_selftest.tool.o $(QUANT_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
+# Hardware-only synthetic phase-2 parity fixture. Build does not open a device.
+ifeq ($(GPU_BACKEND),xe)
+$(BUILD)/check_xe_tile: $(OBJDIR)/check_xe_tile.tool.o $(filter-out $(XE_OBJS),$(QUANT_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: xe-tile-check-build hw-xe-tile
+xe-tile-check-build: $(BUILD)/check_xe_tile
+hw-xe-tile: $(BUILD)/check_xe_tile
+	$(RUN_ENV) && "$<"
+endif
+
 $(BUILD)/xe_moe_bench: $(OBJDIR)/xe_moe_bench.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
@@ -198,6 +208,26 @@ bench-arm-head: $(BUILD)/check_arm_head
 check-offline: check-arm-head
 endif
 endif
+
+# CPU-only synthetic topology and Q8 scheduling parity (x86 provider only).
+ifeq ($(CPU_ISA),x86_64)
+$(BUILD)/check_xe_q8_schedule: $(OBJDIR)/check_xe_q8_schedule.tool.o $(filter-out $(OBJDIR)/quant.o,$(QUANT_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-xe-q8-schedule
+check-xe-q8-schedule: $(BUILD)/check_xe_q8_schedule
+	$(RUN_ENV) && "$<"
+check-offline: check-xe-q8-schedule
+endif
+
+# Pure Xe balance policy checks run even when the Xe backend is disabled.
+$(BUILD)/check_xe_balance: $(OBJDIR)/check_xe_balance.tool.o | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: check-xe-balance
+check-xe-balance: $(BUILD)/check_xe_balance
+	$(RUN_ENV) && "$<"
+
+check-offline: check-xe-balance
 
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 # The synthetic fixture includes the private attention kernels, like check_xe_safety.
@@ -334,7 +364,7 @@ check-cix-quant: $(BUILD)/check_cix_quant
 .PHONY: check-cix-quant
 
 ifeq ($(ENABLE_XE),1)
-$(BUILD)/check_xe_safety: $(OBJDIR)/check_xe_safety.tool.o | $(BUILD)
+$(BUILD)/check_xe_safety: $(OBJDIR)/check_xe_safety.tool.o $(TRACE_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 check-xe-fallback: $(BUILD)/check_xe_safety $(BUILD)/xe_selftest

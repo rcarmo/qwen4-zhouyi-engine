@@ -6,10 +6,16 @@ qwen4_init_paths
 qwen4_prepare_paths
 cd "$QWEN4_SOURCE_DIR"
 case "${1:-check}" in check|update) ;; *) echo "Usage: $0 [check|update]" >&2; exit 2 ;; esac
-for name in xe_q8_0 xe_moe; do
+for name in xe_q8_0 xe_moe xe_q8_0_tiled; do
+    source_name=$name
+    defines=()
+    if [[ $name == xe_q8_0_tiled ]]; then
+        source_name=xe_q8_0
+        defines=(-DXE_PHASE2_TILED=1)
+    fi
     shader="$QWEN4_RUN_DIR/$name.comp.spv"
     header="$QWEN4_RUN_DIR/${name}_spv.h"
-    "${GLSLANG:-glslangValidator}" -V --target-env vulkan1.2 -o "$shader" "src/xe/$name.comp"
+    "${GLSLANG:-glslangValidator}" -V --target-env vulkan1.2 "${defines[@]}" -o "$shader" "src/xe/$source_name.comp"
     "${SPIRV_VAL:-spirv-val}" --target-env vulkan1.2 "$shader"
     python3 -B - "$shader" "$name" > "$header" <<'GEN'
 import struct
