@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xe_backend.h"
+#include "trace.h"
 typedef struct {
     const float *a_f32;
     const uint8_t *w_q8;
@@ -18,6 +19,7 @@ static inline int gpu_spec_q8(const float *x, const void *w, float *y, size_t M,
     long min_r = (emin && *emin) ? strtol(emin, NULL, 10) : 384;
     if (qwen4_xe_is_enabled() && min_r > 0 && M >= (size_t)(min_r * 4) && N >= 512u && (N & 3u) == 0 &&
         (K & 63u) == 0) {
+        qwen4_trace_shape(M, N);
         if (M <= 256u) {
             size_t xe_n = ((N * 20u / 100u + 3u) / 4u) * 4u;
             if (xe_n < 64u || xe_n > N) xe_n = N;

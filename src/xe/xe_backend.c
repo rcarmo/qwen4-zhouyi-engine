@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "xe_backend.h"
+#include "trace.h"
 #include "vk_mixer.h"
 #include "hw_caps.h"
 #include "xe_q8_0_spv.h"
@@ -588,16 +589,31 @@ static void xe_destroy(qwen4_xe_ctx *ctx) {
     free(ctx);
 }
 
+typedef struct {
+    double start, submit_ms, cpu_ms, wait_ms, end;
+} xe_submit_trace;
+
 /* A device loss during submit does not prove that the queue never acquired
  * the command buffer. Treat it exactly like an unsuccessful wait. */
 static VkResult xe_submit_work(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_t count,
-                          const VkSubmitInfo *info, VkFence fence, int (*work)(void *), void *arg, int *work_rc) {
+                               const VkSubmitInfo *info, VkFence fence, int (*work)(void *), void *arg,
+                               int *work_rc, xe_submit_trace *trace) {
+    if (trace) trace->start = qwen4_trace_now_ms();
     VkResult rc = vkQueueSubmit(ctx->queue, 1, info, fence);
+    if (trace) trace->submit_ms = qwen4_trace_now_ms() - trace->start;
     if (rc == VK_SUCCESS) {
-        if (work) *work_rc = work(arg);
+        if (work) {
+            double start = trace ? qwen4_trace_now_ms() : 0;
+            *work_rc = work(arg);
+            if (trace) trace->cpu_ms = qwen4_trace_now_ms() - start;
+        }
+        double start = trace ? qwen4_trace_now_ms() : 0;
         rc = vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, XE_FENCE_TIMEOUT_NS);
-    }
-    else if (rc != VK_ERROR_DEVICE_LOST) return rc;
+        if (trace) {
+            trace->end = qwen4_trace_now_ms();
+            trace->wait_ms = trace->end - start;
+        }
+    } else if (rc != VK_ERROR_DEVICE_LOST) return rc;
     if (rc != VK_SUCCESS) {
         ctx->quarantined = ctx->unresolved = 1;
         for (size_t i = 0; i < count; ++i) if (maps && maps[i]) maps[i]->retained = 1;
@@ -607,7 +623,7 @@ static VkResult xe_submit_work(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_
 
 static VkResult xe_submit(qwen4_xe_ctx *ctx, xe_mapping *const *maps, size_t count,
                           const VkSubmitInfo *info, VkFence fence) {
-    return xe_submit_work(ctx, maps, count, info, fence, NULL, NULL, NULL);
+    return xe_submit_work(ctx, maps, count, info, fence, NULL, NULL, NULL, NULL);
 }
 
 static int xe_dispatch(qwen4_xe_ctx *ctx, const uint8_t *a, const uint8_t *b, float *c,
@@ -818,7 +834,7 @@ int qwen4_vk_mix(enum vk_mixer_op op, const uint32_t *shader, size_t shader_byte
     if (vkEndCommandBuffer(ctx->cmd)) goto failed;
     VkSubmitInfo si = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&ctx->cmd};
     double submit = profile ? xe_now_ms() : 0;
-    if (xe_submit_work(ctx, NULL, 0, &si, ctx->fence, work, arg, &work_rc) != VK_SUCCESS) goto failed;
+    if (xe_submit_work(ctx, NULL, 0, &si, ctx->fence, work, arg, &work_rc, NULL) != VK_SUCCESS) goto failed;
     double ready = profile ? xe_now_ms() : 0;
     if (work_rc) goto unlock;
     /* Read uncached coherent storage only once, in disjoint strips. */
@@ -884,6 +900,7 @@ static double xe_now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
+
 
 static int xe_find_arena(const qwen4_xe_ctx *ctx, const uint8_t *ptr, size_t bytes, xe_import *out) {
     uintptr_t p = (uintptr_t) ptr;
@@ -1202,6 +1219,17 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
                               size_t m, size_t n, size_t ldc, size_t k,
                               float *argmax_vals, int *argmax_ids,
                               int (*work)(void *), void *arg) {
+    const int trace = qwen4_trace_enabled();
+    double start = 0, pack_ms = 0;
+    size_t full_m = m, full_n = ldc ? ldc : n;
+    xe_submit_trace st;
+    if (trace) {
+        start = qwen4_trace_now_ms();
+        st = (xe_submit_trace){0};
+        if (qwen4_trace.full_m) full_m = qwen4_trace.full_m;
+        if (qwen4_trace.full_n) full_n = qwen4_trace.full_n;
+        qwen4_trace.full_m = qwen4_trace.full_n = 0;
+    }
     if (!g_xe_enabled || (!a_q8 && !a_f32) || !b_q8) return 1;
     const int is_argmax = (argmax_vals != NULL && argmax_ids != NULL);
     if (!is_argmax && (!c || ldc < n)) return 1;
@@ -1279,6 +1307,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
     }
     rc = -1;
 
+    const double pack_start = trace ? qwen4_trace_now_ms() : 0;
     uint32_t *ax = (uint32_t *) ctx->moe_host;
     if (a_f32) {
 #if defined(__x86_64__)
@@ -1329,6 +1358,7 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
         }
     }
 
+    if (trace) pack_ms = qwen4_trace_now_ms() - pack_start;
     status = vkResetCommandBuffer(ctx->cmd, 0);
     if (status != VK_SUCCESS) goto done;
     status = vkResetFences(ctx->device, 1, &ctx->fence);
@@ -1364,7 +1394,8 @@ static int xe_dense_q8_0_impl(const uint8_t *a_q8, const float *a_f32,
 
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
     int work_rc = 0;
-    status = xe_submit_work(ctx, map ? &map : NULL, map ? 1u : 0u, &si, ctx->fence, work, arg, &work_rc);
+    status = xe_submit_work(ctx, map ? &map : NULL, map ? 1u : 0u, &si, ctx->fence, work, arg,
+                            &work_rc, trace ? &st : NULL);
     if (ctx->unresolved) goto unlock;
     if (work_rc) fprintf(stderr, "Vulkan Q8 CPU tail failed: %d\n", work_rc);
     if (status != VK_SUCCESS || work_rc != 0) goto done;
@@ -1428,6 +1459,16 @@ done:
     if (!in_arena) xe_release_import(ctx, &w_imp);
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
+    if (trace) {
+        const double end = qwen4_trace_now_ms();
+        qwen4_trace_event("xe_dense", start,
+            "\"m\":%zu,\"n\":%zu,\"ldc\":%zu,\"k\":%zu,\"full_m\":%zu,\"full_n\":%zu,"
+            "\"split\":\"%s\",\"path\":\"%s\",\"rc\":%d,\"prep_ms\":%.6f,\"pack_ms\":%.6f,"
+            "\"submit_ms\":%.6f,\"cpu_ms\":%.6f,\"wait_ms\":%.6f,\"copy_ms\":%.6f,\"total_ms\":%.6f",
+            m, n, ldc, k, full_m, full_n, ldc != n ? "n" : "m", is_argmax ? "argmax" : a_f32 ? "f32" : "q8",
+            rc, (st.start ? st.start : end) - start - pack_ms, pack_ms, st.submit_ms, st.cpu_ms, st.wait_ms,
+            st.end ? end - st.end : 0, end - start);
+    }
     return rc;
 }
 
@@ -1476,6 +1517,11 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
                         float *out, qwen4_xe_moe_timing *timing, int (*work)(void *), void *arg,
                         const size_t *slots, const float *mix,
                         const float *cpu_parts, const size_t *slot_to_p) {
+    const int trace = qwen4_trace_enabled();
+    const double start = trace ? qwen4_trace_now_ms() : 0;
+    double device_ms = -1;
+    xe_submit_trace st;
+    if (trace) st = (xe_submit_trace){0};
     if (!g_xe_enabled || !input || !weights || !route || !out || rows < 1 || rows > QWEN4_XE_MOE_MAX_ROWS ||
         experts < 1 || experts > QWEN4_XE_MOE_MAX_EXPERTS || count < 1 || count > rows * 8) return 1;
     for (size_t i = 0; i < count; ++i)
@@ -1549,7 +1595,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         if (round_aligned(spans[i], ctx->limits.minStorageBufferOffsetAlignment, &used) != 0) goto done;
         scratch += used;
     }
-    double t_import = xe_now_ms();
+    double t_import = timing ? xe_now_ms() : 0;
     rc = xe_moe_scratch_ensure(ctx, scratch);
     if (rc) goto done;
     for (unsigned i = 0; i < 3; ++i) {
@@ -1603,20 +1649,26 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
     status = vkEndCommandBuffer(ctx->cmd);
     if (status != VK_SUCCESS) goto done;
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &ctx->cmd };
-    const double t = xe_now_ms();
+    const double t = timing ? xe_now_ms() : 0;
     int work_rc = 0;
-    status = xe_submit_work(ctx, maps, 3, &si, ctx->fence, work, arg, &work_rc);
+    status = xe_submit_work(ctx, maps, 3, &si, ctx->fence, work, arg, &work_rc, trace ? &st : NULL);
     if (timing) timing->submit_ms += xe_now_ms() - t;
     /* The command can still reference all three import objects and scratch. */
     if (ctx->unresolved) goto unlock;
     if (status != VK_SUCCESS) goto done;
-    if (timing && ctx->moe_timestamps) {
+    if ((timing || trace) && ctx->moe_timestamps) {
         uint64_t ticks[2];
-        status = vkGetQueryPoolResults(ctx->device, ctx->moe_timestamps, 0, 2,
-                                       sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
-        if (status != VK_SUCCESS) goto done;
-        uint64_t mask = UINT64_MAX >> (64u - ctx->timestamp_bits);
-        timing->device_ms += (double)((ticks[1] - ticks[0]) & mask) * ctx->limits.timestampPeriod / 1e6;
+        VkResult query = vkGetQueryPoolResults(ctx->device, ctx->moe_timestamps, 0, 2,
+                                              sizeof(ticks), ticks, sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+        if (query == VK_SUCCESS) {
+            uint64_t mask = UINT64_MAX >> (64u - ctx->timestamp_bits);
+            device_ms = (double)((ticks[1] - ticks[0]) & mask) * ctx->limits.timestampPeriod / 1e6;
+            if (timing) timing->device_ms += device_ms;
+        } else if (timing) {
+            /* Preserve the benchmark API's error path. Trace-only reads are observational. */
+            status = query;
+            goto done;
+        }
     }
     if (work_rc != 0) goto done;
     const float *result = (const float *)(host + off[7]);
@@ -1713,6 +1765,15 @@ done:
     for (unsigned i = 0; i < 3; ++i) if (!in_arena[i]) xe_release_import(ctx, &w[i]);
 unlock:
     pthread_mutex_unlock(&g_xe_lock);
+    if (trace) {
+        const double end = qwen4_trace_now_ms();
+        qwen4_trace_event("xe_moe", start,
+            "\"rows\":%zu,\"experts\":%zu,\"gpu_count\":%zu,\"q4k_gu\":%d,\"rc\":%d,\"prep_ms\":%.6f,"
+            "\"submit_ms\":%.6f,\"cpu_ms\":%.6f,\"wait_ms\":%.6f,\"device_ms\":%.6f,"
+            "\"reduce_ms\":%.6f,\"total_ms\":%.6f",
+            rows, experts, count, q4k_gu, rc, (st.start ? st.start : end) - start,
+            st.submit_ms, st.cpu_ms, st.wait_ms, device_ms, st.end ? end - st.end : 0, end - start);
+    }
     return rc;
 }
 

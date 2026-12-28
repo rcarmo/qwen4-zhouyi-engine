@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xe_backend.h"
+#include "trace.h"
 typedef struct {
     const qwen4_block_ctx *blk;
     const float *in;
@@ -296,6 +297,7 @@ static inline int gpu_head(forward_pass_ctx *ctx, const float *last_norm, size_t
                         .k = QWEN4_N_EMBD,
                         .col_beg = xe_n,
                     };
+                    qwen4_trace_shape(logit_rows, (size_t)ctx->vocab_size);
                     if (qwen4_xe_argmax_q8_0_f32_coop(last_norm, ctx->output_weight, logit_rows, xe_n,
                                                       QWEN4_N_EMBD, gpu_v, gpu_i, xe_head_argmax_cb, &hj) == 0) {
                         for (size_t r = 0; r < logit_rows; r++) {
@@ -321,6 +323,7 @@ static inline int gpu_head(forward_pass_ctx *ctx, const float *last_norm, size_t
                     .k = QWEN4_N_EMBD,
                     .col_beg = xe_n,
                 };
+                qwen4_trace_shape(logit_rows, (size_t)ctx->vocab_size);
                 if (qwen4_xe_dense_q8_0_f32_ncol_coop(last_norm, ctx->output_weight, output_logits, logit_rows,
                                                       xe_n, (size_t)ctx->vocab_size, QWEN4_N_EMBD,
                                                       xe_head_logits_cb, &hj) == 0) {

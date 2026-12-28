@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xe_backend.h"
+#include "trace.h"
 static size_t xe_dense_min_rows(void) {
     const char *s = getenv("QWEN4_XE_DENSE_MIN_ROWS");
     if (!s || !*s) return 128u;
@@ -38,6 +39,7 @@ static int run_xe_coop_q8_0_f32(const float *in_mat, const uint8_t *w_q8, float 
     const size_t pct = xe_dense_pct(pct_env, eff_def);
     if (pct == 0u) return 1;
 
+    qwen4_trace_shape(M, N);
     /* Hybrid L3-aware split: `xe_dense_q8_0_f32_*_coop` packs ONLY Iris Xe's rows via AVX2
      * before `vkQueueSubmit` so GPU launches immediately while CPU quantises & computes its slab! */
     if (M <= 256u) {
@@ -185,6 +187,7 @@ static inline int gpu_ssm(ssm_ctx *ctx, const float *input, float *ba, float *qk
         const size_t def_p = (size_t)seq_len >= 384u ? 16u : 22u;
         const size_t pct = xe_dense_pct("QWEN4_XE_DENSE_PCT", def_p);
         if (pct > 0u) {
+            qwen4_trace_shape((size_t)seq_len, 12288u);
             if ((size_t)seq_len <= 256u) {
                 size_t xe_n = (pct >= 100u) ? 12288u : (((12288u * pct / 100u + 3u) / 4u) * 4u);
                 if (xe_n < 64u || xe_n > 12288u) xe_n = 12288u;
@@ -232,6 +235,7 @@ static inline int gpu_qsa(attention_ctx *ctx, const float *input, const uint8_t 
         const size_t def_qp = (size_t)seq_len >= 384u ? 20u : 26u;
         const size_t pct = xe_dense_pct("QWEN4_XE_QSA_PCT", def_qp);
         if (pct > 0u) {
+            qwen4_trace_shape((size_t)seq_len, qn);
             if ((size_t)seq_len <= 256u) {
                 size_t xe_n = (pct >= 100u) ? qn : (((qn * pct / 100u + 3u) / 4u) * 4u);
                 if (xe_n < 64u || xe_n > qn) xe_n = qn;

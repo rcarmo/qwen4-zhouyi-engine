@@ -75,6 +75,7 @@ All measurements below were recorded on **CIX P1** (`8x Armv9.2 Cortex-A720` + *
 | `QWEN4_NPU_MOE_AUTO` | unset | `1`: adapt MoE share for batches of 256+ rows. Start at 24%, move by 2 points within 16–40% based on smoothed worker/CPU completion imbalance. Separate buckets at 512 and 1024 rows. Explicit `QWEN4_NPU_MOE_PCT` overrides. |
 | `QWEN4_NPU_MOE_PCT` | unset | Optional cap on the percentage of routed assignments sent to Zhouyi. Rounded down to bundles of four 24-row tiles and subject to the tile cap. `0` disables routed offload but retains dense offload. |
 | `QWEN4_PROFILE_MOE` | unset | Log per-layer submission (including packing), overlapping host work and exposed wait in ms. |
+| `QWEN4_TRACE` | unset | Cross-platform opt-in JSONL timing trace for every backend/build. Unset, empty or `0` disables; `1` or `stderr` writes stderr; otherwise appends to that path. Read once; `QWEN4_XE_TRACE` is accepted only when `QWEN4_TRACE` is unset. Core events: `layer` (PLE/HC/mixer/MoE split), `head` and `pass`; every row carries monotonic `ts_ms`, `pass_rows`, `block` and `phase`. Xe builds add `xe_dense` and `xe_moe` detail events. |
 | `QWEN4_NO_HEAD_REPLAY` | unset | Opt out of compact final-stream replay and use the previous one-token recomputation. |
 | `QWEN4_PREFILL_CHUNK` | `1344` (`--npu`) / `1024` (`--xe`) / `256` (CPU) | Unsplit prefill chunk size in tokens |
 | `QWEN4_MTP_PMIN` | `0.15` | Step-0 MTP top-10 probability threshold (`0.0` disables gating) |

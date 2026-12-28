@@ -37,6 +37,7 @@ static double profile_now_ms(void) {
 }
 
 #include "gpu_weights.h"
+#include "trace.h"
 
 int forward_pass_init(forward_pass_ctx *ctx, const gguf_model_set *set,
                       size_t cache_slots, size_t cache_bytes) {
@@ -1297,14 +1298,18 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         }
     }
 
+    const int trace = qwen4_trace_enabled();
+    const double pass_start = trace ? profile_now_ms() : 0;
     if (engine_ensure_pass_ws(ctx, T, logit_rows) != 0) return -1;
+    if (trace) qwen4_trace_set_pass(T);
     float *streams   = ctx->ws_streams;
     float *mixed     = ctx->ws_mixed;
     float *inject    = ctx->ws_inject;
     float *blk_out   = ctx->ws_blk_out;
     float *last_norm = logit_rows > 0 ? ctx->ws_last_norm : NULL;
     int rc = -1;
-    int do_profile = getenv("QWEN4_PROFILE") != NULL;
+    const int do_profile = getenv("QWEN4_PROFILE") != NULL;
+    const int timed = do_profile || trace;
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
 
     for (int s = 0; s < valid_snaps; s++) {
@@ -1353,6 +1358,11 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         blk->ssm.npu     = ctx->npu_prefill;
         blk->qsa.npu     = ctx->npu_prefill;
 
+        const double layer_start = trace ? profile_now_ms() : 0;
+        if (trace) {
+            qwen4_trace_set_layer(b);
+            qwen4_trace_set_phase("ple");
+        }
         if (blk->ple.enabled) {
             if (tree_fork) {
                 if (ple_run_tree2_ex(&blk->ple, input_tokens, ctx->ssm_state[b], streams,
@@ -1367,11 +1377,15 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
             }
         }
 
-        tb = profile_now_ms();
+        tb = timed ? profile_now_ms() : 0;
+        const double ple_ms = trace && blk->ple.enabled ? tb - layer_start : 0;
+        if (trace) qwen4_trace_set_phase("hc_attn");
         if (hc_mix(&blk->hc_attn, streams, T, mixed, inject) != 0) goto cleanup;
-        if (do_profile) t_hc += profile_now_ms() - tb;
+        const double mixer_start = timed ? profile_now_ms() : 0;
+        const double attn_ms = mixer_start - tb;
 
-        tb = profile_now_ms();
+        const char *mixer = blk->is_qsa ? "qsa" : "gdn";
+        if (trace) qwen4_trace_set_phase(mixer);
         if (blk->is_qsa) {
             int arc = tree_fork
                 ? attention_run_tree2(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos)
@@ -1391,23 +1405,27 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                     goto cleanup;
             }
         }
-        if (do_profile) {
-            double elapsed = profile_now_ms() - tb;
-            t_mix += elapsed;
-            if (blk->is_qsa) t_qsa += elapsed; else t_ssm += elapsed;
-        }
-
+        const double mixer_ms = timed ? profile_now_ms() - mixer_start : 0;
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
 
-        tb = profile_now_ms();
+        if (trace) qwen4_trace_set_phase("hc_ffn");
+        tb = timed ? profile_now_ms() : 0;
         if (hc_mix(&blk->hc_ffn, streams, T, mixed, inject) != 0) goto cleanup;
-        if (do_profile) t_hc += profile_now_ms() - tb;
+        const double moe_start = timed ? profile_now_ms() : 0;
+        const double ffn_ms = moe_start - tb;
 
-        tb = profile_now_ms();
+        if (trace) qwen4_trace_set_phase("moe");
         if (engine_run_block_moe(ctx, b, mixed, T, blk_out) != 0) goto cleanup;
-        if (do_profile) t_moe += profile_now_ms() - tb;
-
+        const double moe_ms = timed ? profile_now_ms() - moe_start : 0;
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
+        if (do_profile) {
+            t_hc += attn_ms + ffn_ms;
+            t_mix += mixer_ms;
+            if (blk->is_qsa) t_qsa += mixer_ms; else t_ssm += mixer_ms;
+            t_moe += moe_ms;
+        }
+        if (trace) qwen4_trace_layer_event(layer_start, mixer, ple_ms, attn_ms, mixer_ms, ffn_ms, moe_ms,
+                                   profile_now_ms() - layer_start);
 
         if (T >= 64u && ctx->on_block_step &&
             ctx->on_block_step(b + 1, QWEN4_N_BLOCKS, ctx->block_step_user) != 0) {
@@ -1430,10 +1448,16 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
 
     /* 3. Final output HC -> Q8_0 LM head [2048 -> 248320] */
     if (logit_rows > 0) {
-        tb = profile_now_ms();
+        if (trace) {
+            qwen4_trace_set_layer(-1);
+            qwen4_trace_set_phase("head");
+        }
+        tb = timed ? profile_now_ms() : 0;
         const float *head_streams = head_all ? streams : (streams + (T - 1) * QWEN4_HC_DIM);
-        if (score_streams(ctx, head_streams, logit_rows, last_norm, output_logits, out_argmax_ids)) goto cleanup;
-        if (do_profile) t_head += profile_now_ms() - tb;
+        int head_rc = score_streams(ctx, head_streams, logit_rows, last_norm, output_logits, out_argmax_ids);
+        if (timed) t_head = profile_now_ms() - tb;
+        if (trace) qwen4_trace_head_event(tb, logit_rows, t_head, head_rc);
+        if (head_rc) goto cleanup;
     }
     if (do_profile) {
         fprintf(stderr, "profile forward(T=%d): HC=%.3fms GDN=%.3fms QSA=%.3fms MoE=%.3fms head=%.3fms total=%.3fms\n",
@@ -1442,6 +1466,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     ctx->pos += tree_fork ? 2 : seq_len;
     rc = 0;
 cleanup:
+    if (trace) qwen4_trace_pass_event(pass_start, t_head, profile_now_ms() - pass_start, rc);
     return rc;
 }
 

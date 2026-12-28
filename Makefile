@@ -83,7 +83,8 @@ CIX_CPU_CTX ?= 131072
 
 CORE_SRCS := src/tokenizer.c src/layers.c src/engine.c src/speculative.c src/vision.c src/agent_tools.c
 CIX_SRCS  := src/cix/zhouyi.c src/cix/zhouyi_tec.c src/cix/npu_prefill.c
-QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_generic.o $(patsubst src/%.c,$(OBJDIR)/%.o,$(CPU_SRCS_$(CPU_ISA)))
+TRACE_OBJ := $(OBJDIR)/trace.o
+QUANT_OBJS := $(OBJDIR)/gguf.o $(OBJDIR)/quant.o $(OBJDIR)/quant_generic.o $(TRACE_OBJ) $(patsubst src/%.c,$(OBJDIR)/%.o,$(CPU_SRCS_$(CPU_ISA)))
 ifneq ($(filter xe mali,$(GPU_BACKEND)),)
 XE_OBJS := $(OBJDIR)/xe/xe_backend.o
 QUANT_OBJS += $(XE_OBJS)
@@ -161,7 +162,7 @@ $(BUILD)/xe_selftest: $(OBJDIR)/xe_selftest.tool.o $(QUANT_OBJS) | $(BUILD)
 $(BUILD)/xe_moe_bench: $(OBJDIR)/xe_moe_bench.tool.o $(CORE_OBJS) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-$(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o $(XE_OBJS) | $(BUILD)
+$(BUILD)/gguf_inspect: $(OBJDIR)/gguf_inspect.tool.o $(OBJDIR)/gguf.o $(XE_OBJS) $(TRACE_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 $(BUILD)/m4_pack: $(OBJDIR)/m4_pack.tool.o $(QUANT_OBJS) | $(BUILD)

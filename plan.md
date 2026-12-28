@@ -58,6 +58,29 @@ Acceptance uses the original CIX engine weights only. GSQ-RCO is a separate chec
 - [x] C43–C48 · Implemented: (1) **`q2k_quad_vnni` / `q2k_quad_avx2`** (`1×4` `Q2_K` tiling), routed `M == 1` indexed MoE calls (`matmul_q8k_any_indexed`) through `q2k_quad`/`q4k_quad` (`T = 1` MoE dropped to **`18.19 ms`**), raised `q8_mx4` L2 blocking from `32` to `256` rows, added single-barrier capacity-weighted GDN Phase-1 (`conv1d + SiLU + Q/K L2 norm`), AVX2 `exp256_ps` (`silu_vec`/`sigmoid_vec` under `--compact-hc`), L2-blocked `4×4` `f16_mm_avx2`, and `--warmup-file` startup prefix pre-warming; and (2) **native pure-C multimodal vision (`src/vision.{h,c}`, `src/stb_image.h`)** with official `ggml-org` `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (`585.7 MiB`, commit `3491e7cd`, SHA-256 `a9a7a9f7...`), 3D Interleaved M-RoPE (`[11, 11, 10]`) + `qwen4_session_generate_multimodal`, OpenAI `image_url` / base64 decoding + 8-slot embedding cache in `engine_server` (`vision: true` on `/props` and `input_modalities: ["text", "image"]` on `/v1/models`), and optional `--compact-mmproj` (`Q4_K`, `254.3 MiB`) / `--compact-mmproj-q2k` (`Q2_K`, `148.3 MiB`) (`3cf6b74`). Verified all CPU, Iris Xe, and GGML-oracle checks plus Apollo 11 NYT front-page OCR (`test-1.jpeg`: `Q8_0` exact on date/headline/edition/`10 cents` at **`46.0 tok/s` prefill, `18.15–19.53 tok/s` decode, `87.7 ms` cached multimodal TTFT, `93.8%` MTP acceptance**; `Q2_K` `0.591` cosine misreads small digits `1969 -> 1848`, `10 -> 16 cents`, confirming why `Q8_0` is the canonical projector).
 - [x] C49–C52 · Accelerated the multimodal vision encoder across Iris Xe + `4P+8E` CPU: (1) load-time zero-padded `F16 -> Q8_0` compaction of `v.blk.*.ffn_down.weight` (`[4304 -> 4352, 1152]`, `-123 MiB` RAM) + persistent unified-RAM `HOST_CACHED` Iris Xe arenas (`POSIX_FADV_DONTNEED` evicts the `586 MiB` `mmproj` file cache); (2) register-hoisted `PHASE = 4` (`npairs < 32`, `K = 1152`) and `PHASE = 5` (`64 < npairs <= 96`, `K = 4352/4608`) pipelines in `src/xe_q8_0.comp` with `40%` Iris Xe / `60%` 12-core `q8_mx4_vnni` `N`-column cooperative splitting (`QWEN4_XE_VIS_PCT=40`); and (3) L1-tiled `8×64` `dot72_4q` online-softmax FlashAttention (`2,400` `qwen4_omp_range` tiles), fused single-pass `LayerNorm -> Q8_0` and `Bias + GELU + Q8_0`, and persistent zero-malloc ViT workspaces. `300`-token (`1,200`-patch) ViT encode dropped from **`5,688.2 ms` to `2,632.9 ms` (`2.16×` faster, `2,715 ms` cold)** while preserving exact Apollo 11 NYT fine-print OCR and passing all CPU, Iris Xe, and GGML-oracle verification gates.
 
+## Sigma — cooperative Xe prefill timing & balancing (active)
+
+Rui authorised the next Xe optimization on 28 December 2026: start with per-layer CPU/Xe completion timing and adaptive CPU–Xe prefill workload balancing. Preserve production defaults, outputs and rollback until a change is measured and reproducible.
+
+- [x] **X1 — Per-layer timing diagnostics.** Added opt-in cross-platform `QWEN4_TRACE` JSONL (legacy `QWEN4_XE_TRACE` fallback) through shared `src/trace.{c,h}`, for layer, head and pass wall times on every build. Xe adds `xe_dense` split/packing and `xe_moe` routing/reduction details; queue submission, cooperative CPU callback and fence wait are timed separately, and MoE device timestamps overlap host work. No dispatch or model layout changes. CPU and Xe offline builds, provider boundaries and mocked Vulkan safety checks passed, including JSONL modes and summaries.
+
+  ```bash
+  export VULKAN_INCLUDE=/var/home/agent/workspace/tmp/llama-cpp/runs/gemma4-fusion-63c3811e1878/sdk/root/usr/include
+  for xe in 1 0; do
+      BUILD_CONFIG=x1-758e-$xe bash scripts/project-env.sh make -j4 PATH="/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/cache/fedora44-toolchain/root/usr/bin:$PATH" ENABLE_XE=$xe paths validate-paths all check-offline check-backend-boundaries
+  done
+  out=/var/home/agent/workspace/tmp/qwen4-zhouyi-engine/build/qwen4-zhouyi-engine-2359606007-x1-758e-1-xe
+  BUILD_CONFIG=x1-758e-1 bash scripts/project-env.sh make ENABLE_XE=1 "$out/check_xe_safety" "$out/xe_moe_threshold"
+  BUILD_CONFIG=x1-758e-1 bash scripts/project-env.sh exec "$out/check_xe_safety"
+  ```
+
+- [ ] **X2 — Isolated measurements.** Stop the live service only for the measurement window; run one full model at a time on loopback with matched prompts and weights, capture repeated cold/warm prefill traces, and restore the service and rollback state afterwards.
+  - Initial isolated 1024-token prefill trace (`runs/xe-balance-20261228/trace-x1-1024-a.jsonl`, Xe build, one full model, service stopped then restored): wall `8522.4 ms`; dense Xe cooperatives `2796.3 ms` with action `cpu_ms` dominating and almost zero remaining fence wait; MoE `2380.9 ms` with mean callback `56.85 ms` vs mean overlapping device `48.99 ms`; PLE `101.3 ms`, HC `1199.0 ms`, mixers `4442.9 ms`. The measurement shows host/cooperative CPU work rather than Xe execution or fence wait as the first dense bottleneck; full repeated-shape and A/B evidence is still pending.
+- [ ] **X3 — Balance decision and implementation.** Use the trace evidence to determine the limiting side (Xe execution, host packing, cooperative CPU slab, or synchronization). Implement adaptive splitting only for the measured mechanism and keep rejected trials documented.
+- [ ] **X4 — Promotion gate.** Require matching outputs/cache positions and a reproducible end-to-end prefill improvement against deployed build `3201f40` before deployment. Build and evidence stay under `tmp/qwen4-zhouyi-engine/runs/`; do not touch the permanent checkout with build output.
+
+---
+
 ## Original `main` repository and CIX P1 performance
 
 - **Repository:** `main` (`https://github.com/rcarmo/qwen4-zhouyi-engine.git`), pure C (`src/`, `tools/`), vendored UI (`webui/`), pinned reference assets (`assets/`), and structured docs (`docs/`).
