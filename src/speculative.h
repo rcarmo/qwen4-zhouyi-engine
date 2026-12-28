@@ -207,6 +207,7 @@ typedef struct {
     size_t   prompt_tokens;
     size_t   cached_tokens;
     size_t   evaluated_prompt_tokens;
+    size_t   prefix_common_tokens;  /* longest match with the previous live tokens */
     int      generated_tokens;
     int      stopped_eos;
     int      reasoning_eos_redirected; /* initial EOS replaced by </think> once */

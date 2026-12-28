@@ -997,22 +997,61 @@ static int tool_value_matches(const jval *prop, const jval *v) {
     return 0;
 }
 
-static int valid_tool_args(const jval *fn, const jbuf *args) {
+/* Diagnostics use fixed labels only: never arguments, prompts or reasoning. */
+typedef struct {
+    const char *why;      /* first structural rejection, NULL when accepted */
+    int schema_mismatch;  /* published, but the caller's validator will reject it */
+} tool_parse_diag;
+
+/* Returns 0 for a structurally invalid batch. A JSON object without duplicate
+ * keys is structurally sufficient: unknown keys, missing required keys and
+ * type mismatches are reported to the caller's validator, which can return a
+ * tool error the model can correct, rather than failing the whole turn. */
+static int valid_tool_args(const jval *fn, const jbuf *args, int *schema_mismatch) {
     const jval *params = jobj_get(fn, "parameters");
     const jval *props = jobj_get(params, "properties");
     const jval *required = jobj_get(params, "required");
     jval *obj = json_parse(args->data, args->len);
-    int ok = obj && obj->type == J_OBJ && (!required || required->type == J_ARR);
+    int ok = obj && obj->type == J_OBJ, mismatch = required && required->type != J_ARR;
     for (size_t i = 0; ok && i < obj->count; i++) {
         const char *key = obj->keys[i];
         /* jobj_get returns the first instance; a later duplicate is ambiguous. */
-        ok = jobj_get(obj, key) == obj->items[i] &&
-             tool_value_matches(jobj_get(props, key), obj->items[i]);
+        ok = jobj_get(obj, key) == obj->items[i];
+        if (ok && !tool_value_matches(jobj_get(props, key), obj->items[i])) mismatch = 1;
     }
-    for (size_t i = 0; ok && required && i < required->count; i++)
-        ok = jobj_get(obj, required->items[i]->sval) != NULL;
+    for (size_t i = 0; ok && !mismatch && required && required->type == J_ARR &&
+                       i < required->count; i++)
+        if (required->items[i]->type != J_STR || !jobj_get(obj, required->items[i]->sval))
+            mismatch = 1;
     jval_free(obj);
+    if (ok && mismatch && schema_mismatch) *schema_mismatch = 1;
     return ok;
+}
+
+/* Models often emit literal newlines or tabs inside JSON string values in an
+ * array/object parameter. Escape only control characters inside strings. */
+static jval *json_parse_raw_controls(const char *s, size_t n, jbuf *fixed) {
+    int in_str = 0, esc = 0, changed = 0;
+    jbuf_init(fixed);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (in_str && !esc && c < 0x20) {
+            changed = 1;
+            if (c == '\n') jbuf_append_str(fixed, "\\n");
+            else if (c == '\r') jbuf_append_str(fixed, "\\r");
+            else if (c == '\t') jbuf_append_str(fixed, "\\t");
+            else jbuf_printf(fixed, "\\u%04x", c);
+            continue;
+        }
+        jbuf_append_mem(fixed, s + i, 1);
+        if (esc) esc = 0;
+        else if (in_str && c == '\\') esc = 1;
+        else if (c == '"') in_str = !in_str;
+    }
+    if (!changed || fixed->oom || !fixed->data) { jbuf_free(fixed); return NULL; }
+    jval *v = json_parse(fixed->data, fixed->len);
+    if (!v) jbuf_free(fixed);
+    return v;
 }
 
 static const struct {
@@ -1085,11 +1124,15 @@ static ssize_t find_unquoted_tool_xml_start(const char *buf, size_t len,
 /* Parse alternate/plain-text XML tool calls (`<tool_calls>`, `<block>`, `<invoke>`, `<function=...>`)
  * against the request's declared tool schemas. Requires complete `</parameter>` + `</invoke>`/`</function>`
  * closures on every call; allows omitted outer `</tool_calls>` only when `allow_unclosed_outer != 0` (EOS). */
-static int parse_text_tool_calls(const char *text, const jval *tools, int allow_unclosed_outer,
-                                 parsed_tool_call *calls, int *count) {
+static int parse_text_tool_calls_ex(const char *text, const jval *tools, int allow_unclosed_outer,
+                                    parsed_tool_call *calls, int *count, tool_parse_diag *diag) {
     const char *p = text;
+    tool_parse_diag scratch = {0};
+    if (!diag) diag = &scratch;
+    diag->why = "markup";
+    diag->schema_mismatch = 0;
     *count = 0;
-    if (!p || !tools || tools->type != J_ARR || tools->count == 0) return -1;
+    if (!p || !tools || tools->type != J_ARR || tools->count == 0) { diag->why = "no_tools"; return -1; }
     xml_skip_space(&p);
 
     const char *outer_close = NULL;
@@ -1102,14 +1145,16 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
         while (xml_take(&p, "</block>")) xml_skip_space(&p);
         if (outer_close && xml_take(&p, outer_close)) {
             xml_skip_space(&p);
-            if (!*p && *count > 0) return 0;
+            if (!*p && *count > 0) { diag->why = NULL; return 0; }
+            diag->why = *count ? "trailing_text" : "empty_batch";
             break;
         }
         if (!*p) {
-            if ((!outer_close || allow_unclosed_outer) && *count > 0) return 0;
+            if ((!outer_close || allow_unclosed_outer) && *count > 0) { diag->why = NULL; return 0; }
+            diag->why = *count ? "unclosed_batch" : "empty_batch";
             break;
         }
-        if (*count >= MAX_TOOL_CALLS) break;
+        if (*count >= MAX_TOOL_CALLS) { diag->why = "too_many_calls"; break; }
 
         int had_tool_call_wrap = 0;
         if (xml_take(&p, "<block>")) {
@@ -1147,7 +1192,8 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
         if (!name) break;
 
         const jval *fn = find_request_function(tools, name);
-        if (!fn) { free(name); break; }
+        if (!fn) { free(name); diag->why = "undeclared_function"; break; }
+        diag->why = "markup";
 
         jbuf args;
         jbuf_init(&args);
@@ -1176,13 +1222,15 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
                 key = strndup(p, (size_t) (end - p));
                 p = end + 1;
             } else {
+                if (!*p) diag->why = "unclosed_call";
                 ok = 0;
                 break;
             }
             if (!key) { ok = 0; break; }
             const jval *prop = jobj_get(jobj_get(jobj_get(fn, "parameters"), "properties"), key);
             const char *end = strstr(p, param_close);
-            if (!prop || !end) { free(key); ok = 0; break; }
+            if (!end) { free(key); diag->why = "unclosed_parameter"; ok = 0; break; }
+            if (!prop) diag->schema_mismatch = 1;
 
             if (n_args++) jbuf_append_str(&args, ",");
             jbuf_append_json_str(&args, key);
@@ -1205,14 +1253,24 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
                 }
             }
             size_t len = (size_t) (vend - vstart);
-            if (schema_only_non_string(prop)) {
+            if (!prop || schema_only_non_string(prop)) {
+                /* Typed values are JSON. An unparseable value is passed on
+                 * as a string so the caller reports a correctable error. */
                 const char *ts = NULL;
                 size_t tl = 0;
                 trim_span(vstart, len, &ts, &tl);
+                jbuf fixed = {0};
                 jval *v = tl > 0 ? json_parse(ts, tl) : NULL;
-                if (!v || v->type == J_STR) ok = 0;
-                else jbuf_append_mem(&args, ts, tl);
+                if (!v && tl > 0) v = json_parse_raw_controls(ts, tl, &fixed);
+                if (v && (prop || v->type != J_STR)) {
+                    if (fixed.data) jbuf_append_mem(&args, fixed.data, fixed.len);
+                    else jbuf_append_mem(&args, ts, tl);
+                } else {
+                    if (prop) diag->schema_mismatch = 1;
+                    jbuf_append_json_str_n(&args, vstart, len);
+                }
                 jval_free(v);
+                jbuf_free(&fixed);
             } else {
                 jbuf_append_json_str_n(&args, vstart, len);
             }
@@ -1220,10 +1278,17 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
         }
         if (ok && had_tool_call_wrap) {
             xml_skip_space(&p);
-            if (!xml_take(&p, "</tool_call>") && !(allow_unclosed_outer && !*p)) ok = 0;
+            if (!xml_take(&p, "</tool_call>") && !(allow_unclosed_outer && !*p)) {
+                diag->why = "unclosed_call";
+                ok = 0;
+            }
         }
         jbuf_append_str(&args, "}");
-        if (!ok || args.oom || !valid_tool_args(fn, &args)) { free(name); jbuf_free(&args); break; }
+        if (ok && !args.oom && !valid_tool_args(fn, &args, &diag->schema_mismatch)) {
+            diag->why = "duplicate_or_invalid_arguments";
+            ok = 0;
+        }
+        if (!ok || args.oom) { free(name); jbuf_free(&args); break; }
         calls[*count].name = name;
         calls[*count].arguments_json = args.data;
         (*count)++;
@@ -1231,6 +1296,11 @@ static int parse_text_tool_calls(const char *text, const jval *tools, int allow_
     free_parsed_tool_calls(calls, *count);
     *count = 0;
     return -1;
+}
+
+static int parse_text_tool_calls(const char *text, const jval *tools, int allow_unclosed_outer,
+                                 parsed_tool_call *calls, int *count) {
+    return parse_text_tool_calls_ex(text, tools, allow_unclosed_outer, calls, count, NULL);
 }
 
 static int is_explicit_zero_predict(const jval *req) {
@@ -1724,6 +1794,7 @@ typedef struct {
     int                      in_think;
     int                      in_tool;
     int                      invalid_tool;
+    const char              *tool_issue;   /* fixed diagnostic label, never request text */
     int                      require_tool;
     const char              *forced_tool;
     const jval              *request_tools;       /* borrowed for this request only */
@@ -2027,13 +2098,17 @@ static int try_emit_text_tool_calls(stream_gen_state *st, size_t tag_off, int al
         memchr(st->content_buf.data, 0, st->content_buf.len)) return 0;
     parsed_tool_call calls[MAX_TOOL_CALLS];
     int count = 0;
-    if (parse_text_tool_calls(st->content_buf.data + tag_off, st->request_tools,
-                              allow_unclosed_outer, calls, &count) != 0) {
+    tool_parse_diag diag = {0};
+    if (parse_text_tool_calls_ex(st->content_buf.data + tag_off, st->request_tools,
+                                 allow_unclosed_outer, calls, &count, &diag) != 0) {
+        st->tool_issue = diag.why;
         return 0;
     }
+    if (diag.schema_mismatch) st->tool_issue = "schema_mismatch";
     if (!tool_choice_matches(st, calls, count)) {
         free_parsed_tool_calls(calls, count);
         st->invalid_tool = 1;
+        st->tool_issue = "forced_choice_mismatch";
         return -1;
     }
     size_t keep_len = tag_off;
@@ -2082,6 +2157,7 @@ static int on_server_token(int token_id, int index, void *user_data) {
     if (st->is_chat) {
         if (st->in_tool && (token_id == st->sp->id_think_start || token_id == st->sp->id_think_end)) {
             st->invalid_tool = 1;
+            st->tool_issue = "think_marker_in_call";
             return 1;
         }
         if (token_id == st->sp->id_think_start) {
@@ -2113,28 +2189,36 @@ static int on_server_token(int token_id, int index, void *user_data) {
             }
             if (!st->request_tools || opening == st->in_tool) {
                 st->invalid_tool = 1;
+                st->tool_issue = !st->request_tools ? "no_declared_tools"
+                               : opening ? "nested_call" : "unopened_call_end";
                 return 1;
             }
             st->in_tool = opening;
             if (opening) return 0;
             parsed_tool_call calls[MAX_TOOL_CALLS];
             int count = 0;
+            tool_parse_diag diag = {0};
             const char *xml = st->tool_cur_xml.data;
             if (xml) xml_skip_space(&xml);
             if (!xml || st->n_pending >= MAX_TOOL_CALLS || strncmp(xml, "<function=", 10) ||
                 memchr(st->tool_cur_xml.data, 0, st->tool_cur_xml.len) ||
-                parse_text_tool_calls(xml, st->request_tools, 0, calls, &count) ||
+                parse_text_tool_calls_ex(xml, st->request_tools, 0, calls, &count, &diag) ||
                 count != 1 || !tool_choice_matches(st, calls, count)) {
+                st->tool_issue = st->n_pending >= MAX_TOOL_CALLS ? "too_many_calls"
+                               : !xml || strncmp(xml, "<function=", 10) ? "not_function_markup"
+                               : diag.why ? diag.why : count != 1 ? "multiple_functions"
+                               : "forced_choice_mismatch";
                 free_parsed_tool_calls(calls, count);
                 st->invalid_tool = 1;
                 return 1;
             }
+            if (diag.schema_mismatch) st->tool_issue = "schema_mismatch";
             st->pending[st->n_pending++] = calls[0];
             jbuf_free(&st->tool_cur_xml);
             return 0;
         }
         if (tokenizer_is_special(st->tok, token_id)) {
-            if (st->in_tool) st->invalid_tool = 1;
+            if (st->in_tool) { st->invalid_tool = 1; st->tool_issue = "special_token_in_call"; }
             return st->invalid_tool;
         }
     } else if (tokenizer_is_special(st->tok, token_id)) {
@@ -2144,7 +2228,7 @@ static int on_server_token(int token_id, int index, void *user_data) {
     char piece[1024];
     size_t piece_n = 0;
     if (tokenizer_decode(st->tok, &token_id, 1, piece, sizeof(piece), &piece_n) != 0 || !piece_n) {
-        if (st->in_tool) st->invalid_tool = 1;
+        if (st->in_tool) { st->invalid_tool = 1; st->tool_issue = "undecodable_token_in_call"; }
         return st->invalid_tool;
     }
 
@@ -2176,11 +2260,16 @@ static void finish_chat_tools(stream_gen_state *st, const qwen4_generate_result 
              * become a successful prose-only reply on parse failure. */
             size_t pos = (size_t)tag;
             while (pos && (st->content_buf.data[pos-1] == ' ' || st->content_buf.data[pos-1] == '\t')) pos--;
-            if (!pos || st->content_buf.data[pos-1] == '\n') st->invalid_tool = 1;
+            if (!pos || st->content_buf.data[pos-1] == '\n') {
+                st->invalid_tool = 1;
+                if (!st->tool_issue) st->tool_issue = "text_markup";
+            } else {
+                st->tool_issue = NULL; /* prose that merely mentions markup */
+            }
         }
         return;
     }
-    if (tag >= 0) { st->invalid_tool = 1; return; } /* ambiguous mixed batch */
+    if (tag >= 0) { st->invalid_tool = 1; st->tool_issue = "mixed_native_text_batch"; return; }
     if (flush_safe_content(st, 1)) return;
     for (int i = 0; i < st->n_pending; i++) {
         parsed_tool_call call = st->pending[i];
@@ -3218,7 +3307,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             " think_loops=%" PRIu64 " output_loop=%d finish=%s cause=%s max_tokens=%d"
             " limit_source=%s thinking_budget=%d started_thinking=%d in_think=%d eos_redirect=%d tools=%d"
             " same_turn_penalty_tokens=%zu prior_penalty_tokens=%zu"
-            " stream=%d send_failed=%d prefill_tps=%.2f decode_ms=%.1f\n",
+            " stream=%d send_failed=%d prefill_tps=%.2f decode_ms=%.1f tool_issue=%s"
+            " prefix_common=%zu\n",
             req_id, gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
             gres.prefill_ms, gres.generated_tokens, pred_tps, gres.target_passes,
             gres.ngram_accepted, gres.ngram_offered, gres.mtp_accepted, gres.mtp_offered,
@@ -3230,7 +3320,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             gp.n_same_turn_tokens, gp.n_prior_assistant_tokens, stream,
             __atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE),
             gres.prefill_ms > 0 ? 1000.0 * gres.evaluated_prompt_tokens / gres.prefill_ms : 0.0,
-            gres.decode_ms);
+            gres.decode_ms, st.tool_issue ? st.tool_issue : "none", gres.prefix_common_tokens);
 
     stream_gen_state_cleanup(&st);
     free(prompt_tv.ids);
@@ -4455,7 +4545,8 @@ static int test_termination(void) {
 #define VERIFY(expr) do { if (!(expr)) { fprintf(stderr, "termination test failed: %s:%d: %s\n", \
                                         __FILE__, __LINE__, #expr); return 1; } } while (0)
     const char *schema = "[{\"function\":{\"name\":\"bash\",\"parameters\":{\"required\":[\"command\"],"
-                         "\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}}}}}]";
+                         "\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"},"
+                         "\"edits\":{\"type\":\"array\"}}}}}]";
     jval *tools = json_parse(schema, strlen(schema));
     VERIFY(tools);
     qwen4_special_ids sp = {.id_tool_start = 1, .id_tool_end = 2, .id_think_start = 3, .id_think_end = 4};
@@ -4471,22 +4562,73 @@ static int test_termination(void) {
     const char *bad[] = {
         "<function=bash><parameter=command>abc",
         "<function=bash><parameter=command>abc</parameter>",
-        "<function=undeclared></function>", "<function=bash></function>",
-        "<function=bash><parameter=command>a</parameter><parameter=command>b</parameter></function>",
-        "<function=bash><parameter=command>a</parameter><parameter=timeout>true</parameter></function>",
-        "<function=bash><parameter=command>a</parameter><parameter=timeout>1.5</parameter></function>"
+        "<function=undeclared></function>",
+        "<function=bash><parameter=command>a</parameter><parameter=command>b</parameter></function>"
     };
+    const char *bad_why[] = {"unclosed_parameter", "unclosed_call", "undeclared_function",
+                             "duplicate_or_invalid_arguments"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
         stream_gen_state st = base;
         VERIFY(!on_server_content(&st, bad[i], strlen(bad[i])));
         finish_chat_tools(&st, &eos);
-        VERIFY(st.invalid_tool && !st.n_tools);
+        VERIFY(st.invalid_tool && !st.n_tools && st.tool_issue && !strcmp(st.tool_issue, bad_why[i]));
         stream_gen_state_cleanup(&st);
         st = base;
         VERIFY(!on_server_token(1, 0, &st));
         jbuf_append_str(&st.tool_cur_xml, bad[i]);
         VERIFY(on_server_token(2, 1, &st) && st.invalid_tool && !st.n_tools);
+        VERIFY(st.tool_issue && !strcmp(st.tool_issue, bad_why[i]));
         VERIFY(!classify_termination(&st, &cb, 0, 0).finish);
+        stream_gen_state_cleanup(&st);
+    }
+    /* Complete calls to a declared function are published even when they do
+     * not satisfy the schema: the caller's validator returns a correctable
+     * tool error instead of the whole turn failing after a long prefill. */
+    const char *lenient[][2] = {
+        {"<function=bash></function>", "{}"},
+        {"<function=bash><parameter=command>a</parameter><parameter=timeout>true</parameter></function>",
+         "{\"command\":\"a\",\"timeout\":true}"},
+        {"<function=bash><parameter=command>a</parameter><parameter=timeout>1.5</parameter></function>",
+         "{\"command\":\"a\",\"timeout\":1.5}"},
+        {"<function=bash><parameter=command>a</parameter><parameter=timeout>ten</parameter></function>",
+         "{\"command\":\"a\",\"timeout\":\"ten\"}"},
+        {"<function=bash><parameter=command>a</parameter><parameter=description>x</parameter></function>",
+         "{\"command\":\"a\",\"description\":\"x\"}"},
+    };
+    for (size_t i = 0; i < sizeof(lenient)/sizeof(*lenient); i++) {
+        for (int native = 0; native <= 1; native++) {
+            stream_gen_state st = base;
+            if (native) {
+                VERIFY(!on_server_token(1, 0, &st));
+                jbuf_append_str(&st.tool_cur_xml, lenient[i][0]);
+                VERIFY(!on_server_token(2, 1, &st) && st.n_pending == 1);
+            } else {
+                VERIFY(!on_server_content(&st, lenient[i][0], strlen(lenient[i][0])));
+            }
+            finish_chat_tools(&st, &eos);
+            VERIFY(!st.invalid_tool && st.n_tools == 1);
+            VERIFY(!strcmp(st.tools[0].arguments_json, lenient[i][1]));
+            VERIFY(st.tool_issue && !strcmp(st.tool_issue, "schema_mismatch"));
+            VERIFY(!strcmp(classify_termination(&st, &eos, 0, 0).finish, "tool_calls"));
+            stream_gen_state_cleanup(&st);
+        }
+    }
+    {
+        /* Literal newlines inside JSON strings are escaped, not rejected. */
+        const char *raw = "<function=bash><parameter=command>a</parameter><parameter=edits>\n"
+                          "[{\"old\":\"x\ny\",\"new\":\"\tz\\\"q\"}]\n</parameter></function>";
+        stream_gen_state st = base;
+        VERIFY(!on_server_token(1, 0, &st));
+        jbuf_append_str(&st.tool_cur_xml, raw);
+        VERIFY(!on_server_token(2, 1, &st));
+        finish_chat_tools(&st, &eos);
+        VERIFY(st.n_tools == 1 && !st.tool_issue);
+        jval *args = json_parse(st.tools[0].arguments_json, strlen(st.tools[0].arguments_json));
+        const jval *edits = jobj_get(args, "edits");
+        VERIFY(edits && edits->type == J_ARR && edits->count == 1);
+        VERIFY(!strcmp(jobj_str(edits->items[0], "old"), "x\ny"));
+        VERIFY(!strcmp(jobj_str(edits->items[0], "new"), "\tz\"q"));
+        jval_free(args);
         stream_gen_state_cleanup(&st);
     }
     stream_gen_state st = base;
@@ -4548,7 +4690,7 @@ static int test_termination(void) {
     const char *mixed = "<tool_calls><function=bash><parameter=command>abc</parameter></function></tool_calls>";
     VERIFY(!on_server_content(&st, mixed, strlen(mixed)) && !st.n_tools);
     finish_chat_tools(&st, &eos);
-    VERIFY(st.invalid_tool && !st.n_tools);
+    VERIFY(st.invalid_tool && !st.n_tools && !strcmp(st.tool_issue, "mixed_native_text_batch"));
     stream_gen_state_cleanup(&st);
     for (int thinking = 0; thinking <= 1; thinking++) {
         st = base;
@@ -4718,7 +4860,8 @@ static int run_tool_xml_self_tests(void) {
     stream_gen_state_cleanup(&st);
     if (!ok3) { fprintf(stderr, "[self-test] FAIL case 3\n"); jval_free(tools); return 1; }
 
-    /* 4. Reject undeclared tools, mid-parameter truncation, and JSON schema type mismatches. */
+    /* 4. Reject undeclared tools and mid-parameter truncation. A complete call
+     * with a schema type mismatch is passed on for the caller to validate. */
     parsed_tool_call bad[MAX_TOOL_CALLS];
     int count = 0;
     const char *undeclared =
@@ -4732,8 +4875,13 @@ static int run_tool_xml_self_tests(void) {
     const char *wrong_type =
         "<tool_calls><block><invoke name=\"bash\"><parameter name=\"timeout\">\"10\"</parameter>"
         "</invoke></block></tool_calls>";
-    int r_wtype = parse_text_tool_calls(wrong_type, tools, 1, bad, &count);
-    if (r_und == 0 || r_trunc == 0 || r_wtype == 0 || count != 0) {
+    tool_parse_diag wdiag = {0};
+    int r_wtype = parse_text_tool_calls_ex(wrong_type, tools, 1, bad, &count, &wdiag);
+    int ok_wtype = r_wtype == 0 && count == 1 && wdiag.schema_mismatch &&
+                   strcmp(bad[0].arguments_json, "{\"timeout\":\"10\"}") == 0;
+    free_parsed_tool_calls(bad, count);
+    count = 0;
+    if (r_und == 0 || r_trunc == 0 || !ok_wtype) {
         fprintf(stderr, "[self-test] FAIL case 4\n");
         jval_free(tools);
         return 1;

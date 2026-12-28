@@ -448,11 +448,21 @@ int main(void) {
             CHECK(ckpt_record_tokens(c, ids, c->pos, CKPT_ROLE_BLOCK, 1, 1) == 0);
         }
     }
-    for (int pos = 25856; pos <= 26624; pos += 256) {
+    /* Edits anywhere in older history must keep most of the prefix. Pure LRU
+     * kept only the newest ~24 blocks, so an edit before ~20K reused nothing. */
+    int worst = 0;
+    for (int pos = 256; pos <= 26624; pos += 128) {
         ids[pos] = 123;
-        CHECK(qwen4_session_longest_prefix_hit(&s, ids, length) == (size_t)pos);
+        size_t hit = qwen4_session_longest_prefix_hit(&s, ids, length);
+        CHECK(hit <= (size_t)pos);
+        if (pos - (int)hit > worst) worst = pos - (int)hit;
         ids[pos] = 0;
     }
+    printf("checkpoint coverage: worst re-prefill %d tokens over 26624\n", worst);
+    CHECK(worst <= 26624 / 8);
+    ids[26624] = 123;
+    CHECK(qwen4_session_longest_prefix_hit(&s, ids, length) == 26624);
+    ids[26624] = 0;
     int full = session_find_exact_ckpt(&s, ids, 26624);
     CHECK(full >= 0);
     setenv("QWEN4_COMPACT_HC", "1", 1);

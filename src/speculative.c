@@ -2378,13 +2378,42 @@ static int session_alloc_ckpt_idx(qwen4_session *sess) {
         /* Inline snapshots are reserved together, before the forward pass sets
          * their positions. Never recycle an in-flight reservation as a low
          * priority victim: that aliases multiple GDN snapshots to one slot. */
+        int min_prio = INT_MAX;
+        for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++)
+            if (sess->ckpts[i]->pos >= 0 && sess->ckpts[i]->priority < min_prio)
+                min_prio = sess->ckpts[i]->priority;
+        if (min_prio == INT_MAX) return -1;
+        /* Within the lowest tier, keep coverage rather than only the newest
+         * positions. Pure LRU during a long prefill retains just the last
+         * ~QWEN4_MAX_CHECKPOINTS blocks, so a client that edits older history
+         * loses the entire prefix. Evict the checkpoint whose removal leaves the
+         * smallest gap; the highest position in the tier is never chosen while
+         * there is an alternative. Ties fall back to LRU. Positions are compared
+         * across branches; a stale sibling simply costs one extra prefill gap. */
+        long best_gap = LONG_MAX;
+        int top = -1;
         for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
-            if (sess->ckpts[i]->pos < 0) continue;
-            if (slot < 0 || sess->ckpts[i]->priority < sess->ckpts[slot]->priority ||
-                (sess->ckpts[i]->priority == sess->ckpts[slot]->priority &&
-                 sess->ckpt_stamp[i] < sess->ckpt_stamp[slot])) slot = i;
+            const qwen4_state_checkpoint *c = sess->ckpts[i];
+            if (c->pos >= 0 && c->priority == min_prio &&
+                (top < 0 || c->pos > sess->ckpts[top]->pos)) top = i;
         }
-        if (slot < 0) return -1;
+        for (int i = 0; i < QWEN4_MAX_CHECKPOINTS; i++) {
+            const qwen4_state_checkpoint *c = sess->ckpts[i];
+            if (c->pos < 0 || c->priority != min_prio || i == top) continue;
+            long prev = 0, next = LONG_MAX;
+            for (int j = 0; j < QWEN4_MAX_CHECKPOINTS; j++) {
+                const qwen4_state_checkpoint *o = sess->ckpts[j];
+                if (j == i || o->pos < 0) continue;
+                if (o->pos <= c->pos && o->pos > prev) prev = o->pos;
+                if (o->pos > c->pos && o->pos < next) next = o->pos;
+            }
+            long gap = next == LONG_MAX ? LONG_MAX - 1 : next - prev;
+            if (gap < best_gap || (gap == best_gap && sess->ckpt_stamp[i] < sess->ckpt_stamp[slot])) {
+                best_gap = gap;
+                slot = i;
+            }
+        }
+        if (slot < 0) slot = top;
     }
     if (slot == sess->lineage_base_slot) sess->lineage_base_slot = -1;
     if (slot == sess->lineage_prev_out_slot) sess->lineage_prev_out_slot = -1;
@@ -2619,6 +2648,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                sess->tokens[live_lcp] == prompt_tokens[live_lcp]) {
             live_lcp++;
         }
+        res.prefix_common_tokens = live_lcp;
 
         /* Scan ALL saved checkpoints (including preserved sibling branches!) for longest exact match */
         int best_slot = -1;
