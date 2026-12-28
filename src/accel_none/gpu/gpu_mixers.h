@@ -1,6 +1,8 @@
 #pragma once
-static inline int gpu_wants_gdn(int rows) { (void)rows; return 0; }
-static inline int gpu_sparse_rows(int pos, int rows) { (void)pos; (void)rows; return 0; }
+static inline int gpu_wants_gdn(int rows, int prefill) { (void)rows; (void)prefill; return 0; }
+static inline int gpu_sparse_rows(int pos, int rows, int prefill) {
+    (void)pos; (void)rows; (void)prefill; return 0;
+}
 static inline int gpu_gdn(const float *conv, const float *gates, const float *betas,
                           const float *initial, float *state, float *core, int rows,
                           int ns, const int *indices, float *const *snapshots) {

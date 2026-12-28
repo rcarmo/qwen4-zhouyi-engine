@@ -2822,17 +2822,17 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         if (prefill_only) {
             /* Zero-head background KV/GDN/MTP pre-warming (`max_tokens == 0`, Web UI `preEncode`):
              * skips the 248,320-row `output.weight` LM head matmul completely! */
-            p_rc = forward_pass_run_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
-                                             0, NULL, chunk_h,
-                                             n_snaps, snap_indices, snap_ptrs);
+            p_rc = forward_pass_run_prefill_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                                     0, NULL, chunk_h,
+                                                     n_snaps, snap_indices, snap_ptrs);
         } else if (is_last_chunk && fast_greedy) {
-            p_rc = forward_pass_run_greedy_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+            p_rc = forward_pass_run_prefill_greedy_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
                                                     0, &prefill_argmax, chunk_h,
                                                     n_snaps, snap_indices, snap_ptrs);
         } else {
-            p_rc = forward_pass_run_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
-                                             0, is_last_chunk ? logits_buf : NULL, chunk_h,
-                                             n_snaps, snap_indices, snap_ptrs);
+            p_rc = forward_pass_run_prefill_multi_ex(sess->engine, prompt_tokens + cursor, (int) chunk,
+                                                     0, is_last_chunk ? logits_buf : NULL, chunk_h,
+                                                     n_snaps, snap_indices, snap_ptrs);
         }
         sess->engine->on_block_step   = NULL;
         sess->engine->block_step_user = NULL;

@@ -15,9 +15,38 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#include <time.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+typedef struct {
+    double proj_ms, conv_ms, rec_ms, snap_ms, stream_ms, out_ms;
+    size_t calls, rows, snap_slabs, snap_bytes, active_bytes;
+    int active;
+} ssm_profile_state;
+static _Thread_local ssm_profile_state g_ssm_prof;
+
+static double ssm_prof_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
+}
+
+void ssm_profile_reset(void) {
+    memset(&g_ssm_prof, 0, sizeof(g_ssm_prof));
+    g_ssm_prof.active = getenv("QWEN4_PROFILE_GDN") != NULL;
+}
+
+void ssm_profile_report(int seq_len, double total_ms) {
+    if (!g_ssm_prof.active || g_ssm_prof.calls == 0) return;
+    fprintf(stderr,
+            "profile gdn(T=%d): total=%.3fms proj=%.3fms conv=%.3fms rec=%.3fms snap=%.3fms stream=%.3fms out=%.3fms calls=%zu rows=%zu snap_slabs=%zu snap_mb=%.2f active_mb=%.2f\n",
+            seq_len, total_ms, g_ssm_prof.proj_ms, g_ssm_prof.conv_ms, g_ssm_prof.rec_ms,
+            g_ssm_prof.snap_ms, g_ssm_prof.stream_ms, g_ssm_prof.out_ms,
+            g_ssm_prof.calls, g_ssm_prof.rows, g_ssm_prof.snap_slabs,
+            g_ssm_prof.snap_bytes / (1024.0 * 1024.0), g_ssm_prof.active_bytes / (1024.0 * 1024.0));
+}
 
 static float silu_f32(float x) {
     return x / (1.0f + expf(-x));
@@ -1591,13 +1620,18 @@ static void ssm_shared_ws_dtor(void) {
 #endif
 
 static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
-                        int seq_len, int tree_fork, int n_snaps, const int *snap_indices,
-                        qwen4_ssm_snapshot *const *out_snaps) {
+                        int seq_len, int tree_fork, int prefill, int n_snaps,
+                        const int *snap_indices, qwen4_ssm_snapshot *const *out_snaps) {
     if (n_snaps < 0 || n_snaps > QWEN4_MAX_INLINE_SNAPS) return -1;
     if (n_snaps > 0 && (!snap_indices || !out_snaps)) return -1;
     if (!ctx || !input || !output || !state_cache || seq_len <= 0) return -1;
     if (tree_fork && (seq_len != 3 || n_snaps < 1 || snap_indices[0] != 0 || !out_snaps[0])) return -1;
     qwen4_recurrent_state *state = (qwen4_recurrent_state *) state_cache;
+    const int prof = getenv("QWEN4_PROFILE_GDN") != NULL;
+    /* The owning inference thread's state is shared explicitly with its OpenMP
+     * workers; concurrent sessions retain independent accounting. */
+    ssm_profile_state *prof_state = &g_ssm_prof;
+    double t_prof = prof ? ssm_prof_now_ms() : 0.0;
     float qkvz_stack[4 * 12288];
     float ba_stack[4 * 64];
     float conv_stack[4 * QWEN4_SSM_CONV_CHANNELS];
@@ -1688,7 +1722,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                 const float *x = input + npu_rows * 2048u;
                 float *y = qkvz + npu_rows * 12288u;
                 if (!npu_qkv_pending || gpu_try_input_tail(&ctx->gpu_input, x, NULL,
-                        ctx->qkv_gate_weight, y, tail_m, 12288u) != 0) {
+                        ctx->qkv_gate_weight, y, tail_m, 12288u, prefill) != 0) {
                     cpu_tail_rc = matmul_any_f32(x, ctx->qkv_gate_weight, ctx->qkv_gate_type,
                                                   y, tail_m, 12288u, 2048u);
                 }
@@ -1703,6 +1737,13 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         }
     }
 
+    if (prof) {
+        double t = ssm_prof_now_ms();
+        prof_state->proj_ms += t - t_prof;
+        prof_state->calls++;
+        prof_state->rows += (size_t) seq_len;
+        t_prof = t;
+    }
     float prev_hist[QWEN4_SSM_CONV_HISTORY * QWEN4_SSM_CONV_CHANNELS];
     memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
 
@@ -1710,10 +1751,12 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
     const int need_verify_conv = (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 &&
                                   seq_len > 2 && seq_len <= 128);
-    const int try_gpu_gdn = use_wy_gdn && !tree_fork && !need_verify_conv && gpu_wants_gdn(seq_len);
+    const int try_gpu_gdn = use_wy_gdn && !tree_fork && !need_verify_conv &&
+                            gpu_wants_gdn(seq_len, prefill);
     const int fuse_conv_wy = (use_wy_gdn && !need_verify_conv && !try_gpu_gdn);
 
     if (!fuse_conv_wy && use_wy_gdn) {
+        double t_conv = prof ? ssm_prof_now_ms() : 0.0;
         const size_t n_groups = (size_t) seq_len * 64u; /* 64 * 128 = 8192 */
 #ifdef _OPENMP
 #pragma omp parallel if (!omp_in_parallel() && seq_len >= 1)
@@ -1755,6 +1798,11 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                 cpu_silu_vec(dst, dst, 128, fast_recurrence);
                 if (g < 2 * QWEN4_SSM_K_HEADS) cpu_ssm_l2norm_128(dst, ctx->rms_eps, fast_recurrence);
             }
+        }
+        if (prof) {
+            double t = ssm_prof_now_ms();
+            prof_state->conv_ms += t - t_conv;
+            t_prof = t;
         }
     }
 
@@ -1822,7 +1870,17 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     float *work_base       = state->slabs[work_slab];
 
     const size_t head_elems = (size_t) QWEN4_SSM_STATE_DIM * QWEN4_SSM_STATE_DIM;
+    if (prof) {
+        for (int s = 0; s < n_snaps; s++) {
+            if (snap_bases[s]) {
+                prof_state->snap_slabs++;
+                prof_state->snap_bytes += (size_t) QWEN4_SSM_V_HEADS * head_elems * sizeof(float);
+            }
+        }
+        prof_state->active_bytes += (size_t) QWEN4_SSM_V_HEADS * head_elems * sizeof(float);
+    }
     const float inv_sqrt_dim = 1.0f / sqrtf((float) QWEN4_SSM_STATE_DIM);
+    double t_rec = prof ? ssm_prof_now_ms() : 0.0;
     int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
     if (gpu_wants_dense(seq_len)) fuse_core_q8 = 0;
     uint8_t core_q8[16u * (4096u / 32u) * 34u];
@@ -1970,7 +2028,14 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                                     core[(size_t) t * 4096u + h * 128 + j] = attn * inv_sqrt_dim;
                                     for (int s = 0; s < n_snaps; s++) {
                                         if (snap_bases[s] && snap_indices[s] == t) {
+                                            double ts = prof ? ssm_prof_now_ms() : 0.0;
                                             memcpy(snap_bases[s] + (size_t) h * head_elems + r_off, dst_row, 128u * sizeof(float));
+                                            if (prof) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                                                prof_state->snap_ms += ssm_prof_now_ms() - ts;
+                                            }
                                         }
                                     }
                                 }
@@ -2051,7 +2116,14 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 
                         for (int s = 0; s < n_snaps; s++) {
                             if (snap_bases[s] && snap_indices[s] == c_end - 1) {
+                                double ts = prof ? ssm_prof_now_ms() : 0.0;
                                 memcpy(snap_bases[s] + (size_t) h * head_elems, h_work, head_elems * sizeof(float));
+                                if (prof) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                                    prof_state->snap_ms += ssm_prof_now_ms() - ts;
+                                }
                             }
                         }
                     }
@@ -2116,8 +2188,15 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                             core[(size_t) t * 4096u + h * QWEN4_SSM_STATE_DIM + j] = attn * inv_sqrt_dim;
                             for (int s = 0; s < n_snaps; s++) {
                                 if (snap_bases[s] && snap_indices[s] == t) {
+                                    double ts = prof ? ssm_prof_now_ms() : 0.0;
                                     memcpy(snap_bases[s] + (size_t) h * head_elems + r_off,
                                            dst_row, QWEN4_SSM_STATE_DIM * sizeof(float));
+                                    if (prof) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                                        prof_state->snap_ms += ssm_prof_now_ms() - ts;
+                                    }
                                 }
                             }
                         }
@@ -2241,8 +2320,15 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                 /* Export any chunk-boundary `vllm#75424` snapshots (`63, 127, 191, 255, ...`) */
                 for (int s = 0; s < n_snaps; s++) {
                     if (snap_bases[s] && snap_indices[s] == c_end - 1) {
+                        double ts = prof ? ssm_prof_now_ms() : 0.0;
                         memcpy(snap_bases[s] + (size_t) h * head_elems,
                                h_work, head_elems * sizeof(float));
+                        if (prof) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                            prof_state->snap_ms += ssm_prof_now_ms() - ts;
+                        }
                     }
                 }
             }
@@ -2266,6 +2352,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 #else
             int tid = 0, nth = 1;
 #endif
+            double th_snap_ms = 0.0, th_active_ms = 0.0;
             for (int t = tid; t < seq_len; t += nth) {
                 const float *ba_t = ba + (size_t) t * 64u;
                 float *gates_t = gates + (size_t) t * QWEN4_SSM_V_HEADS;
@@ -2337,12 +2424,24 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                         while (next_s < n_snaps && snap_indices[next_s] == t) {
                             if (snap_bases[next_s]) {
                                 float *s_dst = snap_bases[next_s] + (size_t) h * head_elems + r_off;
-                                cpu_gdn_stream128(s_dst, cur_dst, 1);
+                                if (prof) {
+                                    double ts = ssm_prof_now_ms();
+                                    cpu_gdn_stream128(s_dst, cur_dst, 1);
+                                    th_snap_ms += ssm_prof_now_ms() - ts;
+                                } else {
+                                    cpu_gdn_stream128(s_dst, cur_dst, 1);
+                                }
                             }
                             next_s++;
                         }
                     }
-                    cpu_gdn_stream128(dst_row, row_l1, stream_work);
+                    if (prof) {
+                        double ts = ssm_prof_now_ms();
+                        cpu_gdn_stream128(dst_row, row_l1, stream_work);
+                        th_active_ms += ssm_prof_now_ms() - ts;
+                    } else {
+                        cpu_gdn_stream128(dst_row, row_l1, stream_work);
+                    }
                 }
             }
             cpu_gdn_sfence(n_snaps > 0 || stream_work);
@@ -2364,9 +2463,24 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                     }
                 }
             }
+            if (prof) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                prof_state->snap_ms += th_snap_ms;
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                prof_state->stream_ms += th_active_ms;
+            }
         }
     }
 
+    if (prof) {
+        double t = ssm_prof_now_ms();
+        prof_state->rec_ms += t - t_rec;
+        t_prof = t;
+    }
     if (work_slab != old_slab) {
         ssm_cow_release_slab(state, old_slab);
     }
@@ -2408,6 +2522,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         ctx->verify_len = need;
     }
 
+    double t_out = prof ? ssm_prof_now_ms() : 0.0;
     if (ctx->out_type == GGML_T_Q8_0) {
         if (fuse_core_q8) {
             if (matmul_q8_0_prequant_cpu(core_q8, (const uint8_t *) ctx->out_weight,
@@ -2419,6 +2534,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         }
     } else if (matmul_any_f32(core, ctx->out_weight, ctx->out_type, output,
                               (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+    if (prof) prof_state->out_ms += ssm_prof_now_ms() - t_out;
     rc = 0;
 out:
     if (claimed_ws) __atomic_store_n(&g_ssm_ws_busy, 0, __ATOMIC_RELEASE);
@@ -2429,13 +2545,21 @@ out:
 int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                      int seq_len, int n_snaps, const int *snap_indices,
                      qwen4_ssm_snapshot *const *out_snaps) {
-    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, n_snaps, snap_indices, out_snaps);
+    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, 0,
+                        n_snaps, snap_indices, out_snaps);
+}
+
+int ssm_run_prefill_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                             int seq_len, int n_snaps, const int *snap_indices,
+                             qwen4_ssm_snapshot *const *out_snaps) {
+    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, 1,
+                        n_snaps, snap_indices, out_snaps);
 }
 
 int ssm_run_tree2_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                      qwen4_ssm_snapshot *out_snap0) {
     const int s0 = 0;
-    return ssm_run_impl(ctx, input, output, state_cache, 3, 1, 1, &s0, &out_snap0);
+    return ssm_run_impl(ctx, input, output, state_cache, 3, 1, 0, 1, &s0, &out_snap0);
 }
 
 static int ssm_fast_forward_from(const ssm_ctx *ctx, void *state_cache, int start_step, int count) {
@@ -3159,10 +3283,11 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
 }
 
 static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
-                         int pos_offset, int seq_len, int tree_fork);
+                         int pos_offset, int seq_len, int tree_fork, int prefill);
 
 static int attention_run_impl(attention_ctx *ctx, const float *input, float *output,
-                              void *kv_cache, int pos_offset, int seq_len, int tree_fork) {
+                              void *kv_cache, int pos_offset, int seq_len, int tree_fork,
+                              int prefill) {
     if (!ctx || !input || !output || !kv_cache || pos_offset < 0 || seq_len <= 0) return -1;
     if (tree_fork && seq_len != 3) return -1;
     qwen4_attention_state *st = (qwen4_attention_state *) kv_cache;
@@ -3261,7 +3386,8 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
                 const uint8_t *x = in_q8 + npu_q_rows * in_q8_row;
                 float *y = qfull + npu_q_rows * qn;
                 size_t rows = (size_t)seq_len - npu_q_rows;
-                if (gpu_try_input_tail(&ctx->gpu_input, NULL, x, ctx->q_weight, y, rows, qn) != 0 &&
+                if (gpu_try_input_tail(&ctx->gpu_input, NULL, x, ctx->q_weight, y, rows, qn,
+                                       prefill) != 0 &&
                     matmul_q8_0_prequant(x, ctx->q_weight, y, rows, qn, 2048) != 0) {
                     kv_rc = -1;
                 }
@@ -3358,7 +3484,7 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
     }
     if (end_tokens > st->max_touched) st->max_touched = end_tokens;
 
-    if (attention_mix(ctx, st, pos_offset, seq_len, tree_fork) != 0) goto out;
+    if (attention_mix(ctx, st, pos_offset, seq_len, tree_fork, prefill) != 0) goto out;
 
     if (ctx->output_type == GGML_T_Q8_0) {
         if (run_coop_out_q8_0(ctx->npu, use_npu_qsa, ctx->block_idx * 2 + 1,
@@ -3390,8 +3516,8 @@ static int attention_cpu_tail(void *arg) {
  * remain identical. Send only the sparse suffix when a chunk crosses the
  * first dropped pool. The CPU scores the earlier rows concurrently. */
 static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
-                         int pos_offset, int seq_len, int tree_fork) {
-    int count = tree_fork ? 0 : gpu_sparse_rows(pos_offset, seq_len);
+                         int pos_offset, int seq_len, int tree_fork, int prefill) {
+    int count = tree_fork ? 0 : gpu_sparse_rows(pos_offset, seq_len, prefill);
     if (count && ctx->indexer_top_k == 2048 && ctx->indexer_kpool == 4) {
         int first = seq_len - count;
         int *selection = calloc((size_t)count * 2052u, sizeof(int));
@@ -3775,12 +3901,17 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
 
 int attention_run(attention_ctx *ctx, const float *input, float *output,
                   void *kv_cache, int pos_offset, int seq_len) {
-    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0);
+    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0, 0);
+}
+
+int attention_run_prefill(attention_ctx *ctx, const float *input, float *output,
+                          void *kv_cache, int pos_offset, int seq_len) {
+    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0, 1);
 }
 
 int attention_run_tree2(attention_ctx *ctx, const float *input, float *output,
                         void *kv_cache, int pos_offset) {
-    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, 3, 1);
+    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, 3, 1, 0);
 }
 
 int attention_commit_tree2_branch2(const attention_ctx *ctx, void *kv_cache, int pos_t0) {

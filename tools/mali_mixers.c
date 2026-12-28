@@ -62,8 +62,9 @@ static int check_gdn(void) {
 
 static int check_sparse(int pos) {
     enum { rows=97 };
-    int split = gpu_sparse_rows(pos, rows);
+    int split = gpu_sparse_rows(pos, rows, 1);
     REQUIRE(split > 0 && split <= rows);
+    REQUIRE(gpu_sparse_rows(pos, rows, 0) == 0);
     attention_ctx ctx={.indexer_kpool=4,.indexer_top_k=2048,.indexer_dim=128,.indexer_heads=4};
     int cells=pos+rows;
     qwen4_attention_state *st=qwen4_attention_state_create(cells);
@@ -99,7 +100,11 @@ static int check_sparse(int pos) {
     }
     uint64_t before = qwen4_vk_mix_count(VK_MIX_SPARSE);
     memset(ctx.scratch_attnflat,0xff,sizeof(ref));
-    REQUIRE(!attention_mix(&ctx, st, pos, rows, 0));
+    REQUIRE(!attention_mix(&ctx, st, pos, rows, 0, 0)); /* decode: CPU only */
+    REQUIRE(qwen4_vk_mix_count(VK_MIX_SPARSE) == before);
+    REQUIRE(!compare(ctx.scratch_attnflat,ref,rows*4096,"decode CPU sparse"));
+    memset(ctx.scratch_attnflat,0xff,sizeof(ref));
+    REQUIRE(!attention_mix(&ctx, st, pos, rows, 0, 1)); /* prefill: sparse GPU */
     REQUIRE(qwen4_vk_mix_count(VK_MIX_SPARSE) == before + 1);
     REQUIRE(!compare(ctx.scratch_attnflat,ref,rows*4096,"integrated sparse"));
     attention_cleanup(&ctx);
@@ -116,8 +121,19 @@ int main(int argc, char **argv) {
     REQUIRE(!qwen4_xe_enable());
     REQUIRE(!check_gdn());
     REQUIRE(!check_sparse(8192));
-    REQUIRE(gpu_sparse_rows(2044, 8) == 1);
-    REQUIRE(gpu_sparse_rows(2043, 8) == 0);
+    REQUIRE(gpu_sparse_rows(2044, 8, 1) == 1);
+    REQUIRE(gpu_sparse_rows(2043, 8, 1) == 0);
+    REQUIRE(gpu_sparse_rows(2044, 8, 0) == 0);
+    REQUIRE(gpu_sparse_rows(8192, 1, 0) == 0);
+    REQUIRE(gpu_sparse_rows(8192, 8, 0) == 0);
+    REQUIRE(gpu_sparse_rows(8192, 9, 0) == 0);
+    REQUIRE(gpu_sparse_rows(8192, 128, 0) == 0);
+    REQUIRE(gpu_sparse_rows(8192, 128, 1) > 0);
+    setenv("QWEN4_MALI_GDN","1",1);
+    REQUIRE(gpu_wants_gdn(32, 1));
+    REQUIRE(!gpu_wants_gdn(32, 0));
+    REQUIRE(!gpu_wants_gdn(128, 0));
+    REQUIRE(gpu_wants_gdn(128, 1));
     REQUIRE(!check_sparse(32768));
     puts("PASS: Mali GDN and 8K/32K sparse attention");
     return 0;
