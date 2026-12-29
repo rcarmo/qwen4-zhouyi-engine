@@ -1795,6 +1795,8 @@ typedef struct {
     int                      in_tool;
     int                      invalid_tool;
     const char              *tool_issue;   /* fixed diagnostic label, never request text */
+    const char              *tool_recovery; /* native_eos / text_close, or NULL */
+    int                      visible_errors; /* Web UI: also show failures as text */
     int                      require_tool;
     const char              *forced_tool;
     const jval              *request_tools;       /* borrowed for this request only */
@@ -2079,7 +2081,7 @@ static int publish_tool_call(stream_gen_state *st, parsed_tool_call tc) {
     jbuf_append_str(&chunk, ",\"arguments\":");
     jbuf_append_json_str(&chunk, tc.arguments_json);
     jbuf_append_str(&chunk, "}}]},\"finish_reason\":null}]}\n\n");
-    int rc = chunk.data ? st_send_locked(st, chunk.data, chunk.len) : -1;
+    int rc = chunk.data && !chunk.oom ? st_send_locked(st, chunk.data, chunk.len) : -1;
     jbuf_free(&chunk);
     if (rc != 0) __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     return rc;
@@ -2140,6 +2142,57 @@ static int on_server_content(stream_gen_state *st, const char *piece, size_t pie
     return flush_safe_content(st, 0) != 0;
 }
 
+/* Close the current native `<tool_call>` body. Returns nonzero on a rejected
+ * call (st->invalid_tool set), 0 when the call is queued for clean EOS. */
+static int close_native_tool(stream_gen_state *st) {
+    parsed_tool_call calls[MAX_TOOL_CALLS];
+    int count = 0;
+    tool_parse_diag diag = {0};
+    st->in_tool = 0;
+    const char *xml = st->tool_cur_xml.data;
+    if (xml) xml_skip_space(&xml);
+    if (!xml || st->n_pending >= MAX_TOOL_CALLS || strncmp(xml, "<function=", 10) ||
+        memchr(st->tool_cur_xml.data, 0, st->tool_cur_xml.len) ||
+        parse_text_tool_calls_ex(xml, st->request_tools, 0, calls, &count, &diag) ||
+        count != 1 || !tool_choice_matches(st, calls, count)) {
+        st->tool_issue = st->n_pending >= MAX_TOOL_CALLS ? "too_many_calls"
+                       : !xml || strncmp(xml, "<function=", 10) ? "not_function_markup"
+                       : memchr(st->tool_cur_xml.data, 0, st->tool_cur_xml.len) ? "embedded_nul"
+                       : diag.why ? diag.why : count != 1 ? "multiple_functions"
+                       : "forced_choice_mismatch";
+        free_parsed_tool_calls(calls, count);
+        st->invalid_tool = 1;
+        return 1;
+    }
+    if (diag.schema_mismatch) st->tool_issue = "schema_mismatch";
+    st->pending[st->n_pending++] = calls[0];
+    jbuf_free(&st->tool_cur_xml);
+    return 0;
+}
+
+/* The model sometimes closes a native call with plain `</tool_call>` text, or
+ * ends the turn right after `</function>` without any close marker. Accept
+ * either only directly after a complete `</function>`; otherwise the call is
+ * still open. Strips the textual close marker from the buffer. */
+static int native_tool_body_complete(jbuf *b, int strip_text_close) {
+    if (!b->data) return 0;
+    size_t n = b->len;
+    while (n && isspace((unsigned char) b->data[n - 1])) n--;
+    static const char close[] = "</tool_call>", fn[] = "</function>";
+    const size_t cl = sizeof(close) - 1, fl = sizeof(fn) - 1;
+    size_t body = n;
+    if (n >= cl && !memcmp(b->data + n - cl, close, cl)) {
+        body = n - cl;
+        while (body && isspace((unsigned char) b->data[body - 1])) body--;
+    } else if (strip_text_close) {
+        return 0;
+    }
+    if (body < fl || memcmp(b->data + body - fl, fn, fl)) return 0;
+    b->len = body;
+    b->data[body] = '\0';
+    return 1;
+}
+
 static int on_server_token(int token_id, int index, void *user_data) {
     stream_gen_state *st = (stream_gen_state *) user_data;
     if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return 1;
@@ -2187,6 +2240,16 @@ static int on_server_token(int token_id, int index, void *user_data) {
                                              st->tool_xml_skip_until, NULL) >= 0) {
                 return on_server_content(st, "</tool_call>", sizeof("</tool_call>") - 1);
             }
+            /* A predecessor closed only by `</tool_call>` text is finalized
+             * when the next native call opens; anything else is nested. */
+            if (opening && st->in_tool && st->request_tools &&
+                native_tool_body_complete(&st->tool_cur_xml, 1)) {
+                st->tools_from_text = 1;
+                st->tool_recovery = "text_close";
+                if (close_native_tool(st)) return 1;
+                st->in_tool = 1;
+                return 0;
+            }
             if (!st->request_tools || opening == st->in_tool) {
                 st->invalid_tool = 1;
                 st->tool_issue = !st->request_tools ? "no_declared_tools"
@@ -2195,27 +2258,7 @@ static int on_server_token(int token_id, int index, void *user_data) {
             }
             st->in_tool = opening;
             if (opening) return 0;
-            parsed_tool_call calls[MAX_TOOL_CALLS];
-            int count = 0;
-            tool_parse_diag diag = {0};
-            const char *xml = st->tool_cur_xml.data;
-            if (xml) xml_skip_space(&xml);
-            if (!xml || st->n_pending >= MAX_TOOL_CALLS || strncmp(xml, "<function=", 10) ||
-                memchr(st->tool_cur_xml.data, 0, st->tool_cur_xml.len) ||
-                parse_text_tool_calls_ex(xml, st->request_tools, 0, calls, &count, &diag) ||
-                count != 1 || !tool_choice_matches(st, calls, count)) {
-                st->tool_issue = st->n_pending >= MAX_TOOL_CALLS ? "too_many_calls"
-                               : !xml || strncmp(xml, "<function=", 10) ? "not_function_markup"
-                               : diag.why ? diag.why : count != 1 ? "multiple_functions"
-                               : "forced_choice_mismatch";
-                free_parsed_tool_calls(calls, count);
-                st->invalid_tool = 1;
-                return 1;
-            }
-            if (diag.schema_mismatch) st->tool_issue = "schema_mismatch";
-            st->pending[st->n_pending++] = calls[0];
-            jbuf_free(&st->tool_cur_xml);
-            return 0;
+            return close_native_tool(st);
         }
         if (tokenizer_is_special(st->tok, token_id)) {
             if (st->in_tool) { st->invalid_tool = 1; st->tool_issue = "special_token_in_call"; }
@@ -2251,7 +2294,18 @@ static int on_server_token(int token_id, int index, void *user_data) {
 static void finish_chat_tools(stream_gen_state *st, const qwen4_generate_result *r) {
     if (!st->is_chat || !st->request_tools || st->n_tools || !r->stopped_eos ||
         st->hit_stop_seq || r->stopped_callback || r->stopped_loop || st->in_think ||
-        st->in_tool || st->invalid_tool || __atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
+        st->invalid_tool || __atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
+    /* EOS right after a complete `</function>` closes the call. */
+    if (st->in_tool) {
+        if (!native_tool_body_complete(&st->tool_cur_xml, 0)) {
+            st->tool_issue = "eos_in_call";
+            return;
+        }
+        /* Never replay noncanonical markup as cached token IDs. */
+        st->tools_from_text = 1;
+        st->tool_recovery = "native_eos";
+        if (close_native_tool(st)) return;
+    }
     ssize_t tag = find_unquoted_tool_xml_start(st->content_buf.data, st->content_buf.len,
                                               st->tool_xml_skip_until, NULL);
     if (!st->n_pending) {
@@ -2269,7 +2323,11 @@ static void finish_chat_tools(stream_gen_state *st, const qwen4_generate_result 
         }
         return;
     }
-    if (tag >= 0) { st->invalid_tool = 1; st->tool_issue = "mixed_native_text_batch"; return; }
+    if (tag >= 0 || tool_tag_guard_tail(st->content_buf.data, st->content_buf.len)) {
+        st->invalid_tool = 1;
+        st->tool_issue = "mixed_native_text_batch";
+        return;
+    }
     if (flush_safe_content(st, 1)) return;
     for (int i = 0; i < st->n_pending; i++) {
         parsed_tool_call call = st->pending[i];
@@ -2316,6 +2374,21 @@ static void send_generation_error(stream_gen_state *st, const char *cause) {
     if (!st->stream) {
         send_openai_error(st->client_fd, 500, "Internal Server Error", "server_error", cause);
         return;
+    }
+    if (st->visible_errors && st->is_chat) {
+        /* The bundled Web UI ignores top-level SSE `error` events. Include a
+         * visible note on conversation-scoped streams, but preserve the error
+         * event (and the standard unscoped API response). */
+        const char *why = !strcmp(cause, "incomplete_tool") ? "the model ended inside a tool call"
+                        : !strcmp(cause, "invalid_tool") ? "the model produced an invalid tool call"
+                        : !strcmp(cause, "eos_in_reasoning") ? "the model ended while still reasoning"
+                        : !strcmp(cause, "reasoning_only") ? "the model reasoned but gave no answer"
+                        : !strcmp(cause, "missing_required_tool") ? "the required tool call was not made"
+                        : "the server could not complete the reply";
+        char note[192];
+        int m = snprintf(note, sizeof(note), "\n\n**Generation stopped:** %s (`%s`). Please retry.", why, cause);
+        if (m > 0 && (size_t)m < sizeof(note)) (void) sse_send_chat_delta(st, "content", note, (size_t)m);
+        if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
     }
     char event[256];
     int n = snprintf(event, sizeof(event),
@@ -3149,6 +3222,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         if (!st.forced_tool) st.request_tools = NULL;
     }
     st.stream               = stream;
+    st.visible_errors       = conv_id && conv_id[0];
     st.timings_per_token    = timings_per_token;
     st.raw_reasoning_inline = raw_reasoning_inline;
     st.client_fd            = client_fd;
@@ -3249,7 +3323,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
         if (include_usage) append_usage_and_timings(&fin, &gres);
         jbuf_append_str(&fin, "}\n\ndata: [DONE]\n\n");
-        if (fin.data) (void) st_send_locked(&st, fin.data, fin.len);
+        if (fin.data && !fin.oom) (void) st_send_locked(&st, fin.data, fin.len);
+        else send_generation_error(&st, "buffer_error");
         jbuf_free(&fin);
     } else {
         jbuf resp;
@@ -3295,7 +3370,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         }
         append_usage_and_timings(&resp, &gres);
         jbuf_append_str(&resp, "}");
-        if (resp.data) send_json_response(client_fd, 200, "OK", resp.data, resp.len);
+        if (resp.data && !resp.oom) send_json_response(client_fd, 200, "OK", resp.data, resp.len);
+        else send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "buffer_error");
         jbuf_free(&resp);
     }
 
@@ -3308,7 +3384,7 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             " limit_source=%s thinking_budget=%d started_thinking=%d in_think=%d eos_redirect=%d tools=%d"
             " same_turn_penalty_tokens=%zu prior_penalty_tokens=%zu"
             " stream=%d send_failed=%d prefill_tps=%.2f decode_ms=%.1f tool_issue=%s"
-            " prefix_common=%zu\n",
+            " prefix_common=%zu tool_recovery=%s open_call=%d pending_calls=%d call_bytes=%zu\n",
             req_id, gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
             gres.prefill_ms, gres.generated_tokens, pred_tps, gres.target_passes,
             gres.ngram_accepted, gres.ngram_offered, gres.mtp_accepted, gres.mtp_offered,
@@ -3320,7 +3396,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             gp.n_same_turn_tokens, gp.n_prior_assistant_tokens, stream,
             __atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE),
             gres.prefill_ms > 0 ? 1000.0 * gres.evaluated_prompt_tokens / gres.prefill_ms : 0.0,
-            gres.decode_ms, st.tool_issue ? st.tool_issue : "none", gres.prefix_common_tokens);
+            gres.decode_ms, st.tool_issue ? st.tool_issue : "none", gres.prefix_common_tokens,
+            st.tool_recovery ? st.tool_recovery : "none", st.in_tool, st.n_pending, st.tool_cur_xml.len);
 
     stream_gen_state_cleanup(&st);
     free(prompt_tv.ids);
@@ -4550,10 +4627,13 @@ static int test_termination(void) {
     jval *tools = json_parse(schema, strlen(schema));
     VERIFY(tools);
     qwen4_special_ids sp = {.id_tool_start = 1, .id_tool_end = 2, .id_think_start = 3, .id_think_end = 4};
-    char *bytes[] = {"<function=bash><parameter=command>123</parameter></function>"};
-    uint16_t lengths[] = {(uint16_t)strlen(bytes[0])};
-    int32_t types[] = {1};
-    qwen_tokenizer tok = {.count = 1, .bytes = bytes, .lengths = lengths, .types = types};
+    /* IDs 1-4 are special markers; 5-7 are textual closes (whole and split). */
+    char *bytes[] = {"<function=bash><parameter=command>123</parameter></function>", "", "", "", "",
+                     "\n</tool_call>", "\n</tool", "_call>"};
+    uint16_t lengths[8];
+    for (int i = 0; i < 8; i++) lengths[i] = (uint16_t)strlen(bytes[i]);
+    int32_t types[] = {1, 3, 3, 3, 3, 1, 1, 1};
+    qwen_tokenizer tok = {.count = 8, .bytes = bytes, .lengths = lengths, .types = types};
     for (int i = 0; i < 128; i++) tok.cp_to_byte[i] = i;
     stream_gen_state base = {.is_chat = 1, .request_tools = tools, .tok = &tok, .sp = &sp,
                              .req_id = "test", .model_name = "fixture"};
@@ -4629,6 +4709,109 @@ static int test_termination(void) {
         VERIFY(!strcmp(jobj_str(edits->items[0], "old"), "x\ny"));
         VERIFY(!strcmp(jobj_str(edits->items[0], "new"), "\tz\"q"));
         jval_free(args);
+        stream_gen_state_cleanup(&st);
+    }
+    {
+        /* Native call ended by EOS straight after `</function>`, or closed by
+         * plain `</tool_call>` text: both are complete and published. */
+        stream_gen_state st = base;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st) && st.in_tool);
+        finish_chat_tools(&st, &eos);
+        VERIFY(!st.invalid_tool && !st.in_tool && st.n_tools == 1);
+        VERIFY(!strcmp(st.tools[0].arguments_json, "{\"command\":\"123\"}"));
+        VERIFY(!strcmp(classify_termination(&st, &eos, 0, 0).finish, "tool_calls"));
+        VERIFY(st.tools_from_text && !strcmp(st.tool_recovery, "native_eos"));
+        stream_gen_state_cleanup(&st);
+        /* Plain-text close, then EOS: recovered at EOS only. */
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st));
+        VERIFY(!on_server_token(6, 2, &st) && st.in_tool && !st.n_pending);
+        VERIFY(!on_server_token(7, 3, &st) && st.in_tool && !st.n_pending);
+        finish_chat_tools(&st, &eos);
+        VERIFY(st.n_tools == 1 && !strcmp(classify_termination(&st, &eos, 0, 0).finish, "tool_calls"));
+        stream_gen_state_cleanup(&st);
+        /* Text close followed by trailing bytes, a duplicate close, or a cut:
+         * nothing is published. */
+        const int bad_tails[][3] = {{5, 0, -1}, {5, 5, -1}, {0, -1, -1}};
+        for (size_t k = 0; k < 3; k++) {
+            st = base;
+            VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st));
+            for (int j = 0; j < 3 && bad_tails[k][j] >= 0; j++)
+                VERIFY(!on_server_token(bad_tails[k][j], 2 + j, &st));
+            finish_chat_tools(&st, &eos);
+            VERIFY(!st.n_tools && classify_termination(&st, &eos, 0, 0).finish == NULL);
+            stream_gen_state_cleanup(&st);
+        }
+        /* Text-closed call followed by a native call: both published. */
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st) && !on_server_token(5, 2, &st));
+        VERIFY(!on_server_token(1, 3, &st) && st.in_tool && st.n_pending == 1);
+        VERIFY(!on_server_token(0, 4, &st) && !on_server_token(2, 5, &st) && st.n_pending == 2);
+        finish_chat_tools(&st, &eos);
+        VERIFY(st.n_tools == 2 && !strcmp(st.tool_recovery, "text_close") && st.tools_from_text);
+        stream_gen_state_cleanup(&st);
+        /* A complete first call, then a second cut mid-body: nothing. */
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st) && !on_server_token(2, 2, &st));
+        VERIFY(!on_server_token(1, 3, &st));
+        jbuf_append_str(&st.tool_cur_xml, "<function=bash><parameter=command>12");
+        finish_chat_tools(&st, &eos);
+        VERIFY(!st.n_tools && !strcmp(st.tool_issue, "eos_in_call"));
+        stream_gen_state_cleanup(&st);
+        /* A stop string spanning the text close keeps the call unpublished. */
+        st = base;
+        strcpy(st.stops[0], "tool_call"); st.stop_lens[0] = 9; st.n_stops = 1;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st));
+        VERIFY(!on_server_token(6, 2, &st) && !st.hit_stop_seq);
+        VERIFY(on_server_token(7, 3, &st) && st.hit_stop_seq);
+        finish_chat_tools(&st, &cb);
+        VERIFY(!st.n_tools);
+        stream_gen_state_cleanup(&st);
+        /* A partial textual opening cannot follow a completed native call. */
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st) && !on_server_token(2, 2, &st));
+        VERIFY(!on_server_content(&st, "<tool_cal", 9));
+        finish_chat_tools(&st, &eos);
+        VERIFY(!st.n_tools && st.invalid_tool && !strcmp(st.tool_issue, "mixed_native_text_batch"));
+        stream_gen_state_cleanup(&st);
+        /* Forced choice still applies on recovery. */
+        st = base;
+        st.forced_tool = "read";
+        VERIFY(!on_server_token(1, 0, &st) && !on_server_token(0, 1, &st));
+        finish_chat_tools(&st, &eos);
+        VERIFY(!st.n_tools && st.invalid_tool && !strcmp(st.tool_issue, "forced_choice_mismatch"));
+        stream_gen_state_cleanup(&st);
+        /* Embedded NUL is labelled. */
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st));
+        jbuf_append_mem(&st.tool_cur_xml, "<function=bash>\0", 16);
+        VERIFY(on_server_token(2, 1, &st) && st.invalid_tool && !strcmp(st.tool_issue, "embedded_nul"));
+        stream_gen_state_cleanup(&st);
+        /* Web UI requests also get a visible note before the error event. */
+        for (int ui = 0; ui <= 1; ui++) {
+            int fd[2];
+            VERIFY(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+            st = base;
+            st.stream = 1;
+            st.client_fd = fd[0];
+            st.visible_errors = ui;
+            send_generation_error(&st, "incomplete_tool");
+            close(fd[0]);
+            char wire[2048] = {0};
+            VERIFY(recv(fd[1], wire, sizeof(wire) - 1, MSG_WAITALL) > 0);
+            close(fd[1]);
+            VERIFY(strstr(wire, "\"error\"") && strstr(wire, "data: [DONE]"));
+            VERIFY((strstr(wire, "Generation stopped") != NULL) == ui);
+            VERIFY(!strstr(wire, "tool_calls"));
+            stream_gen_state_cleanup(&st);
+        }
+        /* EOS inside a parameter is still incomplete and never published. */
+        st = base;
+        VERIFY(!on_server_token(1, 0, &st));
+        jbuf_append_str(&st.tool_cur_xml, "<function=bash><parameter=command>12");
+        finish_chat_tools(&st, &eos);
+        VERIFY(!st.n_tools && st.in_tool && !strcmp(st.tool_issue, "eos_in_call"));
+        VERIFY(!strcmp(classify_termination(&st, &eos, 0, 0).cause, "incomplete_tool"));
         stream_gen_state_cleanup(&st);
     }
     stream_gen_state st = base;
