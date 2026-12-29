@@ -400,8 +400,24 @@ endif
 
 # Bun-only offline verification of vendored UI assets and license notices.
 BUN_BIN ?= $(shell command -v bun 2>/dev/null || printf '%s' '/var/opt/piclaw/releases/piclaw-4.0.10-linux-x64-baseline-03cae157/bun/bin/bun')
+# Keep CPU-only builds available on machines without Bun. When present,
+# generate a runnable sibling UI; never serve the unpatched vendor capture.
+.PHONY: build-webui
+ifneq ($(shell command -v "$(BUN_BIN)" 2>/dev/null),)
+all: build-webui
+serve-cix-xe serve-cix-cpu: build-webui
+endif
+build-webui: | $(BUILD)
+	$(RUN_ENV) && [[ $$(realpath -e "$(BUILD)") == "$$PROJECT_TMP_ROOT"/build/* ]] && \
+		root=$$(mktemp -d "$(BUILD)/ui-stage.XXXXXXXX") && \
+		trap 'rm -rf "$$root"' EXIT && \
+		"$(BUN_BIN)" scripts/generate-integrity-webui.mjs webui "$$root/webui" && \
+		if test -e "$(BUILD)/webui"; then mv "$(BUILD)/webui" "$$root/old"; fi && \
+		mv "$$root/webui" "$(BUILD)/webui"
+
 check-webui:
 	$(RUN_ENV) && "$(BUN_BIN)" tools/webui_notices.ts --check
+	$(RUN_ENV) && "$(BUN_BIN)" scripts/check-integrity-webui.mjs
 
 STAGE_DIR ?= $(HOME)/.local/lib/qwen4-zhouyi-engine
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
@@ -425,15 +441,15 @@ serve-cix-xe: $(BUILD)/engine_server
 .PHONY: serve-cix-cpu serve-cix-xe
 
 # Stage self-contained runtime (binaries + pinned q4m assets + Web UI) outside /tmp
-stage-runtime: $(BUILD)/engine_server $(BUILD)/engine_main
+stage-runtime: $(BUILD)/engine_server $(BUILD)/engine_main check-webui build-webui
 	mkdir -p "$(STAGE_DIR)/bin"
 	install -m 0755 "$(BUILD)/engine_server" "$(STAGE_DIR)/bin/engine_server.new"
 	install -m 0755 "$(BUILD)/engine_main"   "$(STAGE_DIR)/bin/engine_main.new"
 	mv -f "$(STAGE_DIR)/bin/engine_server.new" "$(STAGE_DIR)/bin/engine_server"
 	mv -f "$(STAGE_DIR)/bin/engine_main.new"   "$(STAGE_DIR)/bin/engine_main"
 	rm -rf "$(STAGE_DIR)/assets.new" "$(STAGE_DIR)/webui.new"
+	cp -a "$(BUILD)/webui" "$(STAGE_DIR)/webui.new"
 	cp -a assets "$(STAGE_DIR)/assets.new"
-	cp -a webui  "$(STAGE_DIR)/webui.new"
 	rm -rf "$(STAGE_DIR)/assets" "$(STAGE_DIR)/webui"
 	mv -f "$(STAGE_DIR)/assets.new" "$(STAGE_DIR)/assets"
 	mv -f "$(STAGE_DIR)/webui.new"  "$(STAGE_DIR)/webui"

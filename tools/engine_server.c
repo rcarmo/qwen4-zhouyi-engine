@@ -894,22 +894,13 @@ static const assistant_reply_entry *lookup_reply_cache(
         const char *content, size_t content_len,
         const char *reasoning, size_t reasoning_len) {
     if (!cache) return NULL;
-    const char *tc = NULL, *tr = NULL;
-    size_t tcl = 0, trl = 0;
-    trim_span(content, content_len, &tc, &tcl);
-    trim_span(reasoning, reasoning_len, &tr, &trl);
-
     for (int i = 0; i < REPLY_CACHE_SLOTS; i++) {
         const assistant_reply_entry *e = &cache[i];
         if (!e->valid || !reply_tools_match(e, calls)) continue;
         if (!keep_turn_think && e->reasoning_len > 0) continue;
-        const char *ec = NULL, *er = NULL;
-        size_t ecl = 0, erl = 0;
-        trim_span(e->content, e->content_len, &ec, &ecl);
-        trim_span(e->reasoning, e->reasoning_len, &er, &erl);
-        if (ecl != tcl || (keep_turn_think && erl != trl)) continue;
-        if (tcl > 0 && memcmp(ec, tc, tcl) != 0) continue;
-        if (keep_turn_think && trl > 0 && memcmp(er, tr, trl) != 0) continue;
+        if (e->content_len != content_len || (content_len && memcmp(e->content, content, content_len))) continue;
+        if (keep_turn_think && (e->reasoning_len != reasoning_len ||
+            (reasoning_len && memcmp(e->reasoning, reasoning, reasoning_len)))) continue;
         return e;
     }
     return NULL;
@@ -1359,6 +1350,17 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
     const jval *messages = jobj_get(req, "messages");
     if (!messages || messages->type != J_ARR || messages->count == 0) return -1;
 
+    const int resume = jobj_bool(req, "continue_final_message", 0);
+    const jval *last = messages->items[messages->count - 1u];
+    const char *role_final = jobj_str(last, "role");
+    const jval *calls_final = jobj_get(last, "tool_calls");
+    if (resume && (jobj_bool(req, "add_generation_prompt", 0) || !role_final ||
+                   strcmp(role_final, "assistant") || !jobj_str(last, "content") ||
+                   !*jobj_str(last, "content") || (calls_final && calls_final->count))) {
+        if (out_err_msg) *out_err_msg = "Continue requires a nonempty final assistant text without tool calls or a generation prompt";
+        return -1;
+    }
+
     /* Default `preserve_thinking = 1` keeps multi-turn token sequences 100% append-only so
      * follow-up user turns after tool loops hit the live KV/GDN cache in ~0.4s instead of
      * invalidating 1.5K-2K post-tool tokens (`preserve_thinking: false` remains explicit opt-in). */
@@ -1550,6 +1552,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
             tv_push_id(tv, sp->id_im_end);
             tv_push_text(tv, tok, "\n");
         } else if (strcmp(role, "assistant") == 0) {
+            const int continuing = resume && i + 1 == messages->count;
             const int keep_turn_think = preserve_thinking || ((ssize_t) i > last_user_idx);
             jbuf rbuf;
             jbuf_init(&rbuf);
@@ -1559,6 +1562,12 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                 extract_content_text(rv, &rbuf);
             }
 
+            if (rbuf.oom || cbuf.oom || (cbuf.len && memchr(cbuf.data, 0, cbuf.len)) ||
+                (rbuf.len && memchr(rbuf.data, 0, rbuf.len))) {
+                jbuf_free(&rbuf);
+                jbuf_free(&cbuf);
+                return -1;
+            }
             const jval *tcalls = jobj_get(m, "tool_calls");
             const int has_tcalls = (tcalls && tcalls->type == J_ARR && tcalls->count > 0);
             const assistant_reply_entry *cached_rep = lookup_reply_cache(
@@ -1578,13 +1587,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                     tv_push_id(tv, cached_rep->body_ids[k]);
                 }
             } else {
-                const char *tr = NULL, *tc = NULL;
-                size_t trl = 0, tcl = 0;
-                if (rbuf.data && rbuf.len > 0) trim_span(rbuf.data, rbuf.len, &tr, &trl);
-                if (trl > 0) {
-                    char *rtrim = strndup(tr, trl);
-                    if (rtrim) { tv_push_text(tv, tok, rtrim); free(rtrim); }
-                }
+                if (rbuf.len) tv_push_text(tv, tok, rbuf.data);
                 tv_push_id(tv, sp->id_think_end);
 
                 /* Canonicalize any historical unparsed `<tool_calls><block><invoke>` text in
@@ -1592,7 +1595,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                 parsed_tool_call hist_calls[MAX_TOOL_CALLS];
                 int hist_n = 0;
                 size_t c_use_len = cbuf.len;
-                if (!has_tcalls && active_tools && cbuf.data && cbuf.len > 0) {
+                if (!continuing && !has_tcalls && active_tools && cbuf.data && cbuf.len > 0) {
                     const char *unused_close = NULL;
                     ssize_t tag_off = find_unquoted_tool_xml_start(cbuf.data, cbuf.len, 0, &unused_close);
                     if (tag_off >= 0 &&
@@ -1600,10 +1603,9 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                         c_use_len = (size_t) tag_off;
                     }
                 }
-                if (cbuf.data && c_use_len > 0) trim_span(cbuf.data, c_use_len, &tc, &tcl);
-                if (tcl > 0) {
-                    char *ctrim = strndup(tc, tcl);
-                    if (ctrim) { tv_push_text(tv, tok, ctrim); free(ctrim); }
+                if (c_use_len) {
+                    cbuf.data[c_use_len] = 0;
+                    tv_push_text(tv, tok, cbuf.data);
                 }
                 if (has_tcalls) {
                     for (size_t k = 0; k < tcalls->count; k++) {
@@ -1619,16 +1621,20 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                     free_parsed_tool_calls(hist_calls, hist_n);
                 }
             }
+            /* Continue inside the visible body. Do not teach the sampler that
+             * the partial reply is a completed tool step, or start a new turn. */
+            if (continuing) {
+                jbuf_free(&rbuf);
+                jbuf_free(&cbuf);
+                *out_starts_in_think = 0;
+                return tv->err ? -1 : 0;
+            }
             if (!tv->err && tv->len > asst_tok_start) {
                 size_t body0 = asst_tok_start;
                 for (size_t k = asst_tok_start; k < tv->len; k++) {
                     if (tv->ids[k] == sp->id_think_end) { body0 = k + 1u; break; }
                 }
-                /* Check if this assistant turn belongs to the ACTIVE user turn (`i > last_user_idx`)
-                 * AND its subsequent tool result(s) succeeded without `"error"`: if so, record into
-                 * `out_same_turn` so `chatcmpl-5` never re-writes `chatcmpl-4`'s prose or re-edits
-                 * the same file after a successful edit! Failed tool calls go into `out_prior_asst`
-                 * (`allowed = 40`) so the model can still issue a corrected retry once. */
+                /* Keep failed retries out of the same-turn opt-in DRY window. */
                 int in_active_turn = ((ssize_t) i > last_user_idx);
                 int tool_failed = 0;
                 if (in_active_turn && has_tcalls) {
@@ -1644,7 +1650,8 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
                 }
                 tok_vec *dst_tv = (in_active_turn && !tool_failed && out_same_turn)
                                 ? out_same_turn : out_prior_asst;
-                if (dst_tv) {
+                if (dst_tv && body0 < tv->len) {
+                    if (dst_tv->len) tv_push_id(dst_tv, -1); /* penalty-only span boundary */
                     for (size_t k = body0; k < tv->len; k++) tv_push_id(dst_tv, tv->ids[k]);
                     if (dst_tv->len > 2048u) {
                         size_t drop = dst_tv->len - 2048u;
@@ -1682,7 +1689,7 @@ static int encode_chat_prompt(server_ctx *srv, const qwen_tokenizer *tok, const 
     const char *last_role = (last_msg && last_msg->type == J_OBJ) ? jobj_str(last_msg, "role") : NULL;
     const int preencode_hist = is_explicit_zero_predict(req) && last_role &&
                                (strcmp(last_role, "assistant") == 0 || strcmp(last_role, "tool") == 0);
-    if (preencode_hist) {
+    if (preencode_hist || !jobj_bool(req, "add_generation_prompt", 1)) {
         *out_starts_in_think = 0;
         return tv->err ? -1 : 0;
     }
@@ -1796,7 +1803,6 @@ typedef struct {
     int                      invalid_tool;
     const char              *tool_issue;   /* fixed diagnostic label, never request text */
     const char              *tool_recovery; /* native_eos / text_close, or NULL */
-    int                      visible_errors; /* Web UI: also show failures as text */
     int                      require_tool;
     const char              *forced_tool;
     const jval              *request_tools;       /* borrowed for this request only */
@@ -1867,6 +1873,13 @@ static void append_timings_fields(jbuf *b,
     jbuf_append_str(b, "}");
 }
 
+enum { STOP_WRITE = 1, STOP_PEER, STOP_COMPLETION };
+static void request_stop(qwen4_session *sess, int source) {
+    int clear = 0;
+    (void)__atomic_compare_exchange_n(&sess->cancel_requested, &clear, source, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
 static int st_send_locked(stream_gen_state *st, const char *data, size_t len) {
     if (!st || !data || len == 0) return -1;
     if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return -1;
@@ -1874,7 +1887,7 @@ static int st_send_locked(stream_gen_state *st, const char *data, size_t len) {
     int rc = __atomic_load_n(&st->send_failed, __ATOMIC_RELAXED) ? -1 : send_all(st->client_fd, data, len);
     if (rc != 0) {
         __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
-        if (st->sess) __atomic_store_n(&st->sess->cancel_requested, 1, __ATOMIC_SEQ_CST);
+        if (st->sess) request_stop(st->sess, STOP_WRITE);
     }
     if (st->write_mu_init) pthread_mutex_unlock(&st->write_mu);
     return rc;
@@ -1906,7 +1919,7 @@ static void on_server_prefill_progress(size_t total_tokens, size_t cached_tokens
     jbuf_printf(&chunk,
                 ",\"prompt_progress\":{\"total\":%zu,\"cache\":%zu,\"processed\":%zu,\"time_ms\":%.0f}}\n\n",
                 total_tokens, cached_tokens, processed_tokens, elapsed_ms);
-    if (!chunk.data) {
+    if (!chunk.data || chunk.oom) {
         __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     } else {
         (void) st_send_locked(st, chunk.data, chunk.len);
@@ -1951,7 +1964,7 @@ static int sse_send_chat_delta(stream_gen_state *st, const char *field_name,
         }
     }
     jbuf_append_str(&chunk, "}\n\n");
-    int rc = chunk.data ? st_send_locked(st, chunk.data, chunk.len) : -1;
+    int rc = chunk.data && !chunk.oom ? st_send_locked(st, chunk.data, chunk.len) : -1;
     jbuf_free(&chunk);
     if (rc != 0) __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     return rc;
@@ -1969,7 +1982,7 @@ static int sse_send_completion_delta(stream_gen_state *st, const char *text, siz
     jbuf_append_str(&chunk, ",\"choices\":[{\"index\":0,\"text\":");
     jbuf_append_json_str_n(&chunk, text, text_len);
     jbuf_append_str(&chunk, ",\"finish_reason\":null}]}\n\n");
-    int rc = chunk.data ? st_send_locked(st, chunk.data, chunk.len) : -1;
+    int rc = chunk.data && !chunk.oom ? st_send_locked(st, chunk.data, chunk.len) : -1;
     jbuf_free(&chunk);
     if (rc != 0) __atomic_store_n(&st->send_failed, 1, __ATOMIC_RELEASE);
     return rc;
@@ -2369,26 +2382,27 @@ static termination classify_termination(const stream_gen_state *st, const qwen4_
     return (termination){"stop", "eos"};
 }
 
+/* On a partial terminal, never flush held tool markup as ordinary code.
+ * Trim incomplete UTF-8 identically for JSON and SSE. */
+static void seal_partial_buffers(stream_gen_state *st) {
+    jbuf *b = &st->content_buf;
+    if (st->request_tools && b->len) {
+        ssize_t tag = find_unquoted_tool_xml_start(b->data, b->len, st->tool_xml_skip_until, NULL);
+        if (tag >= 0) b->len = (size_t)tag;
+        /* A lone `<` or other short prefix may be code, not tool markup. */
+    }
+    b->len -= incomplete_utf8_tail(b->data, b->len);
+    if (b->data) b->data[b->len] = 0;
+    b = &st->reasoning_buf;
+    b->len -= incomplete_utf8_tail(b->data, b->len);
+    if (b->data) b->data[b->len] = 0;
+}
+
 static void send_generation_error(stream_gen_state *st, const char *cause) {
     if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
     if (!st->stream) {
         send_openai_error(st->client_fd, 500, "Internal Server Error", "server_error", cause);
         return;
-    }
-    if (st->visible_errors && st->is_chat) {
-        /* The bundled Web UI ignores top-level SSE `error` events. Include a
-         * visible note on conversation-scoped streams, but preserve the error
-         * event (and the standard unscoped API response). */
-        const char *why = !strcmp(cause, "incomplete_tool") ? "the model ended inside a tool call"
-                        : !strcmp(cause, "invalid_tool") ? "the model produced an invalid tool call"
-                        : !strcmp(cause, "eos_in_reasoning") ? "the model ended while still reasoning"
-                        : !strcmp(cause, "reasoning_only") ? "the model reasoned but gave no answer"
-                        : !strcmp(cause, "missing_required_tool") ? "the required tool call was not made"
-                        : "the server could not complete the reply";
-        char note[192];
-        int m = snprintf(note, sizeof(note), "\n\n**Generation stopped:** %s (`%s`). Please retry.", why, cause);
-        if (m > 0 && (size_t)m < sizeof(note)) (void) sse_send_chat_delta(st, "content", note, (size_t)m);
-        if (__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) return;
     }
     char event[256];
     int n = snprintf(event, sizeof(event),
@@ -2511,13 +2525,12 @@ struct server_ctx {
     int                enable_mtp;
     int                mtp_draft_max;
     float              default_temp;          /* < 0: mode-aware (0.6 think / 0.7 non-think) */
-    float              default_presence_pen;  /* < 0: mode-aware (0.4 think / 1.5 non-think) */
-    float              default_dry_mult;      /* default 0.8 (0 disables default DRY) */
+    float              default_presence_pen;  /* neutral unless configured */
+    float              default_dry_mult;      /* opt-in; independent loop guards stay on */
     int                think_loop_break;      /* default 1 */
     qwen4_ngram_config ngram_cfg;
     _Atomic uint64_t   req_seq;
     char               active_req_id[64];
-    char               active_conv_id[512]; /* X-Conversation-Id, guarded by exec_mu */
     assistant_reply_entry reply_cache[REPLY_CACHE_SLOTS];
     int                reply_cache_next;
     uint64_t           start_ns;
@@ -2749,7 +2762,7 @@ static int server_run_session_generate(server_ctx *srv,
                     char peek_b;
                     ssize_t pr = recv(watch_fd, &peek_b, 1u, MSG_PEEK | MSG_DONTWAIT);
                     if ((pfd.revents & (POLLERR | POLLHUP)) || pr == 0) {
-                        __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
+                        request_stop(&srv->session, STOP_PEER);
                     }
                 }
             } else if (st && st->stream && !__atomic_load_n(&st->send_failed, __ATOMIC_ACQUIRE)) {
@@ -2863,6 +2876,34 @@ static int allow_initial_think_exit(const jval *req, const qwen4_generate_params
     return last && !strcmp(last, "user");
 }
 
+static int dry_breaker_map(const qwen_tokenizer *tok, const jval *req, uint8_t **out) {
+    unsigned char chars[256] = {0};
+    const jval *list = jobj_get(req, "dry_sequence_breakers");
+    if (list) {
+        if (list->type != J_ARR) return -1;
+        for (size_t i = 0; i < list->count; i++) {
+            const jval *v = list->items[i];
+            if (!v || v->type != J_STR || v->slen != 1 || (unsigned char)v->sval[0] >= 128) return -1;
+            chars[(unsigned char)v->sval[0]] = 1;
+        }
+    } else {
+        chars['\n'] = chars[':'] = chars['"'] = chars['*'] = 1;
+    }
+    uint8_t *map = calloc(tok->count, 1);
+    char piece[UINT16_MAX + 1u];
+    if (!map) return -2;
+    for (int id = 0; (size_t)id < tok->count; id++) {
+        if (tokenizer_is_special(tok, id)) { map[id] = 1; continue; }
+        size_t n = 0;
+        if (tokenizer_decode(tok, &id, 1, piece, sizeof(piece), &n)) { free(map); return -2; }
+        for (size_t k = 0; k < n; k++) {
+            if (chars[(unsigned char)piece[k]]) { map[id] = 1; break; }
+        }
+    }
+    *out = map;
+    return 0;
+}
+
 static void fill_sampling_params(const server_ctx *srv, const jval *req,
                                  size_t prompt_len, int is_chat, int starts_in_think,
                                  qwen4_generate_params *gp) {
@@ -2888,11 +2929,8 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
                           ? srv->default_temp
                           : (starts_in_think ? 0.6f : 0.7f);
     const float mode_top_p = starts_in_think ? 0.95f : 0.80f;
-    const float mode_pres  = explicit_zero_temp ? 0.0f
-                           : ((srv->default_presence_pen >= 0.0f)
-                              ? srv->default_presence_pen
-                              : (starts_in_think ? 0.6f : 1.5f));
-    const float mode_rep   = explicit_zero_temp ? 1.0f : 1.05f;
+    const float mode_pres  = explicit_zero_temp ? 0.0f : srv->default_presence_pen;
+    const float mode_rep   = 1.0f;
     const float mode_dry   = explicit_zero_temp ? 0.0f : srv->default_dry_mult;
 
     gp->max_tokens         = max_toks;
@@ -2915,15 +2953,7 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->output_loop_break  = jobj_bool(req, "output_loop_break",
                                        is_chat ? srv->think_loop_break : 0);
 
-    /* Guard already-open Web UI tabs (`backend_sampling: true`) that still hold legacy
-     * `dry_multiplier: 0` or `dry_penalty_last_n: 256` / `repeat_last_n: 64` in localStorage. */
-    if (is_chat && !explicit_zero_temp && jobj_bool(req, "backend_sampling", 0)) {
-        if (gp->dry_multiplier < mode_dry) gp->dry_multiplier = mode_dry;
-        if (gp->dry_penalty_last_n > 0 && gp->dry_penalty_last_n < 2048) gp->dry_penalty_last_n = 2048;
-        if (gp->penalty_last_n > 0 && gp->penalty_last_n < 256) gp->penalty_last_n = 256;
-        if (gp->repeat_penalty < 1.05f) gp->repeat_penalty = 1.05f;
-        if (gp->presence_penalty < 0.5f) gp->presence_penalty = 0.6f;
-    }
+    /* Explicit sampler controls win, including zero and short windows. */
     gp->allow_loop_recovery = is_chat && !jobj_get(req, "tools") && !jobj_get(req, "response_format");
     gp->think_start_id     = srv->sp.id_think_start;
     gp->think_end_id       = srv->sp.id_think_end;
@@ -2931,8 +2961,8 @@ static void fill_sampling_params(const server_ctx *srv, const jval *req,
     gp->end_think_on_eos   = allow_initial_think_exit(req, gp);
     const double seed = jobj_num(req, "seed", -1.0);
     gp->seed = seed >= 0 && seed < 0x1p64 ? (uint64_t) seed : 1000003ULL + srv->req_seq;
-    gp->enable_ngram       = srv->enable_ngram;
-    gp->enable_mtp         = srv->enable_mtp && srv->mtp_ready;
+    gp->enable_ngram       = srv->enable_ngram && jobj_bool(req, "enable_ngram", 1);
+    gp->enable_mtp         = srv->enable_mtp && srv->mtp_ready && jobj_bool(req, "enable_mtp", 1);
     gp->mtp_draft_max      = srv->mtp_draft_max;
     gp->use_prefix_cache   = jobj_bool(req, "cache_prompt", 1);
     gp->ngram              = srv->ngram_cfg;
@@ -2989,7 +3019,7 @@ static int conflicting_probe(const qwen4_session *s, const jval *req, const int 
 }
 
 static void handle_inference_request(server_ctx *srv, int client_fd,
-                                     const char *body, size_t body_len, int is_chat, const char *conv_id) {
+                                     const char *body, size_t body_len, int is_chat) {
     jval *req = json_parse(body, body_len);
     if (!req || req->type != J_OBJ) {
         jval_free(req);
@@ -3138,7 +3168,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             }
             if (include_usage) append_usage_and_timings(&fin, &zres);
             jbuf_append_str(&fin, "}\n\ndata: [DONE]\n\n");
-            if (fin.data) (void) send_all(client_fd, fin.data, fin.len);
+            if (fin.data && !fin.oom) (void) send_all(client_fd, fin.data, fin.len);
+            else send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "buffer_error");
             jbuf_free(&fin);
         } else {
             jbuf resp;
@@ -3153,7 +3184,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             }
             append_usage_and_timings(&resp, &zres);
             jbuf_append_str(&resp, "}");
-            if (resp.data) send_json_response(client_fd, 200, "OK", resp.data, resp.len);
+            if (resp.data && !resp.oom) send_json_response(client_fd, 200, "OK", resp.data, resp.len);
+            else send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "buffer_error");
             jbuf_free(&resp);
         }
         free(prompt_tv.ids);
@@ -3173,10 +3205,6 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     if (is_chat && same_turn_tv.ids && same_turn_tv.len > 0 && gp.dry_multiplier > 1e-6f) {
         gp.same_turn_tokens   = same_turn_tv.ids;
         gp.n_same_turn_tokens = same_turn_tv.len;
-        if (gp.penalty_last_n > 0 && gp.penalty_last_n < 1024) gp.penalty_last_n = 1024;
-        if (gp.repeat_penalty < 1.08f) gp.repeat_penalty = 1.08f;
-        if (gp.frequency_penalty < 0.15f) gp.frequency_penalty = 0.15f;
-        if (gp.presence_penalty < 0.8f) gp.presence_penalty = 0.8f;
     }
     if (gp.reasoning_reuse == QWEN4_REASONING_REUSE_AUTO && is_chat) {
         gp.reasoning_reuse = inferred_reuse;
@@ -3198,6 +3226,22 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         return;
     }
 
+    uint8_t *breakers = NULL;
+    if (gp.dry_multiplier > 1e-6f) {
+        int rc = dry_breaker_map(&srv->tokenizer, req, &breakers);
+        if (rc) {
+            srv->is_processing = 0;
+            pthread_mutex_unlock(&srv->infer_lock);
+            free(prompt_tv.ids); free(prior_asst_tv.ids); free(same_turn_tv.ids);
+            jval_free(req);
+            if (rc == -1) send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                                            "dry_sequence_breakers must be a list of single ASCII characters");
+            else send_openai_error(client_fd, 500, "Internal Server Error", "server_error", "breaker_map");
+            return;
+        }
+        gp.dry_breakers = breakers;
+        gp.dry_breaker_count = srv->tokenizer.count;
+    }
     char req_id[64];
     snprintf(req_id, sizeof(req_id), "%s-%" PRIu64 "-%" PRIx64,
              is_chat ? "chatcmpl" : "cmpl", srv->req_seq, srv->start_ns);
@@ -3222,7 +3266,6 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
         if (!st.forced_tool) st.request_tools = NULL;
     }
     st.stream               = stream;
-    st.visible_errors       = conv_id && conv_id[0];
     st.timings_per_token    = timings_per_token;
     st.raw_reasoning_inline = raw_reasoning_inline;
     st.client_fd            = client_fd;
@@ -3247,14 +3290,12 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             srv->is_processing = 0;
             pthread_mutex_unlock(&srv->infer_lock);
             stream_gen_state_cleanup(&st);
+            free(breakers);
             free(prompt_tv.ids);
             free(prior_asst_tv.ids);
             free(same_turn_tv.ids);
             jval_free(req);
             return;
-        }
-        if (is_chat) {
-            (void) sse_send_chat_delta(&st, NULL, NULL, 0);
         }
     }
 
@@ -3264,9 +3305,9 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     pthread_mutex_lock(&srv->exec_mu);
     __atomic_store_n(&srv->session.force_end_think, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&srv->session.cancel_requested, 0, __ATOMIC_SEQ_CST);
-    snprintf(srv->active_conv_id, sizeof(srv->active_conv_id), "%s", conv_id);
     snprintf(srv->active_req_id, sizeof(srv->active_req_id), "%s", req_id);
     pthread_mutex_unlock(&srv->exec_mu);
+    if (stream && is_chat) (void) sse_send_chat_delta(&st, NULL, NULL, 0);
     qwen4_generate_result gres = {0};
     int *gen_ids = malloc((size_t) gp.max_tokens * sizeof(int));
     int gen_rc = gen_ids ? server_run_session_generate(srv, prompt_tv.ids, prompt_tv.len,
@@ -3277,20 +3318,22 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
     free(same_turn_tv.ids);
     prior_asst_tv.ids = NULL;
     same_turn_tv.ids = NULL;
+    free(breakers);
     /* Close the cancellation window before publishing any deferred tools. */
     pthread_mutex_lock(&srv->exec_mu);
     int cancelled = __atomic_load_n(&srv->session.cancel_requested, __ATOMIC_ACQUIRE);
-    srv->active_req_id[0] = srv->active_conv_id[0] = '\0';
+    srv->active_req_id[0] = '\0';
     pthread_mutex_unlock(&srv->exec_mu);
     st.in_generation = 0;
     st.sess = NULL;
     if (!gen_rc && !cancelled) finish_chat_tools(&st, &gres);
     const termination term = classify_termination(&st, &gres, gen_rc, cancelled);
     const char *finish_reason = term.finish;
+    if (finish_reason && !strcmp(finish_reason, "length")) seal_partial_buffers(&st);
     if (finish_reason && is_chat && gres.generated_tokens > 0) srv->has_chat = 1;
     if (finish_reason && is_chat && gres.stopped_eos && !cancelled && !gres.stopped_loop &&
         !gres.stopped_callback && !st.in_tool && !st.in_think && !st.hit_stop_seq &&
-        !st.tools_from_text && !raw_reasoning_inline) {
+        !st.tools_from_text && !raw_reasoning_inline && !jobj_bool(req, "continue_final_message", 0)) {
         record_reply_cache(srv, starts_in_think, &st,
                            st.content_buf.data ? st.content_buf.data : "", st.content_buf.len,
                            st.reasoning_buf.data ? st.reasoning_buf.data : "", st.reasoning_buf.len,
@@ -3384,7 +3427,8 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             " limit_source=%s thinking_budget=%d started_thinking=%d in_think=%d eos_redirect=%d tools=%d"
             " same_turn_penalty_tokens=%zu prior_penalty_tokens=%zu"
             " stream=%d send_failed=%d prefill_tps=%.2f decode_ms=%.1f tool_issue=%s"
-            " prefix_common=%zu tool_recovery=%s open_call=%d pending_calls=%d call_bytes=%zu\n",
+            " prefix_common=%zu tool_recovery=%s open_call=%d pending_calls=%d call_bytes=%zu"
+            " cancel_source=%s continue=%d dry=%.3g repeat=%.3g presence=%.3g frequency=%.3g head=%s\n",
             req_id, gres.prompt_tokens, gres.cached_tokens, gres.evaluated_prompt_tokens,
             gres.prefill_ms, gres.generated_tokens, pred_tps, gres.target_passes,
             gres.ngram_accepted, gres.ngram_offered, gres.mtp_accepted, gres.mtp_offered,
@@ -3397,7 +3441,11 @@ static void handle_inference_request(server_ctx *srv, int client_fd,
             __atomic_load_n(&st.send_failed, __ATOMIC_ACQUIRE),
             gres.prefill_ms > 0 ? 1000.0 * gres.evaluated_prompt_tokens / gres.prefill_ms : 0.0,
             gres.decode_ms, st.tool_issue ? st.tool_issue : "none", gres.prefix_common_tokens,
-            st.tool_recovery ? st.tool_recovery : "none", st.in_tool, st.n_pending, st.tool_cur_xml.len);
+            st.tool_recovery ? st.tool_recovery : "none", st.in_tool, st.n_pending, st.tool_cur_xml.len,
+            cancelled == STOP_COMPLETION ? "completion" : cancelled == STOP_PEER ? "peer" :
+            cancelled == STOP_WRITE ? "write" : "none", jobj_bool(req, "continue_final_message", 0),
+            gp.dry_multiplier, gp.repeat_penalty, gp.presence_penalty, gp.frequency_penalty,
+            srv->engine.output_q2h ? "compact" : "full");
 
     stream_gen_state_cleanup(&st);
     free(prompt_tv.ids);
@@ -3464,7 +3512,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         "\"temperature\":0.6,\"dynatemp_range\":0.0,\"dynatemp_exponent\":1.0,"
         "\"top_k\":20,\"top_p\":0.95,\"min_p\":0.0,\"top_n_sigma\":-1.0,"
         "\"xtc_probability\":0.0,\"xtc_threshold\":0.1,\"typ_p\":1.0,\"typical_p\":1.0,"
-        "\"repeat_last_n\":256,\"repeat_penalty\":1.05,\"presence_penalty\":0.6,"
+        "\"repeat_last_n\":256,\"repeat_penalty\":1.0,\"presence_penalty\":%.3f,"
         "\"frequency_penalty\":0.0,\"dry_multiplier\":%.2f,\"dry_base\":1.75,"
         "\"dry_allowed_length\":2,\"dry_penalty_last_n\":2048,"
         "\"dry_sequence_breakers\":[\"\\n\",\":\",\"\\\"\",\"*\"],"
@@ -3483,7 +3531,7 @@ static void handle_props(const server_ctx *srv, int client_fd) {
         spec_on ? "true" : "false",
         srv->is_processing ? "true" : "false",
         CHAT_REPLY_DEFAULT, CHAT_REPLY_DEFAULT,
-        (double) srv->default_dry_mult,
+        (double) srv->default_presence_pen, (double) srv->default_dry_mult,
         spec_max);
     jbuf_append_json_str(&b, srv->model_id);
     jbuf_append_str(&b, ",\"model_ftype\":\"Q2_K - Medium\",\"model_path\":");
@@ -3894,15 +3942,15 @@ static int try_serve_webui(const server_ctx *srv, int client_fd,
                         "de.classList.toggle('dark',dark);"
                         "if(dark)de.removeAttribute('data-q4-light');else de.setAttribute('data-q4-light','1');"
                         "de.style.colorScheme=dark?'dark':'light';"
-                        "const V='sigma-speed-v2';"
+                        "const V='sigma-integrity-v3';"
                         "if(localStorage.getItem('LlamaUi.speedProfile')!==V){"
                         "const ov=new Set(JSON.parse(localStorage.getItem('LlamaUi.userOverrides')||'[]'));"
                         "const sp={preEncodeConversation:true,excludeReasoningFromContext:false,"
                         "backend_sampling:true,titleGenerationUseFirstLine:true,titleGenerationUseLLM:false,"
                         "maxImageMPixels:1,liveMarkdownPreview:false,showMessageStats:true,"
                         "alwaysShowMessageStats:true,showAgenticTurnStats:true,"
-                        "dry_multiplier:0.85,dry_base:1.75,dry_allowed_length:2,dry_penalty_last_n:2048,"
-                        "repeat_last_n:256,repeat_penalty:1.05,presence_penalty:0.6};"
+                        "dry_multiplier:0,dry_base:1.75,dry_allowed_length:2,dry_penalty_last_n:2048,"
+                        "repeat_last_n:256,repeat_penalty:1,presence_penalty:0};"
                         "for(const[k,v]of Object.entries(sp))if(!ov.has(k))cfg[k]=v;"
                         "localStorage.setItem('LlamaUi.config',JSON.stringify(cfg));"
                         "if(!localStorage.getItem('LlamaUi.reasoningEffortDefault'))"
@@ -4325,25 +4373,10 @@ static void handle_tools_post(const server_ctx *srv, int client_fd,
     free(resp_json);
 }
 
-/* Web UI sends the conversation/model pair as an encoded query parameter.
- * Do not turn a late cancellation from another tab into a global stop. */
+/* Conversation IDs are reused. Only an exact completion ID can safely stop a request. */
 static int stream_matches(const server_ctx *srv, const char *path, const char *query) {
-    if (!srv->active_req_id[0]) return 0;
-    if (path[10] == '/') return !query && !strcmp(path + 11, srv->active_req_id);
-    if (!query) return 1; /* explicit unscoped stop for the single slot */
-    if (strncmp(query, "conv_id=", 8) || !srv->active_conv_id[0]) return 0;
-    const unsigned char *expected = (const unsigned char *)srv->active_conv_id;
-    for (const char *p = query + 8; *p && *p != '&'; p++) {
-        unsigned char ch = (unsigned char)*p;
-        if (ch == '%') {
-            int hi = hex_digit(p[1]);
-            if (hi < 0 || hex_digit(p[2]) < 0) return 0;
-            ch = (unsigned char)(hi * 16 + hex_digit(p[2]));
-            p += 2;
-        }
-        if (!ch || ch != *expected++) return 0;
-    }
-    return *expected == 0;
+    return !query && srv->active_req_id[0] && !strncmp(path, "/v1/stream/", 11) &&
+           !strcmp(path + 11, srv->active_req_id);
 }
 
 static void handle_client(server_ctx *srv, int client_fd) {
@@ -4479,9 +4512,6 @@ static void handle_client(server_ctx *srv, int client_fd) {
     copy_header_value(hdr_buf, hdr_len, "X-Tool-Cwd", cwd_hdr, sizeof(cwd_hdr));
     copy_header_value(hdr_buf, hdr_len, "X-Resp-Type", resp_type_hdr, sizeof(resp_type_hdr));
     copy_header_value(hdr_buf, hdr_len, "X-Tool-Runtime", runtime_hdr, sizeof(runtime_hdr));
-    char conv_id[513];
-    copy_header_value(hdr_buf, hdr_len, "X-Conversation-Id", conv_id, sizeof(conv_id));
-    if (strlen(conv_id) >= sizeof(srv->active_conv_id)) conv_id[0] = 0;
     free(hdr_buf);
 
     if (strcmp(path, "/props") == 0) {
@@ -4521,7 +4551,7 @@ static void handle_client(server_ctx *srv, int client_fd) {
         if (strcmp(method, "DELETE") == 0) {
             pthread_mutex_lock(&srv->exec_mu);
             int matched = stream_matches(srv, path, qmark ? qmark + 1 : NULL);
-            if (matched) __atomic_store_n(&srv->session.cancel_requested, 1, __ATOMIC_SEQ_CST);
+            if (matched) request_stop(&srv->session, STOP_COMPLETION);
             pthread_mutex_unlock(&srv->exec_mu);
             if (matched) send_json_response(client_fd, 200, "OK", "{\"ok\":true}", 11);
             else send_openai_error(client_fd, 410, "Gone", "stream_gone", "No matching stream");
@@ -4551,10 +4581,10 @@ static void handle_client(server_ctx *srv, int client_fd) {
         handle_detokenize(srv, client_fd, body ? body : "", content_len);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
-        handle_inference_request(srv, client_fd, body ? body : "", content_len, 1, conv_id);
+        handle_inference_request(srv, client_fd, body ? body : "", content_len, 1);
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/completions") == 0 || strcmp(path, "/completions") == 0)) {
-        handle_inference_request(srv, client_fd, body ? body : "", content_len, 0, conv_id);
+        handle_inference_request(srv, client_fd, body ? body : "", content_len, 0);
     } else {
         send_openai_error(client_fd, 404, "Not Found", "invalid_request_error",
                           "Unknown endpoint");
@@ -4583,35 +4613,28 @@ static int resolve_webui_dir(const char *arg_dir, const char *argv0, char out[PA
     out[0] = '\0';
     char probe[PATH_MAX];
     const char *env_dir = getenv("QWEN4_WEBUI_DIR");
-    const char *candidates[4] = {
-        arg_dir,
-        (env_dir && env_dir[0]) ? env_dir : NULL,
-        "webui",
-        "/home/me/projects/qwen4-zhouyi-engine/webui"
-    };
-    for (size_t i = 0; i < 4; i++) {
-        if (!candidates[i] || !candidates[i][0]) continue;
-        if (snprintf(probe, sizeof(probe), "%s/index.html", candidates[i]) < (int) sizeof(probe) &&
-            access(probe, R_OK) == 0) {
-            if (!realpath(candidates[i], out)) {
-                snprintf(out, PATH_MAX, "%s", candidates[i]);
-            }
-            return 1;
+    char sibling[PATH_MAX] = {0}, exe[PATH_MAX];
+    if (argv0 && realpath(argv0, exe)) {
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = 0;
+            if (snprintf(sibling, sizeof(sibling), "%s/webui", exe) >= (int)sizeof(sibling)) sibling[0] = 0;
         }
     }
-    if (argv0 && strchr(argv0, '/')) {
-        char bin_real[PATH_MAX];
-        if (realpath(argv0, bin_real)) {
-            char *slash = strrchr(bin_real, '/');
-            if (slash) {
-                *slash = '\0';
-                if (snprintf(probe, sizeof(probe), "%s/webui/index.html", bin_real) < (int) sizeof(probe) &&
-                    access(probe, R_OK) == 0) {
-                    if (snprintf(out, PATH_MAX, "%s/webui", bin_real) < PATH_MAX) return 1;
-                    out[0] = '\0';
-                }
-            }
+    const char *candidates[] = {arg_dir, env_dir, sibling, "webui"};
+    for (size_t i = 0; i < sizeof(candidates)/sizeof(*candidates); i++) {
+        const char *root = candidates[i];
+        if (!root || !root[0]) continue;
+        if (snprintf(probe, sizeof(probe), "%s/index.html", root) >= (int)sizeof(probe) ||
+            access(probe, R_OK) != 0) continue;
+        /* Never auto-serve the pinned upstream reader: it treats a failed
+         * stream as success. Prefer the generated sibling for source runs. */
+        if (snprintf(probe, sizeof(probe), "%s/_app/immutable/chunks/D_JBaYyZ.js", root) >= (int)sizeof(probe)) continue;
+        if (access(probe, R_OK) == 0) {
+            fprintf(stderr, "engine_server: skipping unpatched Web UI; run make build-webui\n");
+            continue;
         }
+        if (realpath(root, out)) return 1;
     }
     return 0;
 }
@@ -4637,8 +4660,29 @@ static int test_termination(void) {
     for (int i = 0; i < 128; i++) tok.cp_to_byte[i] = i;
     stream_gen_state base = {.is_chat = 1, .request_tools = tools, .tok = &tok, .sp = &sp,
                              .req_id = "test", .model_name = "fixture"};
+    uint8_t *map = NULL;
+    VERIFY(!dry_breaker_map(&tok, NULL, &map));
+    VERIFY(!map[0] && map[1] && map[5] && map[6] && !map[7]);
+    free(map);
+    const char *custom = "{\"dry_sequence_breakers\":[\">\"]}";
+    jval *br = json_parse(custom, strlen(custom));
+    VERIFY(br && !dry_breaker_map(&tok, br, &map));
+    VERIFY(map[0] && map[1] && !map[6] && map[7]);
+    free(map);
+    jval_free(br);
     const qwen4_generate_result eos = {.stopped_eos = 1};
     const qwen4_generate_result cut = {0}, loop = {.stopped_loop = 1}, cb = {.stopped_callback = 1};
+    stream_gen_state partial = base;
+    jbuf_append_str(&partial.content_buf, "answer\n<tool_calls><invoke name=");
+    jbuf_append_mem(&partial.reasoning_buf, "ok\xe2\x82", 4);
+    seal_partial_buffers(&partial);
+    VERIFY(!strcmp(partial.content_buf.data, "answer\n") && !strcmp(partial.reasoning_buf.data, "ok"));
+    stream_gen_state_cleanup(&partial);
+    partial = base;
+    jbuf_append_str(&partial.content_buf, "if (i <");
+    seal_partial_buffers(&partial);
+    VERIFY(!strcmp(partial.content_buf.data, "if (i <"));
+    stream_gen_state_cleanup(&partial);
     const char *bad[] = {
         "<function=bash><parameter=command>abc",
         "<function=bash><parameter=command>abc</parameter>",
@@ -4787,21 +4831,20 @@ static int test_termination(void) {
         jbuf_append_mem(&st.tool_cur_xml, "<function=bash>\0", 16);
         VERIFY(on_server_token(2, 1, &st) && st.invalid_tool && !strcmp(st.tool_issue, "embedded_nul"));
         stream_gen_state_cleanup(&st);
-        /* Web UI requests also get a visible note before the error event. */
-        for (int ui = 0; ui <= 1; ui++) {
+        /* Never splice diagnostics into generated code. */
+        {
             int fd[2];
             VERIFY(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
             st = base;
             st.stream = 1;
             st.client_fd = fd[0];
-            st.visible_errors = ui;
             send_generation_error(&st, "incomplete_tool");
             close(fd[0]);
             char wire[2048] = {0};
             VERIFY(recv(fd[1], wire, sizeof(wire) - 1, MSG_WAITALL) > 0);
             close(fd[1]);
             VERIFY(strstr(wire, "\"error\"") && strstr(wire, "data: [DONE]"));
-            VERIFY((strstr(wire, "Generation stopped") != NULL) == ui);
+            VERIFY(!strstr(wire, "Generation stopped") && !strstr(wire, "delta"));
             VERIFY(!strstr(wire, "tool_calls"));
             stream_gen_state_cleanup(&st);
         }
@@ -4918,6 +4961,44 @@ static int test_termination(void) {
         free(prompt.ids); free(prior.ids); free(same.ids);
         jval_free(req);
     }
+    const char *continuations[] = {
+        "{\"role\":\"assistant\",\"content\":\"    return    \"}",
+        "{\"role\":\"assistant\",\"content\":\"return\"}",
+        "{\"role\":\"user\",\"content\":\"return\"}",
+        "{\"role\":\"assistant\",\"content\":\"x\",\"tool_calls\":[{}]}",
+        "{\"role\":\"assistant\",\"content\":\"x\"}",
+    };
+    for (size_t i = 0; i < sizeof(continuations)/sizeof(*continuations); i++) {
+        char body[512];
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"code\"},%s],"
+                 "\"continue_final_message\":true,\"add_generation_prompt\":%s}",
+                 continuations[i], i == 4 ? "true" : "false");
+        jval *req = json_parse(body, strlen(body));
+        tok_vec prompt = {0}, prior = {0}, same = {0};
+        int thinking = 1;
+        int rc = encode_chat_prompt(NULL, &tiny, &sp, NULL, req, "low", &prompt,
+                                    &prior, &same, &thinking, NULL, NULL, NULL, NULL, NULL);
+        VERIFY(req && (i < 2 ? !rc : rc != 0));
+        if (!rc) {
+            size_t n = i ? 6 : 14;
+            VERIFY(!thinking && !same.len && !prior.len && prompt.len > n);
+            VERIFY(prompt.ids[prompt.len - n - 1] == sp.id_think_end);
+            for (size_t k = prompt.len - n; k < prompt.len; k++) VERIFY(!prompt.ids[k]);
+        }
+        free(prompt.ids); free(prior.ids); free(same.ids); jval_free(req);
+    }
+    const char *steps = "{\"messages\":[{\"role\":\"user\",\"content\":\"code\"},"
+                        "{\"role\":\"assistant\",\"content\":\"ab\"},{\"role\":\"tool\",\"content\":\"ok\"},"
+                        "{\"role\":\"assistant\",\"content\":\"cd\"}]}";
+    jval *history = json_parse(steps, strlen(steps));
+    tok_vec prompt = {0}, same = {0};
+    int thinking = 0;
+    VERIFY(history && !encode_chat_prompt(NULL, &tiny, &sp, NULL, history, "low", &prompt,
+                                          NULL, &same, &thinking, NULL, NULL, NULL, NULL, NULL));
+    VERIFY(thinking && same.len == 5 && same.ids[2] == -1);
+    for (size_t k = 0; k < prompt.len; k++) VERIFY(prompt.ids[k] >= 0);
+    free(prompt.ids); free(same.ids); jval_free(history);
+    puts("PASS: continuation bytes, rejected ambiguous prompts, DRY bitmap and isolated tool spans");
     const char *options[] = {"", ",\"tools\":[{}],\"tool_call_end_token_ids\":[]", ",\"stop\":\"END\"",
         ",\"reasoning_format\":\"none\"", ",\"end_think_on_eos\":false", ",\"response_format\":{}"};
     qwen4_generate_params gp = {.starts_in_think = 1, .temperature = 0.6f, .thinking_budget = -1};
@@ -5135,9 +5216,26 @@ static int run_tool_xml_self_tests(void) {
     fill_sampling_params(test_srv, limits, 131060, 1, 1, &cfg);
     if (cfg.max_tokens != 12) return 1;
     jval_free(limits);
+    test_srv->default_presence_pen = 0.6f;
+    test_srv->default_dry_mult = 0.85f;
+    test_srv->enable_mtp = test_srv->mtp_ready = test_srv->enable_ngram = 1;
+    const char *neutral = "{\"temperature\":0.6,\"backend_sampling\":true,\"dry_multiplier\":0,"
+                          "\"repeat_last_n\":12,\"dry_penalty_last_n\":21,\"repeat_penalty\":1,"
+                          "\"presence_penalty\":0,\"frequency_penalty\":0,\"enable_mtp\":false,\"enable_ngram\":false}";
+    limits = json_parse(neutral, strlen(neutral));
+    if (!limits) return 1;
+    fill_sampling_params(test_srv, limits, 1681, 1, 1, &cfg);
+    jval_free(limits);
+    if (qwen4_params_has_penalties(&cfg) || cfg.enable_mtp || cfg.enable_ngram ||
+        cfg.dry_penalty_last_n != 21 || cfg.penalty_last_n != 12 || !cfg.output_loop_break) return 1;
+    if (!path_is_safe_rel("_app/immutable/integrity-af01/chunks/D_JBaYyZ.js") ||
+        path_is_safe_rel("_app/immutable/../bad")) return 1;
+    request_stop(&test_srv->session, STOP_COMPLETION);
+    request_stop(&test_srv->session, STOP_WRITE);
+    if (test_srv->session.cancel_requested != STOP_COMPLETION) return 1;
     strcpy(test_srv->active_req_id, "chatcmpl-1");
-    strcpy(test_srv->active_conv_id, "a::model");
-    if (!stream_matches(test_srv, "/v1/stream", "conv_id=a%3A%3Amodel") ||
+    if (stream_matches(test_srv, "/v1/stream", NULL) ||
+        stream_matches(test_srv, "/v1/stream", "conv_id=a%3A%3Amodel") ||
         !stream_matches(test_srv, "/v1/stream/chatcmpl-1", NULL) ||
         stream_matches(test_srv, "/v1/stream/chatcmpl-2", NULL) ||
         stream_matches(test_srv, "/v1/stream", "conv_id=b%3A%3Amodel") ||
@@ -5171,7 +5269,8 @@ static int run_tool_xml_self_tests(void) {
     const char *sample_calls = "[{\"id\":\"call_chatcmpl-1_0\",\"function\":{\"name\":\"test\",\"arguments\":\"{}\"}},"
                                "{\"id\":\"call_chatcmpl-1_1\",\"function\":{\"name\":\"read\",\"arguments\":{}}}]";
     jval *calls = json_parse(sample_calls, strlen(sample_calls));
-    if (!calls || lookup_reply_cache(entries, calls, 1, "old", 3, "", 0) ||
+    if (!calls || lookup_reply_cache(entries, calls, 1, " new ", 5, "", 0) ||
+        lookup_reply_cache(entries, calls, 1, "old", 3, "", 0) ||
         lookup_reply_cache(entries, calls, 1, "new", 3, "old", 3) ||
         !lookup_reply_cache(entries, calls, 1, "new", 3, "", 0)) return 1;
     entries[0].tools[1].arguments_json = "{\"a\":1}";
@@ -5244,8 +5343,8 @@ int main(int argc, char **argv) {
     int ngram_rank = 1;
     int mtp_draft_max = 2;
     float default_temp = -1.0f;
-    float default_presence_pen = -1.0f;
-    float default_dry_mult = 0.85f;
+    float default_presence_pen = 0.0f;
+    float default_dry_mult = 0.0f;
     int think_loop_break = 1;
     const char *paths[3] = {NULL, NULL, NULL};
     int npaths = 0;

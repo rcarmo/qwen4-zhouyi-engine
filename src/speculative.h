@@ -176,6 +176,11 @@ typedef struct {
     float    dry_base;          /* default 1.75f */
     int      dry_allowed_length;/* default 2 */
     int      dry_penalty_last_n;/* default 2048 */
+    /* Optional token-ID bitmap: nonzero for any decoded piece containing a
+     * sequence breaker or a structural marker. Owned by the caller and valid
+     * for the entire generation. -1 is always a synthetic hard boundary. */
+    const uint8_t *dry_breakers;
+    size_t   dry_breaker_count;
     int      penalize_prompt;   /* 1: include prompt in penalty/DRY window; 0: generated output only */
     int      think_loop_break;  /* 1: auto-inject think_end_id when generated <think> span loops */
     int      output_loop_break; /* stop repeated visible output, including greedy replies */
@@ -186,6 +191,8 @@ typedef struct {
     int      starts_in_think;   /* 1 when prompt ends inside an open <think> block */
     int      end_think_on_eos;  /* opt-in: one EOS -> </think>; caller must exclude tools, stops,
                                  * prior visible output/tool calls and inline reasoning */
+    /* Separate distinct assistant/reasoning/tool spans with synthetic -1;
+     * never put this sentinel into the actual model input. */
     const int *prior_assistant_tokens;   /* optional rolling tail of prior assistant body/tool tokens */
     size_t     n_prior_assistant_tokens; /* >0 enables cross-turn assistant/tool-call DRY & n-gram guard */
     const int *same_turn_tokens;         /* assistant prose + succeeded tool calls already emitted in THIS user turn */

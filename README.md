@@ -78,7 +78,9 @@ bash ./scripts/project-env.sh make -j1 ENABLE_XE=1 check-xe-fallback check-shard
 
 ### Run `engine_server` (OpenAI API + Web UI on `:9932`)
 
-`engine_server` auto-enables `--npu` when `/dev/aipu` is present on CIX P1 (or `--xe` when built with `ENABLE_XE=1`), `--compact-hc` (shared `151.5 MiB` `output_q2h` coarse+exact head + `Q8_0` HC), mode-aware anti-loop sampling (`DRY = 0.8`, `<think>` circuit-breaker; explicit `"temperature": 0` stays deterministic greedy), sibling `mtp-*`/`mmproj-*` auto-discovery, startup preamble pre-warming, and Web UI speed settings:
+With Bun installed, `make all` builds a versioned UI beside the binaries. `make build-webui` refreshes it; `make stage-runtime` stages it with the binaries. `webui/` is the pristine upstream capture, not a deployable root. Reload old tabs after updating.
+
+`engine_server` auto-enables `--npu` when `/dev/aipu` is present on CIX P1 (or `--xe` when built with `ENABLE_XE=1`), `--compact-hc` (Q8 HC, full Q8 target head and optional coarse MTP drafter), reasoning and output loop guards (neutral repetition penalties by default), sibling `mtp-*`/`mmproj-*` auto-discovery, startup preamble pre-warming, and Web UI speed settings:
 
 ```bash
 # CIX P1 systemd user service (~/.local/lib/qwen4-zhouyi-engine, port 9932)

@@ -7,7 +7,11 @@
 #define forward_pass_run_ex fixture_sample
 #define qwen4_checkpoint_restore fixture_restore
 #define forward_pass_fast_forward_accepted fixture_fast_forward
+/* Target logits are final before verification. Intercept any regression that
+ * asks the approximate head to refine only the proposed token(s). */
+#define matmul_q8_0_rescore_row_ids forbidden_proposal_rescore
 #include "speculative.c"
+#undef matmul_q8_0_rescore_row_ids
 #undef qwen4_checkpoint_restore
 #undef forward_pass_fast_forward_accepted
 #undef forward_pass_run_ex
@@ -22,6 +26,14 @@
 int qwen4_checkpoint_restore(forward_pass_ctx *, float *, const qwen4_state_checkpoint *);
 int forward_pass_fast_forward_accepted(forward_pass_ctx *, const qwen4_state_checkpoint *,
                                       const int *, int);
+
+static int proposal_rescores;
+int forbidden_proposal_rescore(const float *a, const uint8_t *b, size_t n, size_t k,
+                               const int *ids, int count, float *logits) {
+    (void)a; (void)b; (void)n; (void)k; (void)ids; (void)count; (void)logits;
+    proposal_rescores++;
+    return -1;
+}
 
 static int structured;
 static int fixture_token(int i);
@@ -388,6 +400,11 @@ static int check_loop(void) {
     /* Exercise the actual sampled verify wiring with accepted n-gram drafts,
      * comparing against MTP-disabled target-only and policy-off controls. */
     structured = 5;
+    const uint8_t mock_head = 0;
+    float mock_norm = 0;
+    f->output_q2h = &mock_head;
+    f->output_type = GGML_T_Q8_0;
+    f->ws_last_norm = &mock_norm;
     gp.temperature = 0.7f;
     gp.top_k = 2;
     gp.enable_ngram = 0;
@@ -406,6 +423,9 @@ static int check_loop(void) {
           !memcmp(econ_off, econ_on, sizeof(econ_off)));
     unsetenv("QWEN4_SPEC_ECON");
     structured = 0;
+    CHECK(!proposal_rescores);
+    f->output_q2h = NULL;
+    f->ws_last_norm = NULL;
     puts("PASS: sampled accepted n-gram verify and MTP-disabled target-only fixture parity");
     puts("PASS: opt-in economics preserves batched n-gram and seeded target-only fixture outputs");
     puts("PASS: control-marker cycle, sampled redirection to natural EOS, no forced tool alternatives");
@@ -425,7 +445,98 @@ static int check_loop(void) {
     return 0;
 }
 
+/* Pure sampler fixtures: no checkpoint, service, tokenizer or model needed. */
+static int check_dry_boundaries(void) {
+    enum { vocab = 20000 };
+    float *logits = calloc(vocab, sizeof(*logits));
+    uint8_t *breakers = calloc(vocab, 1);
+    CHECK(logits && breakers);
+    qwen4_generate_params gp;
+    qwen4_generate_params_default(&gp, -1);
+    gp.dry_multiplier = 0.85f;
+    gp.dry_breakers = breakers;
+    gp.dry_breaker_count = vocab;
+    gp.think_start_id = 19000;
+    gp.think_end_id = 19001;
+    breakers[198] = 1;  /* newline */
+    breakers[1590] = 1; /* punctuation containing colon */
+    breakers[19002] = 1; /* other structural boundary */
+
+    /* Actual tokenizer IDs from the audit: repeated valid Python guard and
+     * raise statement. The selected 'raise' must remain the best candidate. */
+    const int code[] = {257,331,524,11074,3553,11,592,1590,198,260,18141,
+                        14953,437,7095,264,886,871,198,
+                        257,331,524,11074,3553,11,592,1590,198,260};
+    logits[18141] = 10.0f;
+    qwen4_apply_sampling_penalties(logits, vocab, code, sizeof(code)/sizeof(code[0]), &gp);
+    CHECK(logits[18141] == 10.0f && logits[18141] > logits[1]);
+
+    /* Still penalize a real repeated non-breaker phrase. */
+    const int loop[] = {10,11,12,13,10,11,12};
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, loop, sizeof(loop)/sizeof(loop[0]), &gp);
+    CHECK(logits[13] < 0.0f);
+    /* Do not penalize a breaker as predicted token or match across a newline. */
+    const int next_breaker[] = {10,11,198,10,11};
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, next_breaker, 5, &gp);
+    CHECK(logits[198] == 0.0f);
+    const int line[] = {10,11,198,12,13,14,10,11,198,12,13};
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, line, 11, &gp);
+    CHECK(logits[14] < 0.0f && logits[14] > -1.0f); /* only the two tokens after newline */
+
+    /* Same-turn prefix: never manufacture a match across -1, or across the
+     * boundary between the supplied prefix and current generated history. */
+    const int same[] = {20,21,-1,22,23,24};
+    const int current[] = {20,21,22,23};
+    gp.same_turn_tokens = same;
+    gp.n_same_turn_tokens = sizeof(same)/sizeof(same[0]);
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, current, 4, &gp);
+    CHECK(logits[24] == 0.0f);
+    const int boundary_prefix[] = {31,32};
+    const int boundary_current[] = {33,34,35,31,32,33,34};
+    gp.same_turn_tokens = boundary_prefix;
+    gp.n_same_turn_tokens = 2;
+    gp.dry_allowed_length = 4;
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, boundary_current, 7, &gp);
+    CHECK(logits[35] == 0.0f);
+    gp.same_turn_tokens = NULL;
+    gp.n_same_turn_tokens = 0;
+    gp.dry_allowed_length = 2;
+
+    /* Long cross-turn match remains guarded but not when either side crosses
+     * a prior span separator, a reasoning marker, or another structural ID. */
+    int prior[41], tail[40];
+    for (int i = 0; i < 40; i++) prior[i] = tail[i] = 1000 + i;
+    prior[40] = 700;
+    gp.prior_assistant_tokens = prior;
+    gp.n_prior_assistant_tokens = 41;
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, tail, 40, &gp);
+    CHECK(logits[700] < 0.0f);
+    const int boundaries[] = {-1, 19000, 19001, 19002, 198, 1590};
+    for (size_t i = 0; i < sizeof(boundaries)/sizeof(boundaries[0]); i++) {
+        prior[20] = tail[20] = boundaries[i];
+        memset(logits, 0, vocab * sizeof(*logits));
+        qwen4_apply_sampling_penalties(logits, vocab, tail, 40, &gp);
+        CHECK(logits[700] == 0.0f);
+    }
+    /* A breaker on only one side is also sufficient. */
+    prior[20] = 1020;
+    memset(logits, 0, vocab * sizeof(*logits));
+    qwen4_apply_sampling_penalties(logits, vocab, tail, 40, &gp);
+    CHECK(logits[700] == 0.0f);
+    free(breakers);
+    free(logits);
+    puts("PASS: DRY code boundaries, separated spans and real repetition");
+    return 0;
+}
+
 int main(void) {
+    CHECK(check_dry_boundaries() == 0);
     CHECK(check_cancel() == 0);
     CHECK(check_eos_thinking() == 0);
     CHECK(check_loop() == 0);

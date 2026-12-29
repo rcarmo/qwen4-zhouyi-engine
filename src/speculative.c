@@ -1627,6 +1627,17 @@ static inline int is_protected_exit_tok(const qwen4_generate_params *params, int
     return 0;
 }
 
+/* A breaker is never part of a DRY match or its predicted continuation.
+ * The bitmap covers decoded text and structural markers; -1 separates
+ * independently encoded assistant spans and is not a vocabulary token. */
+static inline int dry_is_breaker(const qwen4_generate_params *params, int tok, int vocab_size) {
+    if (tok < 0 || tok >= vocab_size) return 1;
+    if ((params->think_start_id >= 0 && tok == params->think_start_id) ||
+        (params->think_end_id >= 0 && tok == params->think_end_id)) return 1;
+    return params->dry_breakers && (size_t) tok < params->dry_breaker_count &&
+           params->dry_breakers[tok];
+}
+
 int qwen4_params_has_penalties(const qwen4_generate_params *params) {
     if (!params) return 0;
     if (params->penalty_last_n != 0) {
@@ -1715,15 +1726,19 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
         size_t n_pen = 0;
         const int tail_tok = eff_hist[eff_len - 1u];
         for (size_t pos = eff_len - 1u; pos > w_start; pos--) {
-            if (pos == prefix || eff_hist[pos - 1u] != tail_tok) continue;
+            if (dry_is_breaker(params, tail_tok, vocab_size) || pos == prefix ||
+                eff_hist[pos - 1u] != tail_tok) continue;
             int next_tok = eff_hist[pos];
-            if (next_tok < 0 || next_tok >= vocab_size || is_protected_exit_tok(params, next_tok))
-                continue;
+            if (dry_is_breaker(params, next_tok, vocab_size) ||
+                is_protected_exit_tok(params, next_tok)) continue;
             int len = 1;
             const int in_same_turn_prefix = pos < prefix;
             size_t start = !in_same_turn_prefix && prefix > w_start ? prefix : w_start;
-            while (len < 64 && (size_t) len < n_history && pos - 1u >= start + (size_t) len &&
-                   eff_hist[pos - 1u - (size_t) len] == eff_hist[eff_len - 1u - (size_t) len]) {
+            while (len < 64 && (size_t) len < n_history && pos - 1u >= start + (size_t) len) {
+                int old_tok = eff_hist[pos - 1u - (size_t) len];
+                int new_tok = eff_hist[eff_len - 1u - (size_t) len];
+                if (dry_is_breaker(params, old_tok, vocab_size) ||
+                    dry_is_breaker(params, new_tok, vocab_size) || old_tok != new_tok) break;
                 len++;
             }
             /* Require >=4 tokens when matching across `same_turn_tokens` so 2-token `<tool_call>\n` stays free */
@@ -1766,14 +1781,17 @@ void qwen4_apply_sampling_penalties(float *logits, int vocab_size,
         int pa_hits[256];
         size_t n_pa_pen = 0;
         for (size_t pos = n_pa - 1u; pos > 0u; pos--) {
-            if (pa[pos - 1u] != tail_tok) continue;
+            if (dry_is_breaker(params, tail_tok, vocab_size) || pa[pos - 1u] != tail_tok) continue;
             int next_tok = pa[pos];
-            if (next_tok < 0 || next_tok >= vocab_size || is_protected_exit_tok(params, next_tok))
-                continue;
+            if (dry_is_breaker(params, next_tok, vocab_size) ||
+                is_protected_exit_tok(params, next_tok)) continue;
             int len = 1;
             int max_l = 96;
-            while (len < max_l && pos - 1u >= (size_t) len && n_history > (size_t) len &&
-                   pa[pos - 1u - (size_t) len] == history[n_history - 1u - (size_t) len]) {
+            while (len < max_l && pos - 1u >= (size_t) len && n_history > (size_t) len) {
+                int old_tok = pa[pos - 1u - (size_t) len];
+                int new_tok = history[n_history - 1u - (size_t) len];
+                if (dry_is_breaker(params, old_tok, vocab_size) ||
+                    dry_is_breaker(params, new_tok, vocab_size) || old_tok != new_tok) break;
                 len++;
             }
             if (len < 34) continue;
@@ -3239,6 +3257,8 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         h_buf = use_mtp ? session_ensure_h(sess, (size_t) batch_len) : NULL;
         if (use_mtp && !h_buf) goto cleanup;
 
+        /* Score the same target as plain decoding. Never selectively refine
+         * logits for a draft ID, including either branch of a tree. */
         const int64_t verify_t0_us = spec_now_us();
         qwen4_state_checkpoint *snap = (n_draft > 0) ? sess->step_ckpt : NULL;
         if (use_tree2 && fast_greedy) {
@@ -3253,14 +3273,6 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                           h_buf, snap) != 0) {
                 goto cleanup;
             }
-            if (sess->engine->output_q2h && sess->engine->output_type == GGML_T_Q8_0 &&
-                sess->engine->ws_last_norm) {
-                int t2_ids[2] = { draft[0], alt_tok0 };
-                (void) matmul_q8_0_rescore_row_ids(sess->engine->ws_last_norm,
-                                                   sess->engine->output_weight,
-                                                   QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
-                                                   t2_ids, 2, logits_buf);
-            }
         } else if (fast_greedy) {
             if (forward_pass_run_greedy_ex(sess->engine, verify_batch, batch_len,
                                            1, verify_argmax, h_buf,
@@ -3274,15 +3286,6 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                     1, logits_buf, h_buf,
                                     n_draft > 0 ? 0 : -1, snap) != 0) {
                 goto cleanup;
-            }
-            if (n_draft > 0 && sess->engine->output_q2h &&
-                sess->engine->output_type == GGML_T_Q8_0 && sess->engine->ws_last_norm) {
-                for (int r = 0; r < n_draft; r++) {
-                    (void) matmul_q8_0_rescore_row_ids(
-                        sess->engine->ws_last_norm + (size_t) r * QWEN4_N_EMBD,
-                        sess->engine->output_weight, QWEN4_VOCAB_SIZE, QWEN4_N_EMBD,
-                        &draft[r], 1, logits_buf + (size_t) r * QWEN4_VOCAB_SIZE);
-                }
             }
         }
         res.target_passes++;
