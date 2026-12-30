@@ -3499,7 +3499,7 @@ out:
 }
 
 static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
-                               int pos_offset, int seq_len, int tree_fork, int first);
+                               int pos_offset, int seq_len, int tree_fork, int first, int prefill);
 
 typedef struct {
     attention_ctx *ctx;
@@ -3509,7 +3509,7 @@ typedef struct {
 
 static int attention_cpu_tail(void *arg) {
     attention_tail *job = arg;
-    return attention_cpu_range(job->ctx, job->st, job->offset, job->rows, 0, job->first);
+    return attention_cpu_range(job->ctx, job->st, job->offset, job->rows, 0, job->first, 1);
 }
 
 /* Keep selection on the CPU so ties, causal tails and the four-token pools
@@ -3541,11 +3541,11 @@ static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
             if (!rc) return 0;
         }
     }
-    return attention_cpu_range(ctx, st, pos_offset, seq_len, tree_fork, 0);
+    return attention_cpu_range(ctx, st, pos_offset, seq_len, tree_fork, 0, prefill);
 }
 
 static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
-                               int pos_offset, int seq_len, int tree_fork, int first) {
+                               int pos_offset, int seq_len, int tree_fork, int first, int prefill) {
     const size_t qn = 8192, iqn = 512, nout = 4096;
     const size_t end_tokens = (size_t) pos_offset + (size_t) seq_len;
     const float *qfull = ctx->scratch_qfull, *iq = ctx->scratch_iq;
@@ -3657,11 +3657,8 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
         }
         }
     } else {
-        /* Decode / MTP1 (seq_len < 8):
-         *   - Select indices per token first, then:
-         *   - When `score_n >= 64`: 8-thread parallel KV-split GQA (2 KV heads x 4 KV-chunks = 8 threads,
-         *     reading each K and V cell ONCE across all 8 query heads — 8x less KV bandwidth!).
-         *   - When `score_n < 64`: single OpenMP parallel loop across all `seq_len * 16` (t, h) pairs! */
+        /* Short batches: select and remap before choosing split (>=256),
+         * grouped (>=64) or single-head attention. */
         int max_scores = 0;
         int sel_small[8][2052];
         int score_ns[8] = {0};
@@ -3712,6 +3709,28 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
         }
 
         if (!attn_fail) {
+            /* Candidate: only mixed short CPU decode/verify batches. Keep
+             * each row's full serial path (including V accumulation), not
+             * just its dot product. The two loops own disjoint rows. */
+            int align64 = 0;
+#ifdef QWEN4_CPU_QSA_ALIGN_64
+            if (!prefill && seq_len > 1 && max_scores >= 64 && max_scores < 256) {
+                for (int t = 0; t < seq_len; t++) {
+                    if (score_ns[t] >= 64) continue;
+                    const char *opt = getenv("QWEN4_QSA_ALIGN_64");
+                    align64 = opt && !strcmp(opt, "1");
+#ifdef QWEN4_PARITY_ALIGN_PROBE
+                    /* Private diagnostic only. Observe actual selected-key
+                     * dispatch, not the requested flag or proposed width. */
+                    if (ctx->block_idx == 3 && pos_offset == 62 && score_ns[0] == 63 && score_ns[1] == 64)
+                        QWEN4_PARITY_ALIGN_PROBE(align64);
+#endif
+                    break;
+                }
+            }
+#else
+            (void)prefill;
+#endif
             if (max_scores >= 256) {
                 /* Single-barrier `(t, w)` parallel register-tiled FP32 NEON KV-split GQA! */
                 float part_max[8][8][8];
@@ -3800,7 +3819,7 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
                     const float *gate = qrow + h * 512 + QWEN4_ATTN_HEAD_DIM;
                     cpu_qsa_mul_sigmoid_256(out_flat + h * QWEN4_ATTN_HEAD_DIM, g_acc, inv, gate, qwen4_compact_hc_enabled());
                 }
-            } else if (score_ns[0] >= 64) {
+            } else if (score_ns[0] >= 64 || align64) {
                 /* Medium-context decode/verify (`64 <= score_n < 256`): KV-head-outer GQA
                  * reads each K and V cell ONCE across all 8 query heads while keeping FP64 V accum! */
 #ifdef _OPENMP
@@ -3808,6 +3827,7 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
 #endif
                 for (int tk = 0; tk < seq_len * QWEN4_ATTN_KV_HEADS; tk++) {
                     int t  = tk / QWEN4_ATTN_KV_HEADS;
+                    if (align64 && score_ns[t] < 64) continue;
                     int kh = tk % QWEN4_ATTN_KV_HEADS;
                     const float *qrow = qfull + (size_t) t * qn;
                     float *out_flat   = attnflat + (size_t) t * nout;
@@ -3856,12 +3876,14 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
                         cpu_qsa_f64_mul_sigmoid_256(out_flat + h * QWEN4_ATTN_HEAD_DIM, acc8[g], gate, qwen4_compact_hc_enabled());
                     }
                 }
-            } else {
+            }
+            if (max_scores < 256 && (score_ns[0] < 64 || align64)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (!omp_in_parallel())
 #endif
                 for (int th = 0; th < seq_len * QWEN4_ATTN_Q_HEADS; th++) {
                     int t = th / QWEN4_ATTN_Q_HEADS;
+                    if (align64 && score_ns[t] >= 64) continue;
                     int h = th % QWEN4_ATTN_Q_HEADS;
                     const float *qrow = qfull + (size_t) t * qn;
                     float *out_flat = attnflat + (size_t) t * nout;

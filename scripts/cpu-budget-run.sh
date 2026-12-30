@@ -45,7 +45,7 @@ bytes=$((BENCH_MEMORY_MIB * 1024 * 1024))
 envargs=(PATH=/usr/bin:/bin HOME="$HOME" LANG=C TMPDIR="$TMPDIR" TMP="$TMPDIR" TEMP="$TMPDIR"
  QWEN4_NO_NPU=1 QWEN4_CPUSET="$BENCH_CPUSET" QWEN4_X86_SIMD="${QWEN4_X86_SIMD:-avx-vnni}"
  OMP_NUM_THREADS="$OMP_NUM_THREADS" OMP_DYNAMIC=false OMP_WAIT_POLICY=PASSIVE GOMP_SPINCOUNT=0)
-for name in LD_LIBRARY_PATH QWEN4_TRACE QWEN4_SPEC_ECON QWEN4_CTX_SIZE; do [[ -z ${!name:-} ]] || envargs+=("$name=${!name}"); done
+for name in LD_LIBRARY_PATH QWEN4_TRACE QWEN4_SPEC_ECON QWEN4_BENCH_IDS_ONLY QWEN4_CTX_SIZE; do [[ -z ${!name:-} ]] || envargs+=("$name=${!name}"); done
 systemd-run --user --quiet --wait --pipe --collect --unit="$unit" \
  -p "MemoryMax=$bytes" -p MemorySwapMax=0 -p LimitMEMLOCK=0 -p LimitCORE=0 \
  -p "RuntimeMaxSec=${BENCH_LEG_SECONDS}s" -p TimeoutStopSec=3s -p OOMPolicy=kill \

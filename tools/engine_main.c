@@ -28,6 +28,7 @@
 #include "hw_caps.h"
 #include "speculative.h"
 #include "tokenizer.h"
+#include "trace.h"
 #include "vision.h"
 
 static int greedy_argmax(const float *logits, int n) {
@@ -357,6 +358,8 @@ static int generate_speculative(const char *prompt, int max_tokens,
                gparams.enable_mtp, gparams.mtp_draft_max);
         fflush(stdout);
 
+        if (qwen4_trace_enabled())
+            qwen4_trace_event("round_begin", qwen4_trace_now_ms(), "\"round\":%d", r);
         if (qwen4_session_generate_multimodal(&sess, prompt_ids, prompt_n,
                                               n_vis ? &vis_span : NULL, n_vis, vis_hash,
                                               &gparams, generated, max_tokens,
@@ -366,6 +369,8 @@ static int generate_speculative(const char *prompt, int max_tokens,
             break;
         }
 
+        if (qwen4_trace_enabled())
+            qwen4_trace_event("round_end", qwen4_trace_now_ms(), "\"round\":%d", r);
         int ngenerated = gres.generated_tokens;
         int output_tokens = ngenerated;
         if (output_tokens > 0 && generated[output_tokens - 1] == tokenizer.eos_id) output_tokens--;
@@ -383,7 +388,7 @@ static int generate_speculative(const char *prompt, int max_tokens,
             fprintf(stderr, "engine_main: output decode failed\n");
             rc = 1;
         }
-        if (rc == 0) {
+        if (rc == 0 && !getenv("QWEN4_BENCH_IDS_ONLY")) {
             printf("output: ");
             if (output_n > 0) fwrite(output_text, 1, output_n, stdout);
             printf("\n");
@@ -419,6 +424,12 @@ static int generate_speculative(const char *prompt, int max_tokens,
                (unsigned long long) gres.npu_moe_jobs_delta,
                (unsigned long long) gres.npu_routed_rows_delta,
                (unsigned long long) (gres.npu_routed_rows_delta + gres.cpu_routed_rows_delta));
+        const char *econ = getenv("QWEN4_SPEC_ECON");
+        printf("draft_split: round=%d ngram=%d mtp=%d econ=%d trace=%d native=%llu/%llu ext=%llu/%llu\n",
+               r, gparams.enable_ngram, gparams.enable_mtp, econ && !strcmp(econ, "1"), qwen4_trace_enabled(),
+               (unsigned long long) (gres.mtp_accepted - gres.mtp_ext_accepted),
+               (unsigned long long) (gres.mtp_offered - gres.mtp_ext_offered),
+               (unsigned long long) gres.mtp_ext_accepted, (unsigned long long) gres.mtp_ext_offered);
         printf("gpu: sparse_jobs=%llu gdn_jobs=%llu\n",
                (unsigned long long) (gpu_sparse_jobs() - sparse_before),
                (unsigned long long) (gpu_gdn_jobs() - gdn_before));
