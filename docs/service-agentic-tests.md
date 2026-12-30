@@ -35,3 +35,13 @@ Require exit 0 and a complete JSON report with `ok: true`. Treat missing evidenc
 **Coverage:** `ok: true` means the protocol gates passed, not that the model proposed a call. If it did not, `coverage.generated_tool` and `coverage.tool_cutoff` are both `inconclusive`. Otherwise `observed_json_and_sse` records a matching proposal and `capped_no_calls` records only that the shorter generation ended at its cap without emitting a call. The API cannot show whether a call was pending internally at cutoff. The canned history does not count as a generated proposal.
 
 **Observations, not gates:** arithmetic, exact copy, tool selection, argument schema matches and whether a proposal linked to the canned result. This server deliberately permits correctable argument type/field mismatches. An absent proposal is not evidence that the generated-call path worked. Invalid argument JSON, duplicate keys, wrong call identity, undeclared names and inconsistent terminals are hard failures.
+
+The simulated stock result asks for “only the unit count”, not explicitly digits only. After trimming outer whitespace the report separates three checks:
+
+| Observation | `17` | `17 units` | `117` | `-17` or `17.0` |
+|---|---|---|---|---|
+| `stock_value` — one unambiguous expected count | true | true | false | false |
+| `stock_digits_only` — ASCII digits regardless of value | true | false | true | false |
+| `stock_exact` — exact expected digits (the former `stock_value` check) | true | false | false | false |
+
+Value scoring uses a conservative whole-answer match, not a search for `17`. It permits simple count labels, a unit suffix, a final period and balanced bold or code markup around the number. A stock or count label may identify the fixture with `in bin B7` or `for bin B7`. The bin ID is literal and case-sensitive, not an arbitrary identifier or another count. Wrong bins, partial IDs, negation, hedging, extra clauses, signs, decimals, multiple values and unsupported phrasing receive no credit. This does not change the branch B expectation: 16 free minus 4 shipped plus 1 released equals 13. A reply of 12 is an arithmetic failure even if the protocol passed.

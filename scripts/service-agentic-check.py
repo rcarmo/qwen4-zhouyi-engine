@@ -181,6 +181,20 @@ def fixture(call_id, name, args, result):
     return call, message('tool', json.dumps(result), tool_call_id=call_id)
 
 
+def stock_observations(text):
+    # Match the entire answer, not an isolated substring of a signed value,
+    # decimal, identifier, conflicting answer or negated statement.
+    answer = text.strip()
+    count = re.fullmatch(
+        r'(?:(?:the )?(?:(?:stock|stock count|unit count|count)'
+        r'(?: (?:in|for) bin (?-i:B7))?|answer)(?: is |: *)|there are )?'
+        r'(?P<mark>\*\*|`|)(?P<number>[0-9]+)(?:(?P=mark)(?: units)?| units(?P=mark))\.?',
+        answer, re.IGNORECASE | re.ASCII)
+    return dict(stock_value=count is not None and count['number'] == '17',
+                stock_digits_only=re.fullmatch(r'[0-9]+', answer) is not None,
+                stock_exact=answer == '17')
+
+
 def run(port, report):
     observations = report['observations']
 
@@ -270,7 +284,7 @@ def run(port, report):
     stock, units = fixture(cid, 'stock_count', {'bin': 'B7'}, {'units': 17})
     step = task + [message('assistant', None, tool_calls=[stock]), units]
     result = chat('simulated_result', step, tools=TOOLS, tool_choice='none')
-    observations['stock_value'] = result['text'].strip() == '17'
+    observations.update(stock_observations(result['text']))
 
     # Independent parallel history including a failed lookup and corrected retry.
     stock, units = fixture('fixture_bin', 'stock_count', {'bin': 'B7'}, {'units': 17})

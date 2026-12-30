@@ -158,6 +158,28 @@ class Runner(unittest.TestCase):
         self.assertEqual([m['role'] for m in history], ['user', 'assistant', 'tool', 'tool', 'assistant', 'tool'])
         self.assertIn('error', json.loads(history[3]['content']))
 
+    def test_quality_report_keeps_branch_error_and_stock_format_failure(self):
+        def changed(method, path, body):
+            status, mime, data = self.success(method, path, body)
+            if method == 'POST' and len(self.posts) == 4:
+                data = sse(frames(True, '12')).encode()
+            if method == 'POST' and len(self.posts) == 13:
+                data = frames(answer=answer)
+            return status, mime, data
+        self.respond = changed
+        for answer, expected in (('17 units', True), ('The stock count in bin B7 is **17**.', True),
+                                 ('The stock count in bin B8 is **17**.', False)):
+            with self.subTest(expected=expected):
+                self.posts.clear()
+                result = self.invoke(0)
+                obs = result['observations']
+                self.assertFalse(obs['branch_b'])
+                self.assertEqual(obs['stock_value'], expected)
+                self.assertFalse(obs['stock_digits_only'])
+                self.assertFalse(obs['stock_exact'])
+                self.assertNotIn(answer, json.dumps(result))
+                self.assertEqual(result['coverage']['token_id_parity'], 'not_checked')
+
     def test_alternate_or_absent_tool_and_correctable_schema(self):
         for value, matches in [(None, None), (('held_count', '{"order":21}'), 1),
                                (('held_count', '{"order":true}'), 0), (('stock_count', '{}'), 0),
@@ -243,6 +265,37 @@ class Runner(unittest.TestCase):
             self.posts.clear()
             self.invoke()
             self.assertEqual(len(self.posts), 2)
+
+
+class StockScoring(unittest.TestCase):
+    def test_value_and_format_are_independent(self):
+        for answer, value, digits in (
+                ('17', True, True), (' 17\n', True, True), ('117', False, True), ('12', False, True),
+                ('17 units', True, False), ('The unit count is 17.', True, False),
+                ('There are 17 units.', True, False), ('Stock: **17** units', True, False),
+                ('The stock count is **17 units**.', True, False), ('`17`', True, False),
+                ('16 units', False, False)):
+            with self.subTest(answer=answer):
+                self.assertEqual(a.stock_observations(answer), dict(
+                    stock_value=value, stock_digits_only=digits, stock_exact=answer.strip() == '17'))
+
+    def test_bin_qualifier_requires_one_count_and_balanced_markup(self):
+        self.assertTrue(a.stock_observations('Unit count for bin B7: `17`')['stock_value'])
+        for subject in ('B8', 'B70', 'B7x', 'AB7', 'b7', 'B7 or B8'):
+            with self.subTest(subject=subject):
+                self.assertFalse(a.stock_observations(f'Stock in bin {subject}: **17**')['stock_value'])
+        for tail in ('not 17', 'probably 17', '17, if available', '17 or 18', '17 and 17',
+                     '**-17**', '**17.0**', '**17*', '**17`', '`17**', '17**', '**17'):
+            with self.subTest(tail=tail):
+                self.assertFalse(a.stock_observations(f'Stock in bin B7 is {tail}.')['stock_value'])
+
+    def test_reject_ambiguous_or_non_integer_answers(self):
+        for answer in ('', 'unknown', 'seventeen', '-17', '−17', '- 17', '+17', '.17', '17.0', '17,0',
+                       '17.5 units', '1.17', '117 units', '17e0', '17%', '17/17', '17 or 18',
+                       '17 units, 2 held', '17 17', '17\n17', 'B17', '17x', '17?', 'not 17',
+                       'approximately 17', '17 or none', '１７'):
+            with self.subTest(answer=answer):
+                self.assertFalse(any(a.stock_observations(answer).values()))
 
 
 class Protocol(unittest.TestCase):
