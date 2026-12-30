@@ -326,6 +326,11 @@ check-staged-cpu:
 	source "$(CURDIR)/scripts/project-env.sh" >/dev/null && qwen4_init_paths && qwen4_prepare_paths && python3 -B tools/check_staged_cpu.py && python3 -B tools/check_sigma_window.py && python3 -B tools/check_pgo_phases.py && python3 -B tools/check_cpu_builds.py
 check-offline: check-staged-cpu
 
+.PHONY: check-service-agentic
+check-service-agentic:
+	$(RUN_ENV) && python3 -B tools/check_service_agentic.py
+check-offline: check-service-agentic
+
 # Offline CPU & mocked-driver checks (NEVER opens /dev/aipu)
 # The synthetic fixture includes the private attention kernels, like check_xe_safety.
 $(BUILD)/check_qsa: $(OBJDIR)/check_qsa.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
@@ -351,6 +356,8 @@ check-offline: check-residency
 .PHONY: check-qsa check-prefix check-repair check-residency check-backend-boundaries
 # Keep platform selection in the providers, including for tools that embed core .c files.
 check-backend-boundaries: $(BUILD)/engine_server $(BUILD)/engine_main
+	@symbols=$$(nm $^) && ! grep -E ' [Tt] qwen4_(test_verify_|verify_metrics_|verify_observe)' <<<"$$symbols"
+	@! grep -aqF 'QWEN4_VERIFY_EXPERT_REUSE' $^
 	@if grep -nE '^\s*#\s*(if|elif).*(__x86_64__|__aarch64__|__ARM_FEATURE|__AVX|QWEN4_HAVE_XE|QWEN4_REAL_AIPU)|^\s*#\s*include.*(immintrin|arm_neon|arm_sve|xe_backend|zhouyi|npu_prefill|quant_sve|quant_simd)\.h' $(filter-out src/stb_image.h,$(wildcard src/*.c src/*.h)) tools/engine_{main,server}.c; then \
 		echo 'Move target-specific code into the selected CPU/GPU/NPU provider' >&2; exit 1; fi
 ifeq ($(NPU_BACKEND),none)
@@ -359,6 +366,43 @@ endif
 ifeq ($(GPU_BACKEND),none)
 	@symbols=$$(nm $^) && ! grep -E ' [Tt] qwen4_xe_' <<<"$$symbols"
 endif
+
+# Only the model-free fixture and guarded verifier link the experimental object.
+# Normal CLI/server builds never include the reuse switch or observer hooks.
+ifeq ($(GPU_BACKEND),none)
+VERIFY_OBJS := $(filter-out $(OBJDIR)/engine.o,$(CORE_OBJS)) $(OBJDIR)/engine.verify.o
+$(OBJDIR)/engine.verify.o: src/engine.c | $(OBJDIR) $(PGO_CHECK)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DQWEN4_VERIFY_EXPERIMENT -c -o $@ $<
+
+ifeq ($(NPU_BACKEND),none)
+$(OBJDIR)/verify_model_exact.tool.o: CPPFLAGS += -DQWEN4_VERIFY_MODEL_CPU_ONLY
+endif
+$(BUILD)/verify_model_exact: $(OBJDIR)/verify_model_exact.tool.o $(VERIFY_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: check-exact-comparator verify-model-exact
+verify-model-exact: $(BUILD)/verify_model_exact
+
+check-exact-comparator: $(BUILD)/verify_model_exact
+	$(RUN_ENV) && "$(BUILD)/verify_model_exact" --self-test "$$TMPDIR"
+	$(RUN_ENV) && python3 -B tools/check_verify_guard.py "$<" "$(NPU_BACKEND)"
+
+$(BUILD)/check_verify_reuse: $(OBJDIR)/check_verify_reuse.tool.o $(VERIFY_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: check-verify-reuse
+check-verify-reuse: $(BUILD)/check_verify_reuse
+	$(RUN_ENV) && OMP_NUM_THREADS=2 "$(BUILD)/check_verify_reuse"
+
+check-offline: check-exact-comparator check-verify-reuse
+endif
+
+$(BUILD)/check_expert_raw_trace: $(OBJDIR)/check_expert_raw_trace.tool.o $(CORE_OBJS) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-expert-raw-trace
+check-expert-raw-trace: $(BUILD)/check_expert_raw_trace
+	$(RUN_ENV) && python3 -B tools/check_expert_raw_trace.py "$<"
+check-offline: check-expert-raw-trace
 
 check-offline: check-qsa check-prefix check-backend-boundaries $(BUILD)/check_cpu $(BUILD)/engine_server
 	$(RUN_ENV) && "$(BUILD)/check_cpu" && "$(BUILD)/engine_server" --self-test

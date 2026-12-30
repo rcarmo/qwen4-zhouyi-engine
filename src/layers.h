@@ -388,7 +388,16 @@ typedef struct {
     int32_t  lru_prev;
     int32_t  lru_next;
     int8_t   lru_kind;       /* 0 = unlinked, 1 = cold list, 2 = hot list */
+    uint8_t  raw_decode_seen; /* diagnostic: touched by profiled ordinary decode */
+    uint8_t  raw_guard;       /* diagnostic: member of current scan-start set */
 } cached_expert_t;
+
+/* Counts raw pointer-metadata operations, not weight loads or page residency. */
+typedef struct {
+    uint64_t hits, misses, admissions, evictions, bypasses;
+    size_t protected_before, protected_after, entries_before, entries_after;
+    size_t logical_bytes_before, logical_bytes_after;
+} expert_raw_report;
 
 #define QWEN4_EXPERT_KEY_SPACE (QWEN4_N_BLOCKS * QWEN4_N_EXPERTS * 3)
 
@@ -417,6 +426,9 @@ typedef struct qwen4_expert_cache {
     uint64_t         timed_materializations;
     double           materialize_ms;
     int              measure_materialize; /* opt-in CLOCK_MONOTONIC instrumentation */
+    int              raw_profile_active;
+    int              raw_profile_scan;
+    expert_raw_report raw_report;
 } expert_cache_t;
 
 int          expert_cache_init(expert_cache_t *cache, size_t max_entries, size_t max_bytes);
@@ -430,6 +442,16 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
 const uint8_t *expert_cache_borrow_raw(const expert_cache_t *cache, int block_idx, int expert_id,
                                        int component, const uint8_t *source_data,
                                        size_t source_size, uint32_t tensor_type);
+/* Same production acquire selector for normal and bypass paths. */
+const uint8_t *expert_cache_acquire_raw_mode(expert_cache_t *cache, int bypass,
+                                            int block_idx, int expert_id, int component,
+                                            const uint8_t *source_data, size_t source_size,
+                                            uint32_t tensor_type);
+/* Optional externally serialized pass boundaries. Scan-start protection means
+ * raw hot entries touched in a profiled ordinary decode since their admission.
+ * Begin/end never change admission or pin ownership. */
+int expert_raw_profile_begin(expert_cache_t *cache, int scan);
+int expert_raw_profile_end(expert_cache_t *cache, expert_raw_report *report);
 int          expert_cache_release(expert_cache_t *cache, const void *data_ptr);
 int          expert_cache_release_key(expert_cache_t *cache, int block_idx, int expert_id, int component);
 size_t       expert_cache_evict_lru(expert_cache_t *cache);
