@@ -4413,6 +4413,7 @@ size_t expert_cache_evict_lru(expert_cache_t *cache) {
     size_t victim = (size_t) v;
     lru_unlink(cache, v);
     cached_expert_t *ve = &cache->entries[victim];
+    if (cache->raw_profile_active && ve->borrowed) cache->raw_report.evictions++;
     int vkey = expert_cache_key(ve->block_idx, ve->expert_id, ve->component);
     cache->slot_index[vkey] = -1;
     ptr_map_del(cache, ve->data_ptr);
@@ -4453,7 +4454,7 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     const int32_t hit_idx = cache->slot_index[key];
     if (hit_idx >= 0) {
         cached_expert_t *e = &cache->entries[hit_idx];
-        if (e->tensor_type != tensor_type || e->num_elements != n_elems) return NULL;
+        if (e->borrowed || e->tensor_type != tensor_type || e->num_elements != n_elems) return NULL;
         lru_unlink(cache, hit_idx);
         e->last_access = cache->access_counter;
         e->access_count++;
@@ -4516,6 +4517,14 @@ const float *expert_cache_acquire(expert_cache_t *cache, int block_idx, int expe
     return buf;
 }
 
+/* A raw hit must still name this exact immutable mapping. Size alone can
+ * alias both a different GGUF span and an owned dequantized allocation. */
+static int raw_binding_matches(const cached_expert_t *entry, const uint8_t *source,
+                               size_t bytes, uint32_t type) {
+    return entry->borrowed && entry->tensor_type == type && entry->data_bytes == bytes &&
+           (const uint8_t *)entry->data_ptr == source;
+}
+
 const uint8_t *expert_cache_borrow_raw(const expert_cache_t *cache, int block_idx, int expert_id,
                                        int component, const uint8_t *source_data,
                                        size_t source_size, uint32_t tensor_type) {
@@ -4524,8 +4533,7 @@ const uint8_t *expert_cache_borrow_raw(const expert_cache_t *cache, int block_id
         validate_expert_request(block_idx, expert_id, component, source_size, tensor_type,
                                 &n_blocks, &n_elems) != 0) return NULL;
     int32_t idx = cache->slot_index[expert_cache_key(block_idx, expert_id, component)];
-    if (idx >= 0 && (cache->entries[idx].tensor_type != tensor_type ||
-                     cache->entries[idx].data_bytes != source_size)) return NULL;
+    if (idx >= 0 && !raw_binding_matches(&cache->entries[idx], source_data, source_size, tensor_type)) return NULL;
     return source_data;
 }
 
@@ -4543,7 +4551,7 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
     const int32_t hit_idx = cache->slot_index[key];
     if (hit_idx >= 0) {
         cached_expert_t *e = &cache->entries[hit_idx];
-        if (e->tensor_type != tensor_type || e->data_bytes != source_size) return NULL;
+        if (!raw_binding_matches(e, source_data, source_size, tensor_type)) return NULL;
         lru_unlink(cache, hit_idx);
         e->last_access = cache->access_counter;
         e->access_count++;
@@ -4551,10 +4559,15 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
         if (e->access_count >= 2) e->is_hot = 1;
         lru_push_tail(cache, hit_idx);
         cache->cache_hits++;
+        if (cache->raw_profile_active) {
+            cache->raw_report.hits++;
+            if (!cache->raw_profile_scan) e->raw_decode_seen = 1;
+        }
         return (const uint8_t *) e->data_ptr;
     }
 
     cache->cache_misses++;
+    if (cache->raw_profile_active) cache->raw_report.misses++;
     while (cache->num_cached >= cache->max_entries || cache->used_bytes + source_size > cache->max_bytes) {
         if (expert_cache_evict_lru(cache) == 0) return NULL;
     }
@@ -4567,6 +4580,10 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
     e->access_count = 1; e->pin_count = 1; e->data_ptr = (float *) buf;
     e->data_bytes = source_size; e->num_elements = source_size; e->borrowed = 1;
     e->lru_prev = -1; e->lru_next = -1;
+    if (cache->raw_profile_active) {
+        cache->raw_report.admissions++;
+        if (!cache->raw_profile_scan) e->raw_decode_seen = 1;
+    }
 
     cache->slot_index[key] = (int32_t) idx;
     ptr_map_put(cache, buf, (int32_t) idx);
@@ -4574,6 +4591,47 @@ const uint8_t *expert_cache_acquire_raw(expert_cache_t *cache, int block_idx, in
     cache->used_bytes += source_size;
     lru_push_tail(cache, (int32_t) idx);
     return buf;
+}
+
+const uint8_t *expert_cache_acquire_raw_mode(expert_cache_t *cache, int bypass,
+                                            int block_idx, int expert_id, int component,
+                                            const uint8_t *source_data, size_t source_size,
+                                            uint32_t tensor_type) {
+    if (!bypass) return expert_cache_acquire_raw(cache, block_idx, expert_id, component,
+                                                source_data, source_size, tensor_type);
+    const uint8_t *ptr = expert_cache_borrow_raw(cache, block_idx, expert_id, component,
+                                                 source_data, source_size, tensor_type);
+    if (ptr && cache->raw_profile_active) cache->raw_report.bypasses++;
+    return ptr;
+}
+
+int expert_raw_profile_begin(expert_cache_t *cache, int scan) {
+    if (!cache || !cache->slot_index || cache->raw_profile_active || (scan != 0 && scan != 1)) return -1;
+    memset(&cache->raw_report, 0, sizeof(cache->raw_report));
+    cache->raw_report.entries_before = cache->num_cached;
+    cache->raw_report.logical_bytes_before = cache->used_bytes;
+    cache->raw_profile_scan = scan;
+    cache->raw_profile_active = 1;
+    if (scan) for (size_t i = 0; i < cache->num_cached; i++) {
+        cached_expert_t *e = &cache->entries[i];
+        e->raw_guard = e->borrowed && e->is_hot && e->raw_decode_seen;
+        cache->raw_report.protected_before += e->raw_guard;
+    }
+    return 0;
+}
+
+int expert_raw_profile_end(expert_cache_t *cache, expert_raw_report *report) {
+    if (!cache || !report || !cache->raw_profile_active) return -1;
+    cache->raw_report.entries_after = cache->num_cached;
+    cache->raw_report.logical_bytes_after = cache->used_bytes;
+    if (cache->raw_profile_scan) for (size_t i = 0; i < cache->num_cached; i++) {
+        cached_expert_t *e = &cache->entries[i];
+        cache->raw_report.protected_after += e->raw_guard;
+        e->raw_guard = 0;
+    }
+    *report = cache->raw_report;
+    cache->raw_profile_active = 0;
+    return 0;
 }
 
 int expert_cache_release_key(expert_cache_t *cache, int block_idx, int expert_id, int component) {

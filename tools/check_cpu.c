@@ -946,7 +946,108 @@ static int test_b2_numerics(void) {
 /* ============================================================================
  * [C2 & C3] Router & Expert Cache unit checks (including audit probes)
  * ============================================================================ */
+/* Exercise the production raw-mode selector and pass-boundary reporter with
+ * both bypass modes. Scan labels model prefill/verification, not a full graph. */
+static int test_raw_profile(void) {
+    uint8_t src[4][84] = {{0}};
+    for (int bypass = 0; bypass <= 1; bypass++) {
+        expert_cache_t c; expert_raw_report r;
+        ASSERT_TRUE(!expert_cache_init(&c, 2, 2 * sizeof(src[0])), "raw profile cache init");
+        ASSERT_TRUE(!expert_raw_profile_begin(&c, 0), "decode begin");
+        ASSERT_TRUE(expert_raw_profile_begin(&c, 0) != 0, "nested profile rejected");
+        for (int key = 0; key < 2; key++) for (int n = 0; n < 2; n++) {
+            ASSERT_TRUE(expert_cache_acquire_raw_mode(&c, 0, 0, key, 0, src[key], sizeof(src[0]), GGML_T_Q2_K) == src[key],
+                        "profiled decode acquire");
+            ASSERT_TRUE(!expert_cache_release_key(&c, 0, key, 0), "profiled decode release");
+        }
+        ASSERT_TRUE(!expert_raw_profile_end(&c, &r) && r.hits == 2 && r.misses == 2 && r.admissions == 2 &&
+                    r.evictions == 0 && r.bypasses == 0 && r.protected_before == 0,
+                    "decode raw counters");
+        ASSERT_TRUE(expert_raw_profile_end(&c, &r) != 0, "double end rejected");
+        /* Pin key zero across the scan; key one is hot but unpinned. */
+        ASSERT_TRUE(expert_cache_acquire_raw_mode(&c, 0, 0, 0, 0, src[0], sizeof(src[0]), GGML_T_Q2_K) == src[0],
+                    "decode pin");
+        ASSERT_TRUE(!expert_raw_profile_begin(&c, 1), "prefill/verify begin");
+        for (int i = 0; i < 3; i++) {
+            int key = i ? i + 1 : 0;
+            ASSERT_TRUE(expert_cache_acquire_raw_mode(&c, bypass, 0, key, 0, src[key], sizeof(src[0]), GGML_T_Q2_K) == src[key],
+                        "raw scan selector");
+            if (!bypass) ASSERT_TRUE(!expert_cache_release_key(&c, 0, key, 0), "normal scan release");
+        }
+        ASSERT_TRUE(!expert_raw_profile_end(&c, &r), "scan end");
+        ASSERT_TRUE(r.protected_before == 2 && r.protected_after == (bypass ? 2u : 1u),
+                    "scan hot decode set survival");
+        ASSERT_TRUE(r.hits == (bypass ? 0u : 1u) && r.misses == (bypass ? 0u : 2u) &&
+                    r.admissions == (bypass ? 0u : 2u) && r.evictions == (bypass ? 0u : 2u) &&
+                    r.bypasses == (bypass ? 3u : 0u), "scan counters reflect actual path");
+        ASSERT_TRUE(c.entries[c.slot_index[0]].pin_count == 1, "scan preserves live pin");
+        ASSERT_TRUE(!expert_cache_release_key(&c, 0, 0, 0), "release live decode pin");
+        ASSERT_TRUE(!expert_raw_profile_begin(&c, 0), "post scan decode begin");
+        ASSERT_TRUE(expert_cache_acquire_raw_mode(&c, 0, 0, 1, 0, src[1], sizeof(src[0]), GGML_T_Q2_K) == src[1],
+                    "post scan decode acquire");
+        ASSERT_TRUE(!expert_cache_release_key(&c, 0, 1, 0), "post scan decode release");
+        ASSERT_TRUE(!expert_raw_profile_end(&c, &r) && r.hits == (bypass ? 1u : 0u) &&
+                    r.misses == (bypass ? 0u : 1u), "post scan actual warm hit difference");
+        expert_cache_cleanup(&c);
+    }
+    /* Negative control: no pressure, so ordinary scan protects the hot key. */
+    expert_cache_t c; expert_raw_report r;
+    ASSERT_TRUE(!expert_cache_init(&c, 4, 4 * sizeof(src[0])), "negative control init");
+    ASSERT_TRUE(!expert_raw_profile_begin(&c, 0), "negative decode begin");
+    for (int n = 0; n < 2; n++) {
+        ASSERT_TRUE(expert_cache_acquire_raw_mode(&c, 0, 0, 0, 0, src[0], sizeof(src[0]), GGML_T_Q2_K) == src[0], "negative warm");
+        ASSERT_TRUE(!expert_cache_release_key(&c, 0, 0, 0), "negative release");
+    }
+    ASSERT_TRUE(!expert_raw_profile_end(&c, &r) && !expert_raw_profile_begin(&c, 1), "negative scan begin");
+    ASSERT_TRUE(expert_cache_acquire_raw_mode(&c, 0, 0, 1, 0, src[1], sizeof(src[0]), GGML_T_Q2_K) == src[1], "negative scan");
+    ASSERT_TRUE(!expert_cache_release_key(&c, 0, 1, 0), "negative scan release");
+    ASSERT_TRUE(!expert_raw_profile_end(&c, &r) && r.protected_before == 1 && r.protected_after == 1 && r.evictions == 0,
+                "negative no-pressure control");
+    expert_cache_cleanup(&c);
+
+    /* Evict the first hot key, compact the surviving entry, then re-admit
+     * the victim. The new entry must not inherit its old protection tag. */
+    ASSERT_TRUE(!expert_cache_init(&c, 2, 2 * sizeof(src[0])), "relocation fixture init");
+    for (int scan = 0; scan <= 1; scan++) {
+        ASSERT_TRUE(!expert_raw_profile_begin(&c, scan), "relocation pass begin");
+        for (int i = 0; i < 4; i++) {
+            int key = scan ? (i == 0 ? 2 : 0) : i / 2;
+            ASSERT_TRUE(expert_cache_acquire_raw(&c, 0, key, 0, src[key], 84, GGML_T_Q2_K) == src[key] &&
+                        !expert_cache_release_key(&c, 0, key, 0), "relocation access");
+        }
+        ASSERT_TRUE(!expert_raw_profile_end(&c, &r), "relocation pass end");
+    }
+    ASSERT_TRUE(r.protected_before == 2 && r.protected_after == 1 && r.evictions == 2 &&
+                r.admissions == 2 && r.entries_before == 2 && r.entries_after == 2 &&
+                r.logical_bytes_before == 168 && r.logical_bytes_after == 168, "same-key replacement not retained");
+    ASSERT_TRUE(!expert_raw_profile_begin(&c, 1) && !expert_raw_profile_end(&c, &r) &&
+                r.protected_before == 1 && r.protected_after == 1, "scan-only hot key excluded");
+    expert_cache_cleanup(&c);
+
+    /* Same key, type and matching numeric lengths do not imply the same
+     * representation. Raw bytes must never be treated as an owned float array. */
+    uint8_t packed[256 * 84] = {0};
+    ASSERT_TRUE(!expert_cache_init(&c, 2, 2 * sizeof(packed)), "mixed binding cache");
+    ASSERT_TRUE(expert_cache_acquire_raw(&c, 0, 0, 0, packed, 64 * 84, GGML_T_Q2_K) == packed &&
+                !expert_cache_release_key(&c, 0, 0, 0), "raw binding");
+    ASSERT_TRUE(!expert_cache_acquire(&c, 0, 0, 0, packed, 21 * 84, GGML_T_Q2_K), "raw bytes != float count");
+    ASSERT_TRUE(expert_cache_acquire(&c, 0, 1, 0, packed, 21 * 84, GGML_T_Q2_K) &&
+                !expert_cache_release_key(&c, 0, 1, 0), "owned binding");
+    ASSERT_TRUE(!expert_raw_profile_begin(&c, 0), "invalid binding pass");
+    for (int bypass = 0; bypass <= 1; bypass++) {
+        ASSERT_TRUE(!expert_cache_acquire_raw_mode(&c, bypass, 0, 0, 0, packed + 84, 64 * 84, GGML_T_Q2_K),
+                    "rebound span rejected");
+        ASSERT_TRUE(!expert_cache_acquire_raw_mode(&c, bypass, 0, 1, 0, packed, sizeof(packed), GGML_T_Q2_K),
+                    "owned floats != raw span");
+    }
+    ASSERT_TRUE(!expert_raw_profile_end(&c, &r) && !r.hits && !r.misses && !r.bypasses &&
+                !c.entries[0].pin_count && !c.entries[1].pin_count, "invalid bindings never count or pin");
+    expert_cache_cleanup(&c);
+    return 0;
+}
+
 static int test_c2_c3_router_and_cache(void) {
+    ASSERT_TRUE(test_raw_profile() == 0, "production raw profile fixture");
     /* Router top-8 normalization, tie-breaking, and NaN rejection */
     float *rw = calloc(QWEN4_N_EMBD * QWEN4_N_EXPERTS, sizeof(float));
     ASSERT_TRUE(rw != NULL, "alloc router weights");

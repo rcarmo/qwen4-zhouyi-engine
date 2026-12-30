@@ -6,6 +6,7 @@
 #include "hw_caps.h"
 #include "quant.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +41,9 @@ typedef struct {
     double prep_ms, submit_ms, shared_ms, cpu_ms, wait_ms, combine_ms;
     size_t blocks, tokens, assigns, unique_experts, cpu_rows, dev_rows, cpu_slices;
     size_t hist[5];
+#ifdef QWEN4_VERIFY_EXPERIMENT
+    size_t reuse_candidates, reuse_executed, reuse_skipped;
+#endif
 } moe_profile_state;
 static _Thread_local moe_profile_state g_moe_prof;
 
@@ -590,16 +594,21 @@ static int run_packed_expert(const uint8_t *x_q8k,
 static const uint8_t *engine_expert_acquire(forward_pass_ctx *ctx, int bypass,
                                             int block, int expert, int component,
                                             const uint8_t *source, size_t bytes, uint32_t type) {
-    return bypass ? expert_cache_borrow_raw(&ctx->expert_cache, block, expert, component, source, bytes, type)
-                  : expert_cache_acquire_raw(&ctx->expert_cache, block, expert, component, source, bytes, type);
+    return expert_cache_acquire_raw_mode(&ctx->expert_cache, bypass, block, expert, component,
+                                         source, bytes, type);
 }
 static int engine_expert_release(forward_pass_ctx *ctx, int bypass, int block, int expert, int component) {
     return bypass ? 0 : expert_cache_release_key(&ctx->expert_cache, block, expert, component);
 }
 
+#ifdef QWEN4_VERIFY_EXPERIMENT
+#include "verify_reuse.h"
+#endif
+
 static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
                                      const float *ffn_in, size_t n_rows, float *ffn_out,
-                                     int bypass) {
+                                     int bypass, int verify_reuse) {
+    (void)verify_reuse;
     if (!ctx || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS || !ffn_in || !ffn_out || n_rows == 0)
         return -1;
 
@@ -621,6 +630,20 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
     if (expert_router_select_rows(&blk->router, ffn_in, n_rows, scores, sel_ids, sel_w) != 0)
         return -1;
 
+#ifdef QWEN4_VERIFY_EXPERIMENT
+    const int observe = verify_reuse && g_verify_audit;
+    if (observe) {
+        unsigned char seen[QWEN4_N_EXPERTS] = {0};
+        g_verify_metrics.blocks++;
+        g_verify_metrics.assignments += n_rows * QWEN4_TOP_K;
+        for (size_t i = 0; i < n_rows * QWEN4_TOP_K; i++) {
+            int id = sel_ids[i];
+            if ((unsigned)id >= QWEN4_N_EXPERTS) return -1;
+            if (!seen[id]) { seen[id] = 1; g_verify_metrics.unique_sum++; }
+        }
+        if (g_verify_audit(block_idx, n_rows, ffn_in, sel_ids, sel_w, g_verify_audit_user)) return -1;
+    }
+#endif
     /* Single-token decode fast path: single OpenMP team fuses shared_expert + 8 routed experts */
     if (n_rows == 1) {
         float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
@@ -757,6 +780,9 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
     if (n_rows >= 2u && n_rows <= 15u &&
         n_rows * QWEN4_TOP_K * 3u <= ctx->expert_cache.max_entries &&
         n_rows * QWEN4_TOP_K <= ctx->expert_cache.max_bytes / small_exp_bytes) {
+#ifdef QWEN4_VERIFY_EXPERIMENT
+        if (observe) { g_verify_metrics.small_group_blocks++; g_verify_metrics.group_assignments += n_rows * QWEN4_TOP_K; }
+#endif
         size_t counts_s[QWEN4_N_EXPERTS];
         memset(counts_s, 0, sizeof(counts_s));
         const size_t tot_s = n_rows * QWEN4_TOP_K;
@@ -1026,6 +1052,22 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 
     if (!cache_fits_all) {
         if (npu_submitted) (void) npu_wait_async(ctx->npu_prefill);
+#ifdef QWEN4_VERIFY_EXPERIMENT
+        /* No accelerator, no grouped kernels, no changed dispatch on a miss. */
+        verify_reuse_entry *reuse = NULL;
+        size_t reuse_n = 0;
+        const char *reuse_env = getenv("QWEN4_VERIFY_EXPERT_REUSE");
+        if (verify_reuse && n_rows >= 2 && n_rows <= 15 && !ctx->npu_prefill &&
+            !npu_submitted && reuse_env && strcmp(reuse_env, "1") == 0)
+            reuse = malloc(n_rows * QWEN4_TOP_K * sizeof(*reuse));
+        if (observe) {
+            g_verify_metrics.per_row_blocks++;
+            g_verify_metrics.per_row_assignments += n_rows * QWEN4_TOP_K;
+            int eligible = n_rows >= 2 && n_rows <= 15 && !ctx->npu_prefill && !npu_submitted;
+            if (eligible) g_verify_metrics.eligible_blocks++;
+            if (eligible && reuse_env && strcmp(reuse_env, "1") == 0 && !reuse) g_verify_metrics.scratch_failures++;
+        }
+#endif
         float exp_out[QWEN4_TOP_K][QWEN4_N_EMBD];
         const uint8_t *gw[QWEN4_TOP_K] = {0}, *uw[QWEN4_TOP_K] = {0}, *dw[QWEN4_TOP_K] = {0};
         for (size_t t = 0; t < n_rows; t++) {
@@ -1047,17 +1089,29 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
                         if (uw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_UP);
                         if (dw[j]) engine_expert_release(ctx, bypass, block_idx, e, EXPERT_COMP_DOWN);
                     }
-                    return -1;
+                    goto row_failure;
                 }
             }
             uint8_t x_q8k[(QWEN4_N_EMBD / 256) * 292];
             q8k_quant_row(x, x_q8k, QWEN4_N_EMBD);
             int expert_fail[QWEN4_TOP_K] = {0};
+#ifdef QWEN4_VERIFY_EXPERIMENT
+            if (reuse) {
+                verify_run_row(blk, sel_ids + t * QWEN4_TOP_K, x_q8k, gw, uw, dw,
+                               exp_out, expert_fail, reuse, &reuse_n, observe);
+            } else
+#endif
+            {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-            for (int k = 0; k < QWEN4_TOP_K; k++) {
-                expert_fail[k] = run_packed_expert(x_q8k, gw[k], blk->gate_exp_type, uw[k], blk->up_exp_type, dw[k], blk->down_exp_type, exp_out[k]);
+                for (int k = 0; k < QWEN4_TOP_K; k++) {
+                    expert_fail[k] = run_packed_expert(x_q8k, gw[k], blk->gate_exp_type, uw[k], blk->up_exp_type,
+                                                       dw[k], blk->down_exp_type, exp_out[k]);
+                }
+#ifdef QWEN4_VERIFY_EXPERIMENT
+                if (observe) g_verify_metrics.per_row_executed += QWEN4_TOP_K;
+#endif
             }
             for (int k = 0; k < QWEN4_TOP_K; k++) {
                 int eid = sel_ids[t * QWEN4_TOP_K + k];
@@ -1066,17 +1120,28 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
                 engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE);
             }
             for (int k = 0; k < QWEN4_TOP_K; k++) {
-                if (expert_fail[k] != 0) return -1;
+                if (expert_fail[k] != 0) goto row_failure;
                 float w = sel_w[t * QWEN4_TOP_K + k];
                 for (int d = 0; d < QWEN4_N_EMBD; d++) {
                     dst[d] += w * exp_out[k][d];
-                    if (!isfinite(dst[d])) return -1;
+                    if (!isfinite(dst[d])) goto row_failure;
                 }
             }
         }
+#ifdef QWEN4_VERIFY_EXPERIMENT
+        free(reuse);
+#endif
         return 0;
+row_failure:
+#ifdef QWEN4_VERIFY_EXPERIMENT
+        free(reuse);
+#endif
+        return -1;
     }
 
+#ifdef QWEN4_VERIFY_EXPERIMENT
+    if (observe) { g_verify_metrics.other_group_blocks++; g_verify_metrics.group_assignments += n_rows * QWEN4_TOP_K; }
+#endif
     /* Execute CPU active/remainder expert slices via zero-copy indexed 8-thread SVE2 MUL_MAT_ID */
     const size_t q8k_in_row  = (QWEN4_N_EMBD / 256u) * 292u;
     const size_t q8k_act_row = (QWEN4_FFN_EXP / 256u) * 292u;
@@ -1327,8 +1392,22 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 
 int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                          const float *ffn_in, size_t n_rows, float *ffn_out) {
-    return engine_run_block_moe_mode(ctx, block_idx, ffn_in, n_rows, ffn_out, 0);
+    return engine_run_block_moe_mode(ctx, block_idx, ffn_in, n_rows, ffn_out, 0, 0);
 }
+
+#ifdef QWEN4_VERIFY_EXPERIMENT
+/* Offline fixture hook: exercises exactly the production block implementation. */
+int qwen4_test_verify_reuse_block(forward_pass_ctx *ctx, int block_idx, const float *input,
+                                  size_t rows, float *output, int verify,
+                                  size_t stats[3]) {
+    g_moe_prof.reuse_candidates = g_moe_prof.reuse_executed = g_moe_prof.reuse_skipped = 0;
+    int rc = engine_run_block_moe_mode(ctx, block_idx, input, rows, output, 0, verify);
+    stats[0] = g_moe_prof.reuse_candidates;
+    stats[1] = g_moe_prof.reuse_executed;
+    stats[2] = g_moe_prof.reuse_skipped;
+    return rc;
+}
+#endif
 
 static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_t logit_rows,
                          float *last_norm, float *output_logits, int *out_argmax_ids);
@@ -1373,8 +1452,11 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     int rc = -1;
     const int do_profile = getenv("QWEN4_PROFILE") != NULL;
     const char *scan_env = getenv("QWEN4_EXPERT_SCAN_BYPASS");
-    const int scan_bypass = scan_env && strcmp(scan_env, "1") == 0 &&
-                            (prefill || tree_fork || n_snaps > 0);
+    const int scan_pass = prefill || tree_fork || valid_snaps > 0;
+    const int scan_bypass = scan_env && strcmp(scan_env, "1") == 0 && scan_pass;
+    const char *raw_env = trace ? getenv("QWEN4_EXPERT_RAW_PROFILE") : NULL;
+    const int raw_profile = raw_env && strcmp(raw_env, "1") == 0 &&
+                            expert_raw_profile_begin(&ctx->expert_cache, scan_pass) == 0;
     const int timed = do_profile || trace;
     double t_hc = 0.0, t_mix = 0.0, t_ssm = 0.0, t_qsa = 0.0, t_moe = 0.0, t_head = 0.0, tb;
     if (do_profile) memset(&g_moe_prof, 0, sizeof(g_moe_prof));
@@ -1488,7 +1570,8 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         const double ffn_ms = moe_start - tb;
 
         if (trace) qwen4_trace_set_phase("moe");
-        if (engine_run_block_moe_mode(ctx, b, mixed, T, blk_out, scan_bypass) != 0) goto cleanup;
+        if (engine_run_block_moe_mode(ctx, b, mixed, T, blk_out, scan_bypass,
+                                      !prefill && (tree_fork || valid_snaps > 0)) != 0) goto cleanup;
         const double moe_ms = timed ? profile_now_ms() - moe_start : 0;
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
         if (do_profile) {
@@ -1551,6 +1634,26 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     ctx->pos += tree_fork ? 2 : seq_len;
     rc = 0;
 cleanup:
+    if (raw_profile) {
+        expert_raw_report r;
+        if (expert_raw_profile_end(&ctx->expert_cache, &r) == 0) {
+            qwen4_trace_set_layer(-1);
+            qwen4_trace_set_phase("pass");
+            qwen4_trace_event("expert_raw", pass_start,
+                              "\"kind\":\"%s\",\"bypass\":%d,\"rc\":%d,"
+                              "\"hits\":%" PRIu64 ",\"misses\":%" PRIu64 ","
+                              "\"admissions\":%" PRIu64 ",\"evictions\":%" PRIu64 ",\"bypasses\":%" PRIu64 ","
+                              "\"protected_before\":%zu,\"protected_after\":%zu,"
+                              "\"entries_before\":%zu,\"entries_after\":%zu,"
+                              "\"logical_bytes_before\":%zu,\"logical_bytes_after\":%zu,"
+                              "\"entry_cap\":%zu,\"logical_byte_cap\":%zu",
+                              prefill ? "prefill" : tree_fork ? "tree" : valid_snaps > 0 ? "verify" : "decode",
+                              scan_bypass, rc, r.hits, r.misses, r.admissions, r.evictions, r.bypasses,
+                              r.protected_before, r.protected_after, r.entries_before, r.entries_after,
+                              r.logical_bytes_before, r.logical_bytes_after,
+                              ctx->expert_cache.max_entries, ctx->expert_cache.max_bytes);
+        }
+    }
     if (trace) qwen4_trace_pass_event(pass_start, t_head, profile_now_ms() - pass_start, rc);
     return rc;
 }
