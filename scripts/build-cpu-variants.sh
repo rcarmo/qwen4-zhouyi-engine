@@ -3,6 +3,36 @@
 set -euo pipefail
 umask 077
 source "$(dirname "$0")/project-env.sh"
+if [[ ${1:-} == --study ]]; then
+  # Build only the fresh CPU CLI. Never link, compile or generate a receipt in a model window.
+  [[ $# == 1 && -n ${BUILD_CONFIG:-} && -z ${BUILD:-} ]] || { echo 'set a fresh BUILD_CONFIG, not BUILD' >&2; exit 2; }
+  unset CFLAGS CPPFLAGS ARCH_CFLAGS EXTRA_CFLAGS LDFLAGS LDLIBS MAKEFLAGS MAKEFILES
+  qwen4_init_paths; qwen4_prepare_paths
+  cd "$QWEN4_SOURCE_DIR"
+  b=$QWEN4_BUILD_DIR
+  [[ $b == "$PROJECT_TMP_ROOT"/build/* && -z $(ls -A "$b") ]] || { echo 'study build must be fresh' >&2; exit 2; }
+  snapshot() {
+    python3 -B - "$b" "$1" <<'PYTHON'
+import json, runpy, sys
+from pathlib import Path
+m = runpy.run_path('scripts/staged-cpu.py')
+b = Path(sys.argv[1])
+source = m['source_identity']()
+if sys.argv[2] == 'before':
+    (b/'study-inputs.json').write_text(json.dumps(source, sort_keys=True))
+else:
+    if json.loads((b/'study-inputs.json').read_text()) != source: sys.exit('study build inputs changed')
+    receipt = m['build_identity'](b/'engine_main', source)
+    (b/'study-build.json').write_text(json.dumps(receipt, sort_keys=True, indent=2)+'\n')
+PYTHON
+  }
+  snapshot before
+  nice -n 15 ionice -c 3 bash scripts/project-env.sh make -j1 GPU_BACKEND=none NPU_BACKEND=none CPU_ISA=x86_64 LTO=0 PGO=off "$b/engine_main" 2>&1 | tee "$b/study-build.log"
+  snapshot after
+  sha256sum "$b/engine_main" "$b/study-build.json"
+  exit 0
+fi
+[[ $# == 0 ]] || exit 2
 unset BUILD QWEN4_RUN_DIR
 stamp="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 export BUILD_CONFIG="build-manifest-$stamp" RUN_PURPOSE="cpu-variants-$stamp"

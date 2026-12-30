@@ -85,6 +85,29 @@ int cancelled_trunk(forward_pass_ctx *ctx, const int *ids, int n, int all, float
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "prefix: line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
+static int init_target(forward_pass_ctx *f) {
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (b % 4 == 3) {
+            f->blocks[b].is_qsa = 1;
+            f->kv_cache[b] = qwen4_attention_state_create(f->context_len);
+            CHECK(f->kv_cache[b]);
+        } else {
+            f->ssm_state[b] = qwen4_recurrent_state_create();
+            CHECK(f->ssm_state[b]);
+        }
+    }
+    f->blocks[1].ple.enabled = 1;
+    return 0;
+}
+
+static void free_target(forward_pass_ctx *f) {
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
+        if (f->blocks[b].is_qsa) qwen4_attention_state_free(f->kv_cache[b]);
+        else qwen4_recurrent_state_free(f->ssm_state[b]);
+    }
+    free(f);
+}
+
 static int check_cancel(void) {
     forward_pass_ctx *f = calloc(1, sizeof(*f));
     qwen4_mtp_ctx *m = calloc(1, sizeof(*m));
@@ -96,18 +119,9 @@ static int check_cancel(void) {
     m->kv_cache = qwen4_attention_state_create(512);
     CHECK(m->kv_cache);
     ((qwen4_attention_state *)m->kv_cache)->n_tokens = 20;
-    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
-        if (b % 4 == 3) {
-            f->blocks[b].is_qsa = 1;
-            f->kv_cache[b] = qwen4_attention_state_create(512);
-            CHECK(f->kv_cache[b]);
-            ((qwen4_attention_state *)f->kv_cache[b])->n_tokens = 20;
-        } else {
-            f->ssm_state[b] = qwen4_recurrent_state_create();
-            CHECK(f->ssm_state[b]);
-        }
-    }
-    f->blocks[1].ple.enabled = 1;
+    CHECK(init_target(f) == 0);
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++)
+        if (f->blocks[b].is_qsa) ((qwen4_attention_state *)f->kv_cache[b])->n_tokens = 20;
     qwen4_recurrent_state *st = f->ssm_state[1];
     st->conv_history[0] = 23;
     st->ple_prev_count = 1;
@@ -141,13 +155,9 @@ static int check_cancel(void) {
     CHECK(qwen4_session_generate(&s, ids, 256, &gp, NULL, 0, NULL, NULL, &r) == 0);
     CHECK(!r.cached_tokens && r.stopped_callback && !s.n_cached && s.last_use_mtp);
     qwen4_session_cleanup(&s);
-    for (int b = 0; b < QWEN4_N_BLOCKS; b++) {
-        if (f->blocks[b].is_qsa) qwen4_attention_state_free(f->kv_cache[b]);
-        else qwen4_recurrent_state_free(f->ssm_state[b]);
-    }
+    free_target(f);
     qwen4_attention_state_free(m->kv_cache);
     free(m);
-    free(f);
     puts("PASS: cancelled append restored KV, recurrent, PLE and MTP state");
     return 0;
 }
@@ -165,9 +175,83 @@ static int fixture_token(int i) {
     return i % 541 ? i % 541 : 1000 + i / 541;
 }
 
+/* One history token stands in for a neural proposal. The session still runs
+ * the shared greedy verifier, commit and real CoW/KV rollback. Only the trunk
+ * and weights are synthetic. Record every state lane the fixture writes;
+ * truncated KV beyond the live cursor is intentionally not observable. */
+enum { PARITY_PROMPT = 5, PARITY_CAP = 8, PARITY_K = 256, PARITY_N = 32 };
+typedef struct {
+    float delta, conv, ple;
+    int pos, count, prev, k[PARITY_CAP], v[PARITY_CAP];
+} parity_state;
+
+typedef struct {
+    parity_state start, committed, next;
+    int rows[2], output[3], following, proposal;
+    enum { UNCHANGED, BAD_ARGMAX, STALE_KV } mutation;
+} parity_run;
+
+static parity_run *parity;
+static uint8_t parity_head[PARITY_N][PARITY_K / 32 * 34];
+
+static int parity_read(forward_pass_ctx *f, parity_state *s) {
+    qwen4_recurrent_state *st = f->ssm_state[1];
+    qwen4_attention_state *kv = f->kv_cache[3];
+    CHECK(f->pos >= 0 && f->pos <= PARITY_CAP);
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++)
+        if (f->blocks[b].is_qsa)
+            CHECK(((qwen4_attention_state *)f->kv_cache[b])->n_tokens == (size_t)f->pos);
+    s->pos = f->pos;
+    s->delta = st->slabs[st->active_slab][0];
+    s->conv = st->conv_history[0];
+    s->ple = st->ple_conv_history[0];
+    s->count = st->ple_prev_count;
+    s->prev = st->ple_prev_tokens[0];
+    for (int i = 0; i < f->pos; i++) {
+        s->k[i] = kv->k[i * QWEN4_ATTN_KV_WIDTH];
+        s->v[i] = kv->v[i * QWEN4_ATTN_KV_WIDTH];
+    }
+    return 0;
+}
+
+static int parity_step(forward_pass_ctx *f, int token, float *row) {
+    parity_state old = {0};
+    CHECK(parity_read(f, &old) == 0 && old.pos < PARITY_CAP);
+    CHECK(token >= 0 && token < PARITY_N && (!row || old.pos > 0));
+    qwen4_recurrent_state *st = f->ssm_state[1];
+    /* Reset claims a private slab when the anchor snapshot pins the old one.
+     * Rebuild the sparse synthetic state from the previous live lanes. */
+    if (st->refcnt[st->active_slab] > 1) qwen4_recurrent_state_reset(st);
+    CHECK(st->refcnt[st->active_slab] == 1);
+    const int delta = old.delta + token, conv = old.conv + old.pos + 1;
+    const int ple = old.ple + (old.count ? old.prev : 0);
+    st->slabs[st->active_slab][0] = delta;
+    st->conv_history[0] = conv;
+    st->ple_conv_history[0] = ple;
+    st->ple_prev_count = 1;
+    st->ple_prev_tokens[0] = token;
+    qwen4_attention_state *kv = f->kv_cache[3];
+    kv->k[old.pos * QWEN4_ATTN_KV_WIDTH] = token;
+    kv->v[old.pos * QWEN4_ATTN_KV_WIDTH] = delta;
+    for (int b = 0; b < QWEN4_N_BLOCKS; b++)
+        if (f->blocks[b].is_qsa) ((qwen4_attention_state *)f->kv_cache[b])->n_tokens++;
+    f->pos++;
+    if (row) {
+        int lane = (delta + conv + ple + token + old.k[old.pos - 1] + 24) % PARITY_N;
+        row[lane] = 1;
+    }
+    return 0;
+}
+
 int fixture_prompt(forward_pass_ctx *ctx, const int *ids, int n, int all, int *out,
                    float *h, int count, const int *indices, qwen4_state_checkpoint *const *snaps) {
-    (void)ids; (void)all; (void)h; (void)count; (void)indices; (void)snaps;
+    (void)all; (void)h; (void)indices; (void)snaps;
+    if (parity) {
+        CHECK(!ctx->pos && n == PARITY_PROMPT && !count);
+        for (int i = 0; i < n; i++) CHECK(parity_step(ctx, ids[i], NULL) == 0);
+        *out = 7;
+        return parity_read(ctx, &parity->start);
+    }
     ctx->pos += n;
     *out = fixture_token(0);
     return 0;
@@ -175,11 +259,134 @@ int fixture_prompt(forward_pass_ctx *ctx, const int *ids, int n, int all, int *o
 
 int fixture_decode(forward_pass_ctx *ctx, const int *ids, int n, int all, int *out,
                    float *h, int idx, qwen4_state_checkpoint *snap) {
-    (void)ids; (void)all; (void)h; (void)idx;
+    (void)h;
+    if (parity) {
+        float x[2][PARITY_K] = {{0}};
+        CHECK(all && ((n == 1 && !snap && idx == -1) || (n == 2 && snap && idx == 0)));
+        CHECK(ctx->pos >= PARITY_PROMPT && ctx->pos + n <= PARITY_CAP);
+        for (int i = 0; i < n; i++) {
+            CHECK(parity_step(ctx, ids[i], x[i]) == 0);
+            if (i == idx) CHECK(qwen4_checkpoint_save(ctx, NULL, snap) == 0);
+        }
+        CHECK(matmul_q8_0_argmax_rows(x[0], parity_head[0], n, PARITY_N, PARITY_K, out) == 0);
+        if (n == 2) {
+            CHECK(ctx->pos == PARITY_PROMPT + 2 && ids[0] == 7);
+            CHECK(ids[1] == parity->proposal);
+            if (parity->mutation == BAD_ARGMAX) out[1] ^= 1;
+            memcpy(parity->rows, out, sizeof(parity->rows));
+        }
+        return 0;
+    }
     for (int i = 0; i < n; i++) {
         out[i] = fixture_token(ctx->pos++);
         if (structured == 6 && i == 0 && snap) { snap->pos = ctx->pos; snap->valid = 1; }
     }
+    return 0;
+}
+
+/* Stop at the first verification boundary, before a rejected proposal can
+ * be overwritten by the replacement. Then consume the pending token once. */
+static int parity_stop(int token, int index, void *user) {
+    (void)token;
+    return index == *(const int *)user;
+}
+
+static int parity_generate(qwen4_session *s, const int *prompt, int accept, int batch,
+                           parity_run *run) {
+    qwen4_generate_params gp;
+    qwen4_generate_params_default(&gp, 248046);
+    gp.max_tokens = 3;
+    gp.temperature = 0;
+    gp.use_prefix_cache = gp.enable_mtp = 0;
+    gp.enable_ngram = batch;
+    gp.ngram = (qwen4_ngram_config){ .size_ngram = 1, .size_mgram = 1 };
+    run->proposal = prompt[2];
+    parity = run;
+    int boundary = 1 + accept;
+    qwen4_generate_result r;
+    CHECK(qwen4_session_generate(s, prompt, PARITY_PROMPT, &gp, run->output, 3,
+                                 parity_stop, &boundary, &r) == 0);
+    CHECK(r.stopped_callback && r.generated_tokens == boundary + 1);
+    CHECK(r.target_passes == (uint64_t)(batch ? 1 : boundary));
+    CHECK(r.ngram_offered == (uint64_t)batch && r.ngram_accepted == (uint64_t)(batch && accept));
+    CHECK(r.zero_replay_rejects == (uint64_t)(batch && !accept));
+    CHECK(s->n_cached == (size_t)(PARITY_PROMPT + boundary) && s->engine->pos == (int)s->n_cached);
+    CHECK(!memcmp(s->tokens, prompt, PARITY_PROMPT * sizeof(int)));
+    CHECK(!memcmp(s->tokens + PARITY_PROMPT, run->output, boundary * sizeof(int)));
+    if (run->mutation == STALE_KV) {
+        /* Simulate a rejected token leaking into the live anchor, with the
+         * cursor and all emitted tokens still correct. */
+        CHECK(batch && !accept);
+        qwen4_attention_state *kv = s->engine->kv_cache[3];
+        kv->k[(kv->n_tokens - 1) * QWEN4_ATTN_KV_WIDTH] = run->proposal;
+    }
+    CHECK(parity_read(s->engine, &run->committed) == 0);
+    CHECK(fixture_decode(s->engine, run->output + boundary, 1, 1, &run->following, NULL, -1, NULL) == 0);
+    CHECK(parity_read(s->engine, &run->next) == 0);
+    parity = NULL;
+    return 0;
+}
+
+enum { ROW_DIFF = 1, OUTPUT_DIFF = 2, COMMIT_DIFF = 4, NEXT_DIFF = 8 };
+static int parity_diff(const parity_run *a, const parity_run *b) {
+    int diff = 0;
+    if (memcmp(a->rows, b->rows, sizeof(a->rows))) diff |= ROW_DIFF;
+    if (memcmp(a->output, b->output, sizeof(a->output))) diff |= OUTPUT_DIFF;
+    if (memcmp(&a->committed, &b->committed, sizeof(a->committed))) diff |= COMMIT_DIFF;
+    if (a->following != b->following || memcmp(&a->next, &b->next, sizeof(a->next))) diff |= NEXT_DIFF;
+    return diff;
+}
+
+static int check_verify_parity(void) {
+    forward_pass_ctx *f = calloc(1, sizeof(*f));
+    CHECK(f);
+    f->context_len = PARITY_CAP;
+    CHECK(init_target(f) == 0);
+    qwen4_session s;
+    CHECK(qwen4_session_init(&s, f, NULL) == 0);
+    unsetenv("QWEN4_SPEC_ECON");
+    for (int i = 0; i < PARITY_N; i++) {
+        float w[PARITY_K] = {0};
+        w[i] = 1;
+        q8_0_quant_row(w, parity_head[i], PARITY_K);
+    }
+    for (int accept = 0; accept <= 1; accept++) {
+        /* Same anchor prediction (9), one controlled history proposal (9 or 10). */
+        int prompt[] = {1, 7, 10 - accept, 2 + accept, 2};
+        parity_run serial = {0};
+        CHECK(parity_generate(&s, prompt, accept, 0, &serial) == 0);
+        CHECK(serial.output[0] == 7 && serial.output[1] == 9);
+        /* Force the exact pair through two independent one-row calls even on
+         * rejection. Never use rollback to construct the plain oracle. */
+        qwen4_session_reset(&s);
+        parity_run forced = {0};
+        parity = &forced;
+        int pair[2] = {0, prompt[2]};
+        CHECK(fixture_prompt(f, prompt, PARITY_PROMPT, 0, pair, NULL, 0, NULL, NULL) == 0);
+        CHECK(!memcmp(&serial.start, &forced.start, sizeof(serial.start)));
+        for (int i = 0; i < 2; i++)
+            CHECK(fixture_decode(f, pair + i, 1, 1, serial.rows + i, NULL, -1, NULL) == 0);
+        CHECK(serial.rows[0] == serial.output[1] && (serial.rows[0] == pair[1]) == accept);
+        CHECK(!accept || serial.rows[1] == serial.output[2]);
+        parity = NULL;
+        for (int mutation = UNCHANGED; mutation <= (accept ? BAD_ARGMAX : STALE_KV); mutation++) {
+            parity_run batch = { .mutation = mutation };
+            CHECK(parity_generate(&s, prompt, accept, 1, &batch) == 0);
+            CHECK(!memcmp(&serial.start, &batch.start, sizeof(serial.start)));
+            /* Changing the discarded row must still trip the row comparator.
+             * On acceptance it also changes output and the next-step state. */
+            int expected = 0;
+            if (mutation == BAD_ARGMAX) expected = accept ? ROW_DIFF | OUTPUT_DIFF | NEXT_DIFF : ROW_DIFF;
+            if (mutation == STALE_KV) {
+                CHECK(batch.following != serial.following);
+                expected = COMMIT_DIFF | NEXT_DIFF;
+            }
+            CHECK(parity_diff(&serial, &batch) == expected);
+        }
+    }
+    qwen4_session_cleanup(&s);
+    free_target(f);
+    puts("PASS: synthetic two-row Q8 verify vs serial, accept/reject, committed state, next step, mutated argmax and stale KV");
     return 0;
 }
 
@@ -536,8 +743,17 @@ static int check_dry_boundaries(void) {
 }
 
 int main(void) {
+    qwen4_generate_result counts = {0};
+    record_mtp_matches(&counts, 3, 2, 0, 0); /* miss */
+    record_mtp_matches(&counts, 3, 2, 0, 1); /* native EOS */
+    record_mtp_matches(&counts, 3, 2, 1, 1); /* suffix EOS */
+    record_mtp_matches(&counts, 3, 2, 3, 0); /* all accepted */
+    record_mtp_matches(&counts, 2, 0, 2, 0); /* depth 2, no suffix */
+    record_mtp_matches(&counts, 4, 3, 4, 0); /* long history match */
+    CHECK(counts.mtp_accepted == 12 && counts.mtp_ext_offered == 11 && counts.mtp_ext_accepted == 6);
     CHECK(check_dry_boundaries() == 0);
     CHECK(check_cancel() == 0);
+    CHECK(check_verify_parity() == 0);
     CHECK(check_eos_thinking() == 0);
     CHECK(check_loop() == 0);
     enum { length = 27288 };

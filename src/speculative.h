@@ -234,6 +234,9 @@ typedef struct {
     uint64_t mtp_drafts;
     uint64_t mtp_offered;
     uint64_t mtp_accepted;
+    /* Subset of mtp_* supplied by the history suffix, not the neural draft. */
+    uint64_t mtp_ext_offered;
+    uint64_t mtp_ext_accepted;
     uint64_t zero_replay_rejects;
     uint64_t tail_replays;
     uint64_t think_loop_breaks;

@@ -14,7 +14,7 @@ import json, os
 from pathlib import Path
 trace = Path(os.environ['QWEN4_TRACE'])
 with trace.open('w') as f:
-    f.write(json.dumps(dict(event='pass', pass_rows=3))+'\\n')
+    f.write(json.dumps(dict(event='pass', pass_rows=3, rc=0))+'\\n')
     if os.getenv('QWEN4_SPEC_ECON'):
         f.write(json.dumps(dict(event='spec_econ', kind=0, committed=1, plain_us_per_token=10.0,
                 ngram_parked=0, mtp_parked=1, mtp_depth=1))+'\\n')
@@ -22,11 +22,11 @@ with trace.open('w') as f:
                 ngram_parked=0, mtp_parked=0, mtp_depth=1))+'\\n')
 for i in range(2):
     print('token_ids: 11 22')
-    print('metrics: prompt=5 tokens (cached=0, eval=5) prefill=10.000 ms [cpu=9.000 ms] (500.000 tok/s), decoded=2 tokens (post_prefill=1), decode_mean=5.000 ms/token [cpu=4.000 ms] (200.000 tok/s), eos=42')
+    print(f'metrics: prompt=5 tokens (cached={4*i}, eval={5-4*i}) prefill=10.000 ms [cpu=9.000 ms] ({500-400*i}.000 tok/s), decoded=2 tokens (post_prefill=1), decode_mean=5.000 ms/token [cpu=4.000 ms] (200.000 tok/s), eos=42')
     if 'none' in __import__('sys').argv:
         print('speculative: target_passes=1 ngram=0/0 (drafts=0) mtp=0/0 (drafts=0) zero_replay=0 tail_replays=0')
     else:
-        print('speculative: target_passes=1 ngram=1/2 (drafts=1) mtp=0/1 (drafts=1) zero_replay=0 tail_replays=1')
+        print('speculative: target_passes=1 ngram=0/0 (drafts=0) mtp=0/1 (drafts=1) zero_replay=1 tail_replays=0')
 '''
 
 
@@ -58,7 +58,8 @@ def main():
             assert len(row['rounds']) == 2 and row['rounds'][0]['ids'] == [11, 22]
             assert row['pass_rows'] == {'3': 1}
             assert row['economics_events'] == (2 if row['mode'] == 'econ' else 0)
-            assert len(row['candidate_reprobes']) == (1 if row['mode'] == 'econ' else 0)
+            # No proof of a reprobe across legacy traces without round boundaries.
+            assert row['trace_rounds'] == 0 and not row['candidate_reprobes']
         comparisons = json.loads((root / 'mock/comparisons.json').read_text())
         assert len(comparisons) == 12 and all(c['cold_equal'] and c['warm_equal'] for c in comparisons)
         collision = subprocess.run(args + ['--confirm-isolated', '--label', 'mock'], env=env, capture_output=True, text=True)

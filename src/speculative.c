@@ -2034,8 +2034,8 @@ static size_t session_ngram_propose_indexed(const qwen4_session *sess,
 
 /* Neural-anchored 4-gram suffix extension: when MTP step 0 predicts `mtp_tok0` from the
  * true 40-layer hidden state (without self-chaining step 1), check in O(1) if the 4-gram
- * `[hist[-2], hist[-1], id_last, mtp_tok0]` occurred earlier in context and append 1..2
- * continuation tokens (`verify_batch <= 4`, zero extra `blk.40` draft cost!). */
+ * `[hist[-2], hist[-1], id_last, mtp_tok0]` occurred earlier in context and append 1..3
+ * continuation tokens (`verify_batch <= 5`, zero extra `blk.40` draft cost!). */
 static int session_mtp_extend_draft(const qwen4_session *sess, int id_last,
                                     int max_draft, int *draft) {
     if (!sess || !sess->ngram_prev || sess->n_cached < 6u || max_draft < 2) return 0;
@@ -2590,6 +2590,17 @@ int qwen4_session_generate(qwen4_session *sess,
     return qwen4_session_generate_multimodal(sess, prompt_tokens, n_prompt,
                                              NULL, 0, 0, params, out_tokens, out_cap,
                                              on_token, cb_user, result);
+}
+
+/* Account positions, not tree branches. Like the aggregate CLI counter,
+ * include a matched stop token even though it isn't committed to draft KV. */
+static void record_mtp_matches(qwen4_generate_result *r, int offered, int ext,
+                               int accepted, int hit_stop) {
+    const int matched = accepted + hit_stop;
+    const int native = offered - ext;
+    r->mtp_accepted += (uint64_t) matched;
+    r->mtp_ext_offered += (uint64_t) ext;
+    if (matched > native) r->mtp_ext_accepted += (uint64_t) (matched - native);
 }
 
 int qwen4_session_generate_multimodal(qwen4_session *sess,
@@ -3187,7 +3198,11 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
             }
         }
 
+        /* A due probe need not run (e.g. at the token limit). Mark actual
+         * attempts including misses, before spec_econ_miss/observe update it. */
+        int ngram_probe = 0, mtp_probe = 0;
         if (!forced_end_think && max_draft > 0 && allow_step_ngram && econ_choice.ngram) {
+            ngram_probe = econ.arm[SPEC_ECON_NGRAM].parked;
             n_draft = (int) session_ngram_propose_indexed(sess, &params->ngram, &ngram_st,
                                                           id_last, max_draft, draft);
             used_ngram = n_draft > 0;
@@ -3196,6 +3211,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
         int alt_tok0 = -1;
         float mtp_p1 = 0.0f, mtp_p2 = 0.0f;
         if (!forced_end_think && n_draft == 0 && max_draft > 0 && use_mtp && econ_choice.mtp) {
+            mtp_probe = econ.arm[SPEC_ECON_MTP].parked;
             if (QWEN4_N_BLOCKS > 1 && sess->engine->blocks[1].ple.enabled && sess->engine->ssm_state[1]) {
                 ple_prefetch_async(&sess->engine->blocks[1].ple, &id_last, 1u,
                                    sess->engine->ssm_state[1], 0);
@@ -3434,7 +3450,7 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                                 n_draft, hit_stop ? (accepted + 1) : accepted,
                                 verify_elapsed_us);
         } else if (n_draft && used_mtp) {
-            res.mtp_accepted += (uint64_t) (hit_stop ? (accepted + 1) : accepted);
+            record_mtp_matches(&res, n_draft, n_mtp_ext, accepted, hit_stop);
             if (n_mtp_ext > 0) {
                 if (accepted >= 2) {
                     mtp_ext_miss_streak = 0;
@@ -3459,14 +3475,20 @@ int qwen4_session_generate_multimodal(qwen4_session *sess,
                              n_draft && used_mtp ? SPEC_ECON_MTP : SPEC_ECON_PLAIN;
             int mtp_offered = n_draft - n_mtp_ext;
             int mtp_accepted = accepted < mtp_offered ? accepted : mtp_offered;
+            const int depth_before = econ.depth;
             double elapsed = (double)(spec_now_us() - econ_start_us);
             spec_econ_observe(&econ, kind, econ_choice.force_plain && !forced_end_think && avoid_token < 0,
                               elapsed, (int)n_commit, mtp_offered, mtp_accepted);
             if (qwen4_trace_enabled())
                 qwen4_trace_event("spec_econ", (double)econ_start_us * 1e-3,
                                   "\"kind\":%d,\"committed\":%zu,\"plain_us_per_token\":%.3f,"
-                                  "\"ngram_parked\":%d,\"mtp_parked\":%d,\"mtp_depth\":%d",
-                                  kind, n_commit, econ.plain, econ.arm[1].parked, econ.arm[2].parked, econ.depth);
+                                  "\"ngram_parked\":%d,\"mtp_parked\":%d,\"mtp_depth\":%d,"
+                                  "\"step\":%d,\"depth_before\":%d,\"ngram_probe\":%d,\"mtp_probe\":%d,"
+                                  "\"ngram_remaining\":%d,\"mtp_remaining\":%d,\"mtp_native\":%d,\"mtp_ext\":%d",
+                                  kind, n_commit, econ.plain, econ.arm[1].parked, econ.arm[2].parked, econ.depth,
+                                  econ.steps, depth_before, ngram_probe, mtp_probe,
+                                  econ.arm[1].remaining, econ.arm[2].remaining,
+                                  kind == SPEC_ECON_MTP ? mtp_offered : 0, n_mtp_ext);
         }
         memcpy(sess->tokens + base_pos, verify_batch, n_commit * sizeof(int));
         sess->n_cached = base_pos + n_commit;

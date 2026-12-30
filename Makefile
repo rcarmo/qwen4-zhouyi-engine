@@ -295,7 +295,12 @@ $(BUILD)/check_xe_q8_schedule: $(OBJDIR)/check_xe_q8_schedule.tool.o $(filter-ou
 .PHONY: check-xe-q8-schedule
 check-xe-q8-schedule: $(BUILD)/check_xe_q8_schedule
 	$(RUN_ENV) && "$<"
-check-offline: check-xe-q8-schedule
+$(BUILD)/check_q8_verify: $(OBJDIR)/check_q8_verify.tool.o $(filter-out $(OBJDIR)/quant.o,$(QUANT_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-q8-verify
+check-q8-verify: $(BUILD)/check_q8_verify
+	$(RUN_ENV) && "$<"
+check-offline: check-xe-q8-schedule check-q8-verify
 endif
 
 # Pure Xe balance policy checks run even when the Xe backend is disabled.
@@ -324,7 +329,10 @@ check-offline: check-heldout-cpu
 .PHONY: check-staged-cpu
 check-staged-cpu:
 	source "$(CURDIR)/scripts/project-env.sh" >/dev/null && qwen4_init_paths && qwen4_prepare_paths && python3 -B tools/check_staged_cpu.py && python3 -B tools/check_sigma_window.py && python3 -B tools/check_pgo_phases.py && python3 -B tools/check_cpu_builds.py
-check-offline: check-staged-cpu
+check-offline: check-staged-cpu check-parity-cpu
+.PHONY: check-parity-cpu
+check-parity-cpu:
+	$(RUN_ENV) && python3 -B tools/check_parity_cpu.py
 
 .PHONY: check-service-agentic
 check-service-agentic:
@@ -338,6 +346,41 @@ $(BUILD)/check_qsa: $(OBJDIR)/check_qsa.tool.o $(filter-out $(OBJDIR)/layers.o,$
 
 check-qsa: $(BUILD)/check_qsa
 	$(RUN_ENV) && "$(BUILD)/check_qsa"
+
+# CPU-only boundary replay; private probes never enter a serving object.
+ifeq ($(GPU_BACKEND)-$(NPU_BACKEND),none-none)
+# No-provider candidate only; all paths default to off.
+$(OBJDIR)/layers.o $(OBJDIR)/check_qsa.tool.o $(OBJDIR)/check_qsa_boundary.tool.o: CPPFLAGS += -DQWEN4_CPU_QSA_ALIGN_64
+$(BUILD)/check_qsa_boundary: $(OBJDIR)/check_qsa_boundary.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-qsa-boundary
+check-qsa-boundary: $(BUILD)/check_qsa_boundary
+	$(RUN_ENV) && "$<"
+check-offline: check-qsa-boundary
+
+# Explicit diagnostic only. Never link wrappers into engine_main/server or
+# compile across the linker boundary with LTO. No model in the test target.
+ifeq ($(CPU_ISA)-$(LTO)-$(PGO),x86_64-0-off)
+$(OBJDIR)/qsa_replay.tool.o $(OBJDIR)/check_qsa_replay.tool.o: CPPFLAGS += -DQWEN4_CPU_QSA_ALIGN_64
+# Fixed four-leg parity CLI: one private mixer, no hooks in shared objects.
+$(OBJDIR)/parity_align.tool.o $(OBJDIR)/check_parity_align.tool.o: CPPFLAGS += -DQWEN4_CPU_QSA_ALIGN_64
+$(BUILD)/parity_align $(BUILD)/check_parity_align: $(BUILD)/%: $(OBJDIR)/%.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: parity-align-cli check-parity-align
+parity-align-cli: $(BUILD)/parity_align
+check-parity-align: $(BUILD)/check_parity_align
+	$(RUN_ENV) && "$<"
+
+QSA_WRAP := -Wl,--wrap=forward_pass_run_prefill_greedy_multi_ex \
+            -Wl,--wrap=forward_pass_run_greedy_ex -Wl,--wrap=forward_pass_run_tree2_greedy
+$(BUILD)/qsa_replay $(BUILD)/check_qsa_replay: $(BUILD)/%: $(OBJDIR)/%.tool.o $(filter-out $(OBJDIR)/layers.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) $(QSA_WRAP) -o $@ $^ $(LDLIBS)
+.PHONY: qsa-replay-cli check-qsa-replay
+qsa-replay-cli: $(BUILD)/qsa_replay
+check-qsa-replay: $(BUILD)/check_qsa_replay
+	$(RUN_ENV) && "$<"
+endif
+endif
 
 $(BUILD)/check_prefix: $(OBJDIR)/check_prefix.tool.o $(filter-out $(OBJDIR)/speculative.o,$(CORE_OBJS)) | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
