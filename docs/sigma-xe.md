@@ -180,15 +180,15 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 
 ## Sanity and anti-loop evaluation (`eval/`)
 
-[`eval/`](../eval/README.md) provides a containerized `lm_eval[api]` (`local-chat-completions`) client harness (`24` deterministic tests across 4 categories, `<= 30` budget) that audits both `reasoning_content` and `content` for repetition loops, max-token truncations, and exact answer accuracy against the running `qwen4-cix-sigma-lan.service` (`--xe --no-npu --compact-hc --reasoning-effort low`, RCO8 + `IQ3_XXS` PLE + MTP2/Tree2/N-Gram, `temperature=0, seed=421, cache_prompt=false`):
+[`eval/`](../eval/README.md) provides a containerized `lm_eval[api]` (`local-chat-completions`) client harness (`40` deterministic tests across 4 categories, `10` per category) that audits both `reasoning_content` and `content` for repetition loops, max-token truncations, and exact answer accuracy against the running `qwen4-cix-sigma-lan.service` (`--xe --no-npu --compact-hc --reasoning-effort low`, RCO8 + `IQ3_XXS` PLE + MTP2/Tree2/N-Gram, `temperature=0, seed=421, cache_prompt=false`):
 
 | Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | MTP Accepted |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `swe_bugfix` | 6 | `6/6` (`100%`) | `6/6` | 925 | 3,650 | `81.72` / `79.69` | `19.95` / `20.00` | `1,899 / 2,647` (`71.7%`) |
-| `math_logic` | 6 | `6/6` (`100%`) | `6/6` | 552 | 1,924 | `74.00` / `73.14` | `20.86` / `20.83` | `1,105 / 1,578` (`70.0%`) |
-| `instruction_format` | 6 | `6/6` (`100%`) | `6/6` | 580 | 1,935 | `72.07` / `73.54` | `20.56` / `20.48` | `1,082 / 1,530` (`70.7%`) |
-| `anti_loop` | 6 | `6/6` (`100%`) | `6/6` | 657 | 2,290 | `77.26` / `75.54` | `20.00` / `19.89` | `1,334 / 2,123` (`62.8%`) |
-| **Total / Overall** | **24** | **`24/24` (`100.0%`)** | **`24/24` (`0` loops)** | **2,714** | **9,799** | **`76.82` / `74.93`** | **`20.25` / `20.24`** | **`5,420 / 7,878` (`68.8%`)** |
+| `swe_bugfix` | 10 | `9/10` (`90%`) | `10/10` | 2,407 | 8,894 | `98.33` / `89.31` | `19.76` / `19.83` | `4,907 / 7,351` (`66.8%`) |
+| `math_logic` | 10 | `8/10` (`80%`) | `10/10` | 1,065 | 5,687 | `76.17` / `75.03` | `20.53` / `20.67` | `3,325 / 5,081` (`65.4%`) |
+| `instruction_format` | 10 | `10/10` (`100%`) | `10/10` | 1,389 | 3,847 | `82.17` / `74.73` | `20.42` / `20.28` | `2,200 / 3,256` (`67.6%`) |
+| `anti_loop` | 10 | `9/10` (`90%`) | `10/10` | 1,276 | 6,239 | `78.05` / `76.59` | `20.05` / `20.14` | `3,563 / 5,490` (`64.9%`) |
+| **Total / Overall** | **40** | **`36/40` (`90.0%`)** | **`40/40` (`0` loops)** | **6,137** | **24,667** | **`85.58` / `76.67`** | **`20.11` / `20.15`** | **`13,995 / 21,178` (`66.1%`)** |
 
 On longer `512–2,048`-token uncached prompts (`runs/perf-bench-20261230/final-warm-cooled.json`), cooperative Iris Xe + 12-core AVX-VNNI prefill reaches **`122.38 tok/s`** at `512` tokens (`124.56` peak), **`129.58 tok/s`** at `1,024` tokens (`130.59` peak), and **`126.59 tok/s`** at `2,048` tokens (`126.79` peak), with **`19.96–22.06 tok/s`** speculative decode.
 

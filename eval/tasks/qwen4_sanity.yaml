@@ -11,7 +11,7 @@ generation_kwargs:
   until: []
   do_sample: false
   temperature: 0.0
-  max_gen_toks: 1536
+  max_gen_toks: 2048
 filter_list:
   - name: final_answer
     filter:
