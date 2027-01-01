@@ -178,6 +178,20 @@ Two fresh processes per setting, in CPU / `--xe` / `--xe` / CPU order. Both used
 
 All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zero dispatch attempts, zero successes and 2,722 eligible calls falling back because the backend was unavailable. Neither row measures GPU performance. Evidence is under the workspace's `tmp/qwen4-zhouyi-engine/runs/cix-xe-live-1c7352350cc2/` and `cix-xe-final-1c7352350cc2/`. See [the tracker](../plan.md) for remaining gates.
 
+## Sanity and anti-loop evaluation (`eval/`)
+
+[`eval/`](../eval/README.md) provides a containerized `lm_eval[api]` (`local-chat-completions`) client harness (`24` deterministic tests across 4 categories, `<= 30` budget) that audits both `reasoning_content` and `content` for repetition loops, max-token truncations, and exact answer accuracy against the running `qwen4-cix-sigma-lan.service` (`--xe --no-npu --compact-hc --reasoning-effort low`, RCO8 + `IQ3_XXS` PLE + MTP2/Tree2/N-Gram, `temperature=0, seed=421, cache_prompt=false`):
+
+| Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | MTP Accepted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `swe_bugfix` | 6 | `6/6` (`100%`) | `6/6` | 925 | 3,650 | `81.72` / `79.69` | `19.95` / `20.00` | `1,899 / 2,647` (`71.7%`) |
+| `math_logic` | 6 | `6/6` (`100%`) | `6/6` | 552 | 1,924 | `74.00` / `73.14` | `20.86` / `20.83` | `1,105 / 1,578` (`70.0%`) |
+| `instruction_format` | 6 | `6/6` (`100%`) | `6/6` | 580 | 1,935 | `72.07` / `73.54` | `20.56` / `20.48` | `1,082 / 1,530` (`70.7%`) |
+| `anti_loop` | 6 | `6/6` (`100%`) | `6/6` | 657 | 2,290 | `77.26` / `75.54` | `20.00` / `19.89` | `1,334 / 2,123` (`62.8%`) |
+| **Total / Overall** | **24** | **`24/24` (`100.0%`)** | **`24/24` (`0` loops)** | **2,714** | **9,799** | **`76.82` / `74.93`** | **`20.25` / `20.24`** | **`5,420 / 7,878` (`68.8%`)** |
+
+On longer `512–2,048`-token uncached prompts (`runs/perf-bench-20261230/final-warm-cooled.json`), cooperative Iris Xe + 12-core AVX-VNNI prefill reaches **`122.38 tok/s`** at `512` tokens (`124.56` peak), **`129.58 tok/s`** at `1,024` tokens (`130.59` peak), and **`126.59 tok/s`** at `2,048` tokens (`126.79` peak), with **`19.96–22.06 tok/s`** speculative decode.
+
 ## Command-line options and environment variables
 
 ### `engine_server` and `engine_main` flags

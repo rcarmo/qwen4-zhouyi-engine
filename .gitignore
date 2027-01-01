@@ -6,3 +6,5 @@ perf.data.old
 build/
 *.o
 *.d
+eval/outputs/lm_eval/
+eval/outputs/responses.jsonl

@@ -1,0 +1,31 @@
+{
+  "timestamp_utc": "20270101T173029Z",
+  "model": "qwen4-xe-mtp",
+  "upstream_base_url": "http://127.0.0.1:9932/v1",
+  "task": "qwen4_sanity",
+  "num_tests": 24,
+  "wall_seconds": 525.233,
+  "exact_match": 1.0,
+  "exact_match_count": 24,
+  "sane_count": 24,
+  "loop_or_sanity_failures": 0,
+  "all_sane_no_loops": true,
+  "throughput": {
+    "prefill_tps_median": 74.926,
+    "prefill_tps_aggregate": 76.816,
+    "decode_tps_median": 20.238,
+    "decode_tps_aggregate": 20.254,
+    "total_prompt_tokens": 2714,
+    "total_predicted_tokens": 9799,
+    "mtp_drafts_offered": 7878,
+    "mtp_drafts_accepted": 5420
+  },
+  "lm_eval_metrics": {
+    "name": "qwen4_sanity",
+    "alias": "qwen4_sanity",
+    "sample_len": 24,
+    "exact_match,final_answer": 1.0,
+    "exact_match_stderr,final_answer": 0.0
+  },
+  "failed_sanity_indices": []
+}
