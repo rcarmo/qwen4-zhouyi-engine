@@ -889,7 +889,8 @@ char *qwen4_agent_exec_write(const qwen4_agent_sandbox *sb, const qwen4_agent_ca
                       "Successfully wrote %zu bytes (%zu line%s) to %s. "
                       "[File saved; do not re-write or re-answer if you already replied to the user above.]",
                       clen, lines, lines == 1 ? "" : "s", display);
-    return json_plain_text_n(summary, sn > 0 ? (size_t) sn : 0u);
+    size_t slen = sn <= 0 ? 0u : ((size_t) sn >= sizeof(summary) ? sizeof(summary) - 1u : (size_t) sn);
+    return json_plain_text_n(summary, slen);
 }
 
 /* ============================================================================
@@ -1381,8 +1382,12 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
     }
 
     if (pid == 0) {
-        /* Child: isolate process group, redirect stdio, enforce Landlock write sandbox, exec bash */
+        /* Child: isolate process group, reset inherited signal dispositions, redirect stdio,
+         * enforce Landlock write sandbox, exec bash */
         (void) setpgid(0, 0);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
         close(pipefd[0]);
 
         int devnull = open("/dev/null", O_RDONLY);
@@ -1501,6 +1506,9 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
         (void) kill(-pid, SIGKILL);
         (void) kill(pid, SIGKILL);
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    } else {
+        /* Reap any backgrounded grandchildren remaining in the isolated process group. */
+        (void) kill(-pid, SIGKILL);
     }
 
     if (truncated) {
@@ -1512,8 +1520,9 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
         char tbuf[96];
         int tn = snprintf(tbuf, sizeof(tbuf), "\n\nCommand timed out after %ds", timeout_s);
         if (tn > 0) {
-            sb_append_n(&out, tbuf, (size_t) tn);
-            if (stream_cb && !aborted) (void) stream_cb(tbuf, (size_t) tn, cb_user);
+            size_t tlen = (size_t) tn >= sizeof(tbuf) ? sizeof(tbuf) - 1u : (size_t) tn;
+            sb_append_n(&out, tbuf, tlen);
+            if (stream_cb && !aborted) (void) stream_cb(tbuf, tlen, cb_user);
         }
     } else if (!aborted) {
         int code = WIFEXITED(status) ? WEXITSTATUS(status)
@@ -1522,8 +1531,9 @@ char *qwen4_agent_exec_bash(const qwen4_agent_sandbox *sb, const qwen4_agent_cal
             char ebuf[96];
             int en = snprintf(ebuf, sizeof(ebuf), "\n\nCommand exited with code %d", code);
             if (en > 0) {
-                sb_append_n(&out, ebuf, (size_t) en);
-                if (stream_cb) (void) stream_cb(ebuf, (size_t) en, cb_user);
+                size_t elen = (size_t) en >= sizeof(ebuf) ? sizeof(ebuf) - 1u : (size_t) en;
+                sb_append_n(&out, ebuf, elen);
+                if (stream_cb) (void) stream_cb(ebuf, elen, cb_user);
             }
         }
     }

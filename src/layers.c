@@ -4852,3 +4852,135 @@ void expert_cache_cleanup(expert_cache_t *cache) {
     free(cache->ptr_vals);
     memset(cache, 0, sizeof(*cache));
 }
+
+/* Opt-in owned dequant cost-aware admission policy (#4); separate from raw pointers. */
+struct expert_cost_history {
+    const uint8_t *source;
+    size_t source_size;
+    uint32_t tensor_type;
+    uint32_t uses;
+};
+
+static uint64_t expert_cost_now(void *ctx) {
+    struct timespec ts;
+    (void) ctx;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 ||
+        (uint64_t) ts.tv_sec > (UINT64_MAX - (uint64_t) ts.tv_nsec) / 1000000000ull)
+        return 0;
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+int expert_cost_init(expert_cost_policy *p, expert_cache_t *cache,
+                     uint64_t min_materialize_ns, uint32_t min_uses,
+                     expert_cost_clock_fn clock, void *clock_ctx) {
+    if (!p || !cache || !cache->slot_index || cache->num_cached || min_uses < 2) return -1;
+    memset(p, 0, sizeof(*p));
+    p->history = calloc(QWEN4_EXPERT_KEY_SPACE, sizeof(*p->history));
+    if (!p->history) return -1;
+    p->cache = cache;
+    p->min_materialize_ns = min_materialize_ns;
+    p->min_uses = min_uses;
+    p->clock = clock ? clock : expert_cost_now;
+    p->clock_ctx = clock_ctx;
+    return 0;
+}
+
+int expert_cost_acquire(expert_cost_policy *p, int block_idx, int expert_id,
+                        int component, const uint8_t *source, size_t source_size,
+                        uint32_t tensor_type, int scan, expert_cost_result *result) {
+    size_t blocks = 0, elems = 0;
+    if (!p || !p->cache || !p->history || !result || result->data || !source ||
+        (scan != 0 && scan != 1) ||
+        validate_expert_request(block_idx, expert_id, component, source_size,
+                                tensor_type, &blocks, &elems)) return -1;
+    expert_cache_t *cache = p->cache;
+    int key = expert_cache_key(block_idx, expert_id, component);
+    expert_cost_history *h = &p->history[key];
+    if (h->uses && (h->source != source || h->source_size != source_size ||
+                    h->tensor_type != tensor_type)) return -1;
+    int32_t idx = cache->slot_index[key];
+    if (idx >= 0) {
+        cached_expert_t *e = &cache->entries[idx];
+        if (e->borrowed || e->tensor_type != tensor_type || e->num_elements != elems) return -1;
+        if (!scan) {
+            const float *ptr = expert_cache_acquire(cache, block_idx, expert_id, component,
+                                                    source, source_size, tensor_type);
+            if (!ptr) return -1;
+            result->data = ptr; result->cached = 1; p->hits++;
+            return 0;
+        }
+    }
+    size_t bytes = elems * sizeof(float);
+    uint64_t start = p->clock(p->clock_ctx);
+    float *buf = malloc(bytes);
+    if (!buf) return -1;
+    if (ggml_dequant_row_f32(tensor_type, source, buf, elems) != 0) {
+        free(buf); return -1;
+    }
+    uint64_t end = p->clock(p->clock_ctx);
+    int valid_time = start != 0 && end >= start;
+    uint64_t cost = valid_time ? end - start : 0;
+    p->materializations++;
+    p->materialize_ns = UINT64_MAX - p->materialize_ns < cost ? UINT64_MAX : p->materialize_ns + cost;
+    cache->materializations++;
+    cache->materialized_bytes += bytes;
+    if (cache->measure_materialize && valid_time) {
+        cache->timed_materializations++;
+        cache->materialize_ms += (double) cost * 1e-6;
+    }
+    if (!scan) {
+        if (!h->uses) { h->source = source; h->source_size = source_size; h->tensor_type = tensor_type; }
+        if (h->uses < UINT32_MAX) h->uses++;
+    }
+    /* Preflight capacity before evicting: a fully pinned cache returns a
+     * transient and never partially evicts resident entries on failure. */
+    int admit = !scan && valid_time && cost >= p->min_materialize_ns &&
+                h->uses >= p->min_uses && bytes <= cache->max_bytes;
+    if (admit) {
+        size_t freeable = 0, slots = 0;
+        for (size_t i = 0; i < cache->num_cached; i++) {
+            cached_expert_t *e = &cache->entries[i];
+            if (!e->pin_count) { freeable += e->data_bytes; slots++; }
+        }
+        if ((cache->num_cached >= cache->max_entries && slots == 0) ||
+            bytes > cache->max_bytes - (cache->used_bytes - freeable)) admit = 0;
+    }
+    if (admit) {
+        while (cache->num_cached >= cache->max_entries ||
+               bytes > cache->max_bytes - cache->used_bytes) {
+            if (!expert_cache_evict_lru(cache)) { free(buf); return -1; }
+        }
+        idx = (int32_t) cache->num_cached;
+        cached_expert_t *e = &cache->entries[idx];
+        memset(e, 0, sizeof(*e));
+        e->block_idx = block_idx; e->expert_id = expert_id; e->component = component;
+        e->tensor_type = tensor_type; e->last_access = ++cache->access_counter;
+        e->access_count = 1; e->pin_count = 1; e->data_ptr = buf;
+        e->data_bytes = bytes; e->num_elements = elems;
+        e->lru_prev = e->lru_next = -1;
+        cache->slot_index[key] = idx;
+        ptr_map_put(cache, buf, idx);
+        cache->num_cached++; cache->used_bytes += bytes;
+        lru_push_tail(cache, idx);
+        result->cached = 1; p->admissions++;
+    } else {
+        result->cached = 0; p->transients++;
+    }
+    result->data = buf;
+    return 0;
+}
+
+int expert_cost_release(expert_cost_policy *p, expert_cost_result *result) {
+    if (!p || !p->cache || !result || !result->data) return -1;
+    if (result->cached) {
+        if (expert_cache_release(p->cache, result->data)) return -1;
+    } else free((void *) result->data);
+    result->data = NULL; result->cached = 0;
+    return 0;
+}
+
+void expert_cost_cleanup(expert_cost_policy *p) {
+    if (!p) return;
+    free(p->history);
+    memset(p, 0, sizeof(*p));
+}

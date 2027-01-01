@@ -58,13 +58,13 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
             if (!*p) break;
             char *end = NULL;
             long a = strtol(p, &end, 10);
-            if (end == p || a < 0) break;
+            if (end == p || a < 0 || a >= QWEN4_MAX_DETECTED_CPUS) break;
             long b = a;
             if (*end == '-') {
                 char *end2 = NULL;
                 long v2 = strtol(end + 1, &end2, 10);
                 if (end2 != end + 1 && v2 >= a) {
-                    b = v2;
+                    b = v2 < QWEN4_MAX_DETECTED_CPUS ? v2 : (QWEN4_MAX_DETECTED_CPUS - 1);
                     end = end2;
                 }
             }
@@ -105,7 +105,8 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
                 if (fgets(sbuf, sizeof(sbuf), sf)) {
                     char *send = NULL;
                     long primary = strtol(sbuf, &send, 10);
-                    if (send != sbuf && primary >= 0 && primary != c && CPU_ISSET((int) primary, &allowed)) {
+                    if (send != sbuf && primary >= 0 && primary < CPU_SETSIZE &&
+                        primary != c && CPU_ISSET((int) primary, &allowed)) {
                         sibling_dup = 1;
                     }
                 }
@@ -179,6 +180,15 @@ static inline int qwen4_detect_perf_cpus(int *out_cpus, int max_cpus, int *out_t
 
 static inline int qwen4_pin_perf_cpus(void) {
 #ifdef __linux__
+    /* Preserve libgomp's 1-to-1 singleton worker binding when GOMP_CPU_AFFINITY is active. */
+    const char *gomp_aff = getenv("GOMP_CPU_AFFINITY");
+    if (gomp_aff && gomp_aff[0]) {
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_COUNT(&cur) == 1) {
+            return 0;
+        }
+    }
     int cpus[QWEN4_MAX_DETECTED_CPUS];
     int n = qwen4_detect_perf_cpus(cpus, QWEN4_MAX_DETECTED_CPUS, NULL);
     if (n <= 0) return 0;
@@ -190,6 +200,69 @@ static inline int qwen4_pin_perf_cpus(void) {
     return sched_setaffinity(0, sizeof(set), &set);
 #else
     return 0;
+#endif
+}
+
+/* Widen non-compute HTTP/accept threads off libgomp's singleton CPU 0 slot AFTER
+ * the dedicated inference worker thread has initialized its 1-to-1 OpenMP team. */
+static inline void qwen4_widen_io_thread_cpus(void) {
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int count = 0;
+    const char *custom = getenv("QWEN4_CPUSET");
+    const char *spec = (custom && custom[0]) ? custom : getenv("GOMP_CPU_AFFINITY");
+    if (spec && spec[0]) {
+        const char *p = spec;
+        while (*p) {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            char *end = NULL;
+            long a = strtol(p, &end, 10);
+            if (end == p || a < 0 || a >= CPU_SETSIZE) break;
+            long b = a;
+            if (*end == '-') {
+                char *end2 = NULL;
+                long v2 = strtol(end + 1, &end2, 10);
+                if (end2 != end + 1 && v2 >= a) {
+                    b = v2 < CPU_SETSIZE ? v2 : (CPU_SETSIZE - 1);
+                    end = end2;
+                }
+            }
+            for (long c = a; c <= b; c++) {
+                CPU_SET((int) c, &set);
+                count++;
+                if (!custom || !custom[0]) {
+                    char sib_path[128], sbuf[64];
+                    snprintf(sib_path, sizeof(sib_path), "/sys/devices/system/cpu/cpu%ld/topology/thread_siblings_list", c);
+                    FILE *sf = fopen(sib_path, "r");
+                    if (sf) {
+                        if (fgets(sbuf, sizeof(sbuf), sf)) {
+                            const char *sp = sbuf;
+                            while (*sp) {
+                                while (*sp == ',' || *sp == ' ' || *sp == '\t' || *sp == '\n') sp++;
+                                if (!*sp) break;
+                                char *se = NULL;
+                                long sa = strtol(sp, &se, 10);
+                                if (se == sp || sa < 0 || sa >= CPU_SETSIZE) break;
+                                long sb = sa;
+                                if (*se == '-') {
+                                    char *se2 = NULL;
+                                    long sv2 = strtol(se + 1, &se2, 10);
+                                    if (se2 != se + 1 && sv2 >= sa && sv2 < CPU_SETSIZE) { sb = sv2; se = se2; }
+                                }
+                                for (long sc = sa; sc <= sb; sc++) CPU_SET((int) sc, &set);
+                                sp = se;
+                            }
+                        }
+                        fclose(sf);
+                    }
+                }
+            }
+            p = end;
+        }
+    }
+    if (count > 0) (void) sched_setaffinity(0, sizeof(set), &set);
 #endif
 }
 
@@ -233,7 +306,7 @@ static inline void qwen4_setup_omp_topology(char **argv, const char *default_spi
          !getenv("GOMP_SPINCOUNT"))) {
         char exe_path[4096];
         ssize_t elen = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1u);
-        if (elen > 0) {
+        if (elen > 0 && (size_t) elen < sizeof(exe_path) - 1u) {
             exe_path[elen] = '\0';
             setenv("_QWEN4_GOMP_INIT", "1", 1);
             if (!getenv("OMP_NUM_THREADS")) setenv("OMP_NUM_THREADS", nth_buf, 0);

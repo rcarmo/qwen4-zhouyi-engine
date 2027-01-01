@@ -185,8 +185,10 @@ int tokenizer_init(qwen_tokenizer *tok, const gguf_model_set *set) {
     }
 
     uint32_t eos = 0, pad = 0;
-    tok->eos_id = gguf_set_get_u32(set, "tokenizer.ggml.eos_token_id", &eos) == 0 ? (int) eos : -1;
-    tok->pad_id = gguf_set_get_u32(set, "tokenizer.ggml.padding_token_id", &pad) == 0 ? (int) pad : -1;
+    tok->eos_id = (gguf_set_get_u32(set, "tokenizer.ggml.eos_token_id", &eos) == 0 &&
+                   (size_t) eos < tok->count) ? (int) eos : -1;
+    tok->pad_id = (gguf_set_get_u32(set, "tokenizer.ggml.padding_token_id", &pad) == 0 &&
+                   (size_t) pad < tok->count) ? (int) pad : -1;
 
     uint32_t merges_type = 0;
     uint64_t n_merges = 0;
@@ -315,7 +317,9 @@ static size_t next_piece(const uint8_t *p, size_t n, size_t at) {
 }
 
 static int bpe_piece(const qwen_tokenizer *tok, const uint8_t *raw, size_t n, int *ids, size_t cap) {
-    int *tmp = malloc((n + 1) * sizeof(int));
+    if (n > SIZE_MAX / sizeof(int) - 1u) return -1;
+    int stack_tmp[256];
+    int *tmp = (n < sizeof(stack_tmp) / sizeof(stack_tmp[0])) ? stack_tmp : malloc((n + 1u) * sizeof(int));
     if (!tmp) return -1;
     size_t count = 0;
     for (size_t i = 0; i < n; i++) {
@@ -323,7 +327,7 @@ static int bpe_piece(const qwen_tokenizer *tok, const uint8_t *raw, size_t n, in
         int cp = tok->byte_to_cp[raw[i]];
         int el = cp_encode((uint32_t) cp, enc);
         int id = tokenizer_lookup(tok, enc, (size_t) el);
-        if (id < 0) { free(tmp); return -1; }
+        if (id < 0) { if (tmp != stack_tmp) free(tmp); return -1; }
         tmp[count++] = id;
     }
     for (;;) {
@@ -344,9 +348,9 @@ static int bpe_piece(const qwen_tokenizer *tok, const uint8_t *raw, size_t n, in
         }
         count = w;
     }
-    if (count > cap) { free(tmp); return -1; }
+    if (count > cap) { if (tmp != stack_tmp) free(tmp); return -1; }
     memcpy(ids, tmp, count * sizeof(int));
-    free(tmp);
+    if (tmp != stack_tmp) free(tmp);
     return (int) count;
 }
 

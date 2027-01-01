@@ -104,11 +104,9 @@ static int g_listen_fd = -1;
 static void handle_sig(int sig) {
     (void) sig;
     g_stop_server = 1;
-    if (g_listen_fd >= 0) {
-        int fd = g_listen_fd;
-        g_listen_fd = -1;
+    int fd = __atomic_load_n(&g_listen_fd, __ATOMIC_RELAXED);
+    if (fd >= 0) {
         (void) shutdown(fd, SHUT_RDWR);
-        close(fd);
     }
 }
 
@@ -4379,9 +4377,58 @@ static int stream_matches(const server_ctx *srv, const char *path, const char *q
            !strcmp(path + 11, srv->active_req_id);
 }
 
+/* Strict RFC 7230 body-framing check:
+ *   0: ok (*out_len set; 0 when no Content-Length header present)
+ *  -400: malformed or conflicting duplicate Content-Length
+ *  -413: exceeds MAX_HTTP_BODY_BYTES
+ *  -501: unsupported Transfer-Encoding */
+static int parse_http_body_framing(const char *headers, size_t hlen, size_t *out_len) {
+    *out_len = 0;
+    int have_cl = 0;
+    size_t parsed_cl = 0;
+    const char *p = headers;
+    const char *end = headers + hlen;
+    while (p < end) {
+        const char *eol = memmem(p, (size_t) (end - p), "\r\n", 2);
+        if (!eol) break;
+        if ((size_t) (eol - p) >= 18u && p[17] == ':' &&
+            strncasecmp(p, "Transfer-Encoding", 17) == 0) {
+            return -501;
+        }
+        if ((size_t) (eol - p) >= 15u && p[14] == ':' &&
+            strncasecmp(p, "Content-Length", 14) == 0) {
+            const char *v = p + 15u;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            if (v >= eol || *v < '0' || *v > '9') return -400;
+            uint64_t acc = 0;
+            while (v < eol && *v >= '0' && *v <= '9') {
+                uint64_t d = (uint64_t) (*v - '0');
+                if (acc > (UINT64_MAX - d) / 10u) return -413;
+                acc = acc * 10u + d;
+                v++;
+            }
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            if (v != eol) return -400;
+            if (acc > MAX_HTTP_BODY_BYTES) return -413;
+            if (have_cl && (size_t) acc != parsed_cl) return -400;
+            parsed_cl = (size_t) acc;
+            have_cl = 1;
+        }
+        p = eol + 2;
+    }
+    *out_len = parsed_cl;
+    return 0;
+}
+
+static void set_socket_recv_timeout_sec(int fd, int sec) {
+    struct timeval tv = { .tv_sec = sec, .tv_usec = 0 };
+    (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
 static void handle_client(server_ctx *srv, int client_fd) {
     int one = 1;
     (void) setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    set_socket_recv_timeout_sec(client_fd, 30);
 
     char *hdr_buf = malloc(MAX_HTTP_HEADER_BYTES + 1u);
     if (!hdr_buf) return;
@@ -4475,16 +4522,24 @@ static void handle_client(server_ctx *srv, int client_fd) {
     }
 
     size_t content_len = 0;
-    const char *cl_hdr = find_header_ci(hdr_buf, hdr_len, "Content-Length");
-    if (cl_hdr) {
-        unsigned long long v = strtoull(cl_hdr, NULL, 10);
-        if (v > MAX_HTTP_BODY_BYTES) {
-            send_openai_error(client_fd, 413, "Payload Too Large", "invalid_request_error",
-                              "HTTP body exceeds 64 MiB limit");
-            free(hdr_buf);
-            return;
-        }
-        content_len = (size_t) v;
+    int framing_rc = parse_http_body_framing(hdr_buf, hdr_len, &content_len);
+    if (framing_rc == -501) {
+        send_openai_error(client_fd, 501, "Not Implemented", "invalid_request_error",
+                          "Transfer-Encoding is not supported; provide Content-Length");
+        free(hdr_buf);
+        return;
+    }
+    if (framing_rc == -413) {
+        send_openai_error(client_fd, 413, "Payload Too Large", "invalid_request_error",
+                          "HTTP body exceeds 64 MiB limit");
+        free(hdr_buf);
+        return;
+    }
+    if (framing_rc != 0) {
+        send_openai_error(client_fd, 400, "Bad Request", "invalid_request_error",
+                          "Malformed or conflicting Content-Length header");
+        free(hdr_buf);
+        return;
     }
 
     char *body = NULL;
@@ -4506,6 +4561,8 @@ static void handle_client(server_ctx *srv, int client_fd) {
         }
         body[content_len] = '\0';
     }
+    /* Request headers and body are complete; clear recv timeout so long prefill/SSE streams never expire. */
+    set_socket_recv_timeout_sec(client_fd, 0);
     char origin_hdr[256], host_hdr[256], cwd_hdr[PATH_MAX], resp_type_hdr[64], runtime_hdr[128];
     copy_header_value(hdr_buf, hdr_len, "Origin", origin_hdr, sizeof(origin_hdr));
     copy_header_value(hdr_buf, hdr_len, "Host", host_hdr, sizeof(host_hdr));
@@ -5283,7 +5340,23 @@ static int run_tool_xml_self_tests(void) {
         !conflicting_probe(&cached, bg, append, 3, 43) ||
         conflicting_probe(&cached, bg, append, 3, 42)) return 1;
     jval_free(bg);
-    puts("PASS: reply identity and background prefix protection");
+    {
+        size_t cl = 99;
+        const char *h_ok  = "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 42 \r\n\r\n";
+        const char *h_dup = "POST /x HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n";
+        const char *h_neg = "POST /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n";
+        const char *h_gar = "POST /x HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n";
+        const char *h_te  = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        if (parse_http_body_framing(h_ok, strlen(h_ok), &cl) != 0 || cl != 42 ||
+            parse_http_body_framing(h_dup, strlen(h_dup), &cl) != -400 ||
+            parse_http_body_framing(h_neg, strlen(h_neg), &cl) != -400 ||
+            parse_http_body_framing(h_gar, strlen(h_gar), &cl) != -400 ||
+            parse_http_body_framing(h_te, strlen(h_te), &cl) != -501) {
+            fprintf(stderr, "[self-test] FAIL HTTP body framing validation\n");
+            return 1;
+        }
+    }
+    puts("PASS: reply identity, HTTP framing, and background prefix protection");
     return 0;
 }
 
@@ -5621,6 +5694,9 @@ int main(int argc, char **argv) {
         free(srv);
         return 1;
     }
+    /* `srv->exec_thread` has initialized its 1-to-1 OpenMP worker team; widen the
+     * HTTP accept/client threads off singleton CPU 0 so I/O never stalls tid 0. */
+    qwen4_widen_io_thread_cpus();
 
     if (use_npu) {
         srv->engine.npu_prefill = npu_start(&srv->device);
@@ -5761,7 +5837,13 @@ int main(int argc, char **argv) {
     }
 
     publish_stats(srv);
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int lfd = -1;
+#ifdef SOCK_CLOEXEC
+    lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd >= 0) (void) fcntl(lfd, F_SETFD, FD_CLOEXEC);
+#endif
     if (lfd < 0) {
         perror("socket");
         goto shutdown;
@@ -5778,20 +5860,23 @@ int main(int argc, char **argv) {
     } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
         fprintf(stderr, "engine_server: invalid IPv4 host '%s'\n", host);
         close(lfd);
+        lfd = -1;
         goto shutdown;
     }
 
     if (bind(lfd, (struct sockaddr *) &addr, sizeof(addr)) != 0) {
         fprintf(stderr, "engine_server: bind(%s:%d) failed: %s\n", host, port, strerror(errno));
         close(lfd);
+        lfd = -1;
         goto shutdown;
     }
     if (listen(lfd, 128) != 0) {
         perror("listen");
         close(lfd);
+        lfd = -1;
         goto shutdown;
     }
-    g_listen_fd = lfd;
+    __atomic_store_n(&g_listen_fd, lfd, __ATOMIC_RELEASE);
 
     fprintf(stderr,
             "[engine_server] Web UI + OpenAI API ready on http://%s:%d/ (webui=%s, model=%s, "
@@ -5809,7 +5894,12 @@ int main(int argc, char **argv) {
     while (!g_stop_server) {
         struct sockaddr_in peer;
         socklen_t peer_len = sizeof(peer);
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        int cfd = accept4(lfd, (struct sockaddr *) &peer, &peer_len, SOCK_CLOEXEC);
+#else
         int cfd = accept(lfd, (struct sockaddr *) &peer, &peer_len);
+        if (cfd >= 0) (void) fcntl(cfd, F_SETFD, FD_CLOEXEC);
+#endif
         if (cfd < 0) {
             if (errno == EINTR && !g_stop_server) continue;
             break;
@@ -5830,7 +5920,8 @@ int main(int argc, char **argv) {
     pthread_attr_destroy(&tattr);
 
 shutdown:
-    if (g_listen_fd >= 0) { close(g_listen_fd); g_listen_fd = -1; }
+    __atomic_store_n(&g_listen_fd, -1, __ATOMIC_RELEASE);
+    if (lfd >= 0) { close(lfd); lfd = -1; }
     while (__atomic_load_n(&srv->active_workers, __ATOMIC_SEQ_CST) > 0) {
         struct timespec ts = {0, 10000000L}; /* 10 ms */
         nanosleep(&ts, NULL);
