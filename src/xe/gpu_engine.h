@@ -385,12 +385,24 @@ static inline int gpu_try_moe(forward_pass_ctx *ctx, const qwen4_block_ctx *blk,
     return 1;
 }
 
+static inline long xe_head_min_rows(void) {
+    const char *value = getenv("QWEN4_XE_HEAD_MIN_ROWS");
+    return value && *value ? strtol(value, NULL, 10) : 32;
+}
+
+static inline int gpu_allows_stable_verify(void) {
+    if (!qwen4_xe_is_enabled()) return 1;
+    /* Stable verification mirrors CPU width-one decode. Keep the existing
+     * path if the operator explicitly enables either Xe decode dispatch. */
+    const char *decode = getenv("QWEN4_XE_Q8_DECODE");
+    return !(decode && !strcmp(decode, "1")) && xe_head_min_rows() != 1;
+}
+
 static inline int gpu_head(forward_pass_ctx *ctx, const float *last_norm, size_t logit_rows, float *output_logits,
                            int *out_argmax_ids) {
     int head_done = 0;
     if (qwen4_xe_is_enabled() && !ctx->npu_prefill && ctx->output_type == GGML_T_Q8_0 && ctx->vocab_size > 62080) {
-        const char *ehm = getenv("QWEN4_XE_HEAD_MIN_ROWS");
-        long h_min = (ehm && *ehm) ? strtol(ehm, NULL, 10) : 32;
+        long h_min = xe_head_min_rows();
         const size_t xe_n = 62080u; /* 25% of 248,320 (<= 65,535 uint16 shader limit, 64-aligned) */
         if (h_min > 0 && logit_rows >= (size_t)h_min) {
             if (!output_logits && out_argmax_ids) {

@@ -142,7 +142,7 @@ static inline void cpu_shared_init(cpu_shared_ws *ws, const float *ffn_in, size_
 }
 
 static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid,
-                                      int nth) {
+                                      int nth, int stable) {
     {
         const uint8_t *wg = (const uint8_t *)blk->shared_expert.gate_weight;
         const uint8_t *wu = (const uint8_t *)blk->shared_expert.up_weight;
@@ -159,7 +159,14 @@ static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *
                 ws->sh_xq8, 64u * 34u, ws->sh_xad, ws->sh_xas, wu + (r0 + 0u) * (64u * 34u),
                 wu + (r0 + 1u) * (64u * 34u), wu + (r0 + 2u) * (64u * 34u), wu + (r0 + 3u) * (64u * 34u), 64u,
                 n_rows, u4[0], n_rows > 1u ? u4[1] : NULL, n_rows > 2u ? u4[2] : NULL, n_rows > 3u ? u4[3] : NULL);
-            qwen4_x86_get_kernels()->silu_vec(sg4, &g4[0][0], n_rows * 4u);
+            /* Four values select the scalar tail in single-token decode.
+             * Do not switch to approximate vector exp when verifying peers. */
+            if (stable) {
+                for (size_t t = 0; t < n_rows; t++)
+                    qwen4_x86_get_kernels()->silu_vec(sg4 + 4*t, g4[t], 4u);
+            } else {
+                qwen4_x86_get_kernels()->silu_vec(sg4, &g4[0][0], n_rows * 4u);
+            }
             for (size_t t = 0; t < n_rows; t++) {
                 float *da = ws->sh_act + t * QWEN4_FFN_EXP + r0;
                 const float *gs4 = sg4 + t * 4u;

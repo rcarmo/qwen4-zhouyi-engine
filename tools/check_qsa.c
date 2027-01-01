@@ -10,12 +10,60 @@ static double now_ms(void) {
     return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
 }
 
+/* Replay the projected mixer inputs through the verification tiles, then
+ * compare every output bit with width-one decode. The sibling has the same
+ * key count as the first branch, but a different physical KV slot. */
+static int verify_rows(attention_ctx *ctx, qwen4_attention_state *st, int offset, int rows, int tree) {
+    const int q_stride = 8192, iq_stride = 512, out_stride = 4096;
+    float serial[4096];
+    for (int t = 0; t < rows; t += QSA_VERIFY_TILE) {
+        attention_ctx view = *ctx;
+        view.scratch_qfull += t * q_stride;
+        view.scratch_iq += t * iq_stride;
+        view.scratch_attnflat += t * out_stride;
+        int n = rows - t < QSA_VERIFY_TILE ? rows - t : QSA_VERIFY_TILE;
+        CHECK(attention_cpu_range(&view, st, offset + t, n, tree, 0, 0, 1) == 0);
+    }
+    for (int t = 0; t < rows; t++) {
+        attention_ctx view = *ctx;
+        view.scratch_qfull += t * q_stride;
+        view.scratch_iq += t * iq_stride;
+        view.scratch_attnflat = serial;
+        int pos = offset + t;
+        uint16_t old_k[512], old_v[512];
+        if (tree && t == 2) {
+            /* Tree fixtures are dense, so moving the KV row is sufficient. */
+            CHECK(pos < ctx->indexer_top_k);
+            pos--;
+            memcpy(old_k, st->k + pos * 512, sizeof(old_k));
+            memcpy(old_v, st->v + pos * 512, sizeof(old_v));
+            memcpy(st->k + pos * 512, st->k + (pos + 1) * 512, sizeof(old_k));
+            memcpy(st->v + pos * 512, st->v + (pos + 1) * 512, sizeof(old_v));
+        }
+        CHECK(attention_mix(&view, st, pos, 1, 0, 0) == 0);
+        if (tree && t == 2) {
+            memcpy(st->k + pos * 512, old_k, sizeof(old_k));
+            memcpy(st->v + pos * 512, old_v, sizeof(old_v));
+        }
+        CHECK(memcmp(serial, ctx->scratch_attnflat + t * out_stride, sizeof(serial)) == 0);
+    }
+    return 0;
+}
+
 static int fixture(int offset, int rows, int bench) {
     const int count = offset + rows;
     attention_ctx ctx = { .indexer_kpool = 4, .indexer_top_k = 2048,
                           .indexer_heads = 4, .indexer_dim = 128 };
     qwen4_attention_state *st = qwen4_attention_state_create(count);
     CHECK(st && attention_ensure_scratch(&ctx, rows) == 0);
+    if (!bench && rows > QSA_VERIFY_TILE) {
+        st->n_tokens = (size_t)offset;
+        float dummy = 0;
+        /* The last tile would exceed capacity; reject before any KV write. */
+        CHECK(attention_run_verify(&ctx, &dummy, &dummy, st, offset, rows + 1, 0) == -1);
+        CHECK(st->n_tokens == (size_t)offset && st->max_touched == 0);
+        st->n_tokens = 0;
+    }
     memset(ctx.scratch_iq, 0, (size_t) rows * 512 * sizeof(float));
     memset(ctx.scratch_qfull, 0, (size_t) rows * 8192 * sizeof(float));
     for (int t = 0; t < rows; t++) {
@@ -70,6 +118,13 @@ static int fixture(int offset, int rows, int bench) {
             }
         }
     }
+    if (!bench) {
+        CHECK(verify_rows(&ctx, st, offset, rows, 0) == 0);
+        if (offset < 256 && rows >= 3) {
+            CHECK(verify_rows(&ctx, st, offset + 1, 3, 1) == 0);
+            CHECK(verify_rows(&ctx, st, offset + 2, 2, 0) == 0);
+        }
+    }
     attention_cleanup(&ctx);
     qwen4_attention_state_free(st);
     return 0;
@@ -86,12 +141,13 @@ int main(int argc, char **argv) {
         CHECK(!fixture(61, 7, 0));
         CHECK(!fixture(253, 7, 0));
         CHECK(!fixture(512, 12, 0)); /* exercises 8-query Flash-GQA (`pos < 2048, rows >= 8`) */
+        CHECK(!fixture(248, 33, 0)); /* verifies multiple short tiles over the 256-key boundary */
         CHECK(!fixture(2043, 8, 0));
         CHECK(!fixture(2044, 8, 0));
         CHECK(!fixture(8191, 9, 0));
     }
     unsetenv("QWEN4_COMPACT_HC");
     (void) qwen4_refresh_compact_hc();
-    puts("  PASS [QSA] projected attention vs scalar reference: 64/256 boundaries, Flash8, sparse pools, ties and tails");
+    puts("  PASS [QSA] scalar reference and byte-exact verification: 64/256 boundaries, trees, Flash8, sparse pools and tails");
     return 0;
 }

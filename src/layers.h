@@ -221,6 +221,8 @@ int  ssm_init(ssm_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_
 int  ssm_run(ssm_ctx *ctx, const float *input, float *output, void *state_cache, int seq_len);
 int  ssm_run_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                 int seq_len, int snap_idx, qwen4_ssm_snapshot *out_snap);
+int  ssm_run_verify(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                    int seq_len, int tree_fork, qwen4_ssm_snapshot *snap);
 int  ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                       int seq_len, int n_snaps, const int *snap_indices,
                       qwen4_ssm_snapshot *const *out_snaps);
@@ -313,6 +315,8 @@ void  qwen4_attention_clear_mrope_from(void *cache, size_t from_pos);
 void  qwen4_attention_state_free(void *cache);
 
 int  attention_init(attention_ctx *ctx, const gguf_model_set *set, int block_idx, float rms_eps);
+int  attention_run_verify(attention_ctx *ctx, const float *input, float *output,
+                          void *kv_cache, int pos_offset, int seq_len, int tree_fork);
 int  attention_run(attention_ctx *ctx, const float *input, float *output,
                    void *kv_cache, int pos_offset, int seq_len);
 /* Prompt-prefill variant: the only entry point that may use opt-in GPU sparse attention. */

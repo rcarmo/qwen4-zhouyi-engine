@@ -73,6 +73,8 @@ static int matches(const int *ids, const int *ref) {
 }
 
 int main(void) {
+    CHECK(setenv("QWEN4_COMPACT_HC", "1", 1) == 0);
+    (void)qwen4_refresh_compact_hc();
     real = qwen4_x86_get_kernels();
     if (!real->q8_prep || !real->q8_mx4) {
         puts("SKIP: parallel Q8 quad kernels unavailable");
@@ -112,6 +114,18 @@ int main(void) {
         }
         CHECK(score(x, 2, batch) == 0);
         CHECK(matches(single, ref) && matches(batch, ref));
+        /* Seven rows use packed argmax on AVX-VNNI. The 33-row case
+         * exercises heap-backed quad tiles and a single-row tail. */
+        enum { WIDE = 33 };
+        static float wide[WIDE * K];
+        int wide_ids[WIDE];
+        for (int r = 0; r < WIDE; r++) memcpy(wide + r*K, x + r%2*K, K*sizeof(float));
+        const int widths[] = {7, WIDE};
+        for (size_t i = 0; i < sizeof(widths)/sizeof(widths[0]); i++) {
+            int n = widths[i];
+            CHECK(matmul_any_argmax_rows(wide, weights, GGML_T_Q8_0, n, N, K, wide_ids) == 0);
+            for (int r = 0; r < n; r++) CHECK(wide_ids[r] == ref[r%2]);
+        }
         batch[1] = N-1-batch[1]; /* wrong worker's winner */
         CHECK(!matches(batch, ref));
     }

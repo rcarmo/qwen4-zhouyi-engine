@@ -266,14 +266,14 @@ On longer `512–2,048`-token uncached prompts (`runs/perf-bench-20261230/final-
 | `QWEN4_XE_MOE_GPU_PCT` | `46` | Routed token-expert share (`10`–`100%`) executed on Iris Xe when `M >= 96` (sorted by descending expert token count so Iris Xe runs dense multi-token experts with zero-copy `qwen4_xe_moe_coop_reduce_ex` while 12 CPU cores run `shared_expert` + 8-column `q2k_mm_dual_vnni_fast`/`q4k_mm_dual_vnni_fast` concurrently) |
 | `QWEN4_XE_MOE_MAX_CHUNK` | `1024` | Maximum rows per cooperative Iris Xe MoE chunk (`16`–`1024`) |
 | `QWEN4_XE_DENSE_MIN_ROWS` | `128` | Minimum token rows before cooperative Iris Xe + CPU dense `Q8_0` dispatch (`<= 0` disables) |
-| `QWEN4_XE_HEAD_MIN_ROWS` | `32` | Minimum logit rows before cooperative Iris Xe + CPU `output.weight` dispatch (`<= 0` disables) |
+| `QWEN4_XE_HEAD_MIN_ROWS` | `32` | Minimum logit rows before cooperative Iris Xe + CPU `output.weight` dispatch (`<= 0` disables). `1` opts out of CPU row-stable greedy verification when Xe is enabled. |
 | `QWEN4_XE_DENSE_PCT` / `QSA_PCT` / `OUT_PCT` / `HC_PCT` | `16` / `20` / `16` / `16` (`M >= 384`), `22` / `26` / `22` / `22` (`M < 384`) | Iris Xe work share (`0`–`100%`; `N`-column split for `M <= 256`, GT-L3-resident `M`-row split for `M > 256`) |
 | `QWEN4_XE_NO_ARENA` | unset | Set `1` to skip persistent `HOST_CACHED` Vulkan weight arenas (for `userptr`/reflink testing) |
 | `QWEN4_VISION_MAX_PIXELS` | `524288` (`512` merged tokens) | Maximum resized pixel budget (`65536`–`4194304`) per image in `engine_server` |
 | `QWEN4_XE_VIS_PCT` | `40` | Iris Xe `N`-column share (`0`–`100%`) for cooperative ViT + merger `Q8_0` execution (`PHASE = 4/5` register-hoisted `xe_q8_0.comp`; `0` disables ViT Vulkan arenas and runs on 12-core CPU) |
 | `QWEN4_COMPACT_MMPROJ` | unset | Set `1` for load-time `Q4_K` (`254.3 MiB`) vision projector compaction when `--compact-mmproj` is omitted |
 | `QWEN4_XE_REFLINK_DIR` | unset | Same-Btrfs scratch directory for `O_TMPFILE` + `FICLONE` `MAP_SHARED` reflinks during `hw-xe` / `hw-xe-moe` |
-| `QWEN4_XE_Q8_DECODE` | unset | Set `1` to force legacy single-row `m = 1` Vulkan `Q8_0` dispatch (test-only) |
+| `QWEN4_XE_Q8_DECODE` | unset | Set `1` to force legacy single-row `m = 1` Vulkan `Q8_0` dispatch (test-only). This opts out of CPU row-stable greedy verification when Xe is enabled. |
 | `QWEN4_XE_CACHE_WEIGHTS` | unset | Set `1` to enable transient `64 MiB` Vulkan `userptr` import caching when arenas are disabled |
 | `QWEN4_WEBUI_DIR` | unset | Override Web UI static directory when `--webui-dir` is omitted |
 | `QWEN4_AGENT` / `LLAMA_ARG_AGENT` | unset | Set `1` or `true` to enable `--agent` built-in server tools |
