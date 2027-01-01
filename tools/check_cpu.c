@@ -18,6 +18,7 @@
 #endif
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,6 +135,10 @@ static int mock_ioctl(int fd, unsigned long req, void *arg) {
             errno = g_mock.wait_mode == 3 ? EINTR : EIO;
             return -1;
         }
+        if (g_mock.wait_mode == 6) {
+            q->poll_cnt = q->max_cnt + 1u; /* Out-of-bounds poll_cnt simulation */
+            return 0;
+        }
         q->poll_cnt = 1;
         q->status[0].job_id = g_mock.last_submitted_id + (g_mock.wait_mode == 5);
         q->status[0].state = (g_mock.wait_mode == 0) ? AIPU_JOB_STATE_DONE : AIPU_JOB_STATE_EXCEPTION;
@@ -231,27 +236,34 @@ static int test_a1_ownership(void) {
     free(data_buf.va);
     free(tcbs.va);
 
-    /* Repeated EINTR and unrelated statuses must not bypass the deadline; a
-     * non-EINTR status error must retain the same unknown-job ownership. */
-    for (int mode = 3; mode <= 5; mode++) {
+    /* Repeated EINTR, unrelated statuses, and out-of-bounds poll_cnt must not
+     * bypass the deadline or read off the stack; a refused second submit must not pin. */
+    for (int mode = 3; mode <= 6; mode++) {
         memset(&g_mock, 0, sizeof(g_mock));
         g_mock.open_ok = 1;
         g_mock.wait_mode = mode;
         g_mock.next_pa = 0x100100000ULL;
+        zhouyi_buf tcbs2 = {0};
+        zhouyi_job job2 = {0};
         ASSERT_TRUE(zhouyi_open_with_ops(&dev, "/mock/aipu", &MOCK_OPS) == 0, "open query error");
         ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs, 2048, AIPU_MM_DATA_TYPE_TCB) == 0, "alloc query tcbs");
+        ASSERT_TRUE(zhouyi_req_buf(&dev, &tcbs2, 2048, AIPU_MM_DATA_TYPE_TCB) == 0, "alloc second tcbs");
         ASSERT_TRUE(zhouyi_req_buf(&dev, &data_buf, 8192, AIPU_MM_DATA_TYPE_REUSE) == 0, "alloc query data");
         ASSERT_TRUE(zhouyi_pin_job_buf(&dev, &data_buf) == 0, "pin query data");
         ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) == 0, "submit query job");
+        ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job2, &tcbs2, 4) != 0 && errno == EBUSY &&
+                    tcbs2.pinned_by_job == 0, "refused busy submit must not pin tcbs2");
         int rc = zhouyi_wait(&dev, &job, 0.001);
-        ASSERT_TRUE(rc != 0 && errno == (mode == 4 ? EIO : ETIMEDOUT), "query error/deadline");
+        int want_err = (mode == 4) ? EIO : (mode == 6) ? EPROTO : ETIMEDOUT;
+        ASSERT_TRUE(rc != 0 && errno == want_err, "query error/deadline/poll_cnt");
         ASSERT_TRUE(job.state == ZHOUYI_JOB_UNKNOWN && dev.quarantined && dev.unknown_jobs == 1,
                     "query error quarantines unknown job");
         ASSERT_TRUE(zhouyi_free_buf(&dev, &data_buf) != 0 && errno == EBUSY, "query data retained");
         ASSERT_TRUE(zhouyi_free_buf(&dev, &tcbs) != 0 && errno == EBUSY, "query tcbs retained");
         ASSERT_TRUE(zhouyi_close(&dev) != 0 && errno == EBUSY, "query close refused");
-        ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) != 0, "query retry refused");
+        ASSERT_TRUE(zhouyi_submit_tcbs(&dev, &job, &tcbs, 4) != 0 && errno == ESHUTDOWN, "query retry refused");
         free(data_buf.va);
+        free(tcbs2.va);
         free(tcbs.va);
     }
     return 0;
@@ -1046,7 +1058,112 @@ static int test_raw_profile(void) {
     return 0;
 }
 
+typedef struct { uint64_t now, step; } test_cost_clock;
+static uint64_t test_cost_now(void *ctx) {
+    test_cost_clock *c = ctx;
+    uint64_t value = c->now;
+    c->now += c->step;
+    return value;
+}
+
+static int test_cost_admission(void) {
+    expert_cache_t c;
+    expert_cost_policy p;
+    expert_cost_result r = {0}, pin = {0}, scan = {0};
+    uint8_t q2[84] = {0}, other[84] = {0}, q2_two[168] = {0};
+    uint16_t scale = q4k_f32_to_f16(0.25f);
+    memcpy(q2 + 80, &scale, 2); q2[0] = 2; q2[16] = 1;
+    memcpy(q2_two, q2, sizeof(q2)); memcpy(q2_two + 84, q2, sizeof(q2));
+    float expected[256];
+    ASSERT_TRUE(!ggml_dequant_row_f32(GGML_T_Q2_K, q2, expected, 256), "reference dequant");
+    test_cost_clock clk = {100, 10};
+    ASSERT_TRUE(!expert_cache_init(&c, 2, 2 * 256 * sizeof(float)), "cost cache init");
+    ASSERT_TRUE(expert_cost_init(&p, &c, 50, 1, test_cost_now, &clk) != 0, "reuse threshold rejected");
+    ASSERT_TRUE(!expert_cost_init(&p, &c, 50, 2, test_cost_now, &clk), "cost policy init");
+    for (int i = 0; i < 3; i++) {
+        ASSERT_TRUE(!expert_cost_acquire(&p, 0, 1, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && !r.cached,
+                    "cheap decode transient");
+        ASSERT_TRUE(!expert_cost_release(&p, &r), "free cheap transient");
+    }
+    ASSERT_TRUE(c.num_cached == 0 && p.materialize_ns == 30, "measured cheap cost");
+    clk.step = 100;
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 2, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && !r.cached,
+                "first expensive materialization transient");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "free first use");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 2, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &pin) && pin.cached,
+                "expensive reuse admitted");
+    const float *resident = pin.data;
+    ASSERT_TRUE(!memcmp(resident, expected, sizeof(expected)), "owned buffer dequant exact");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 2, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && r.cached && r.data == resident,
+                "same key warm hit");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "release warm hit");
+    ASSERT_TRUE(c.materialized_hits == 1 && p.hits == 1, "owned hit counters reconciled");
+    cached_expert_t entry = c.entries[0];
+    uint64_t evictions = c.evictions, accesses = c.access_counter;
+    for (int i = 0; i < 30; i++) {
+        int key = i == 0 ? 2 : i + 3;
+        ASSERT_TRUE(!expert_cost_acquire(&p, 0, key, 0, q2, sizeof(q2), GGML_T_Q2_K, 1, &scan) && !scan.cached,
+                    "scan transient");
+        ASSERT_TRUE(!expert_cost_release(&p, &scan), "scan cleanup");
+    }
+    ASSERT_TRUE(c.evictions == evictions && c.access_counter == accesses &&
+                !memcmp(&entry, &c.entries[0], sizeof(entry)), "scan preserves pinned metadata");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 3, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && !r.cached,
+                "scan does not establish decode reuse");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "scan reuse cleanup");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 3, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && r.cached,
+                "second decode admitted");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "unpinned eviction candidate");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 50, 0, q2_two, sizeof(q2_two), GGML_T_Q2_K, 0, &r) && !r.cached,
+                "large first use transient");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "large first cleanup");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 50, 0, q2_two, sizeof(q2_two), GGML_T_Q2_K, 0, &r) && !r.cached && c.evictions == 0,
+                "insufficient unpinned bytes do not partially evict");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "large second cleanup");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 4, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && !r.cached,
+                "another first use");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "another first cleanup");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 4, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && r.cached && c.evictions == 1,
+                "evict unpinned, preserve pin");
+    ASSERT_TRUE(c.entries[c.slot_index[2 * 3]].data_ptr == resident, "pin survived");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 5, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &scan) && !scan.cached,
+                "all pinned first transient");
+    ASSERT_TRUE(!expert_cost_release(&p, &scan), "all pinned first cleanup");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 5, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &scan) && !scan.cached && c.evictions == 1,
+                "all pinned eligible transient");
+    ASSERT_TRUE(!expert_cost_release(&p, &scan), "all pinned cleanup");
+    ASSERT_TRUE(expert_cost_release(&p, &scan) != 0, "double release rejected");
+    ASSERT_TRUE(expert_cost_acquire(&p, 0, 2, 0, other, sizeof(other), GGML_T_Q2_K, 0, &scan) != 0 && !scan.data,
+                "source identity mismatch rejected");
+    ASSERT_TRUE(expert_cost_acquire(&p, 0, 2, 0, q2, sizeof(q2)-1, GGML_T_Q2_K, 0, &scan) != 0 && !scan.data,
+                "invalid quant span rejected");
+    ASSERT_TRUE(c.materializations == p.materializations, "cache materialization counter reconciled");
+    ASSERT_TRUE(!expert_cost_release(&p, &r) && !expert_cost_release(&p, &pin), "release resident pins");
+    expert_cost_cleanup(&p);
+    expert_cache_cleanup(&c);
+
+    ASSERT_TRUE(!expert_cache_init(&c, 1, 256 * sizeof(float)), "clock test init");
+    clk.now = 0; clk.step = 0;
+    ASSERT_TRUE(!expert_cost_init(&p, &c, 0, 2, test_cost_now, &clk), "bad clock policy");
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(!expert_cost_acquire(&p, 0, 1, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && !r.cached,
+                    "failed clock stays transient");
+        ASSERT_TRUE(!expert_cost_release(&p, &r), "failed clock cleanup");
+    }
+    ASSERT_TRUE(c.num_cached == 0, "failed clock admitted nothing");
+    expert_cost_cleanup(&p);
+    ASSERT_TRUE(!expert_cost_init(&p, &c, 0, 2, NULL, NULL), "real clock policy");
+    ASSERT_TRUE(!expert_cost_acquire(&p, 0, 1, 0, q2, sizeof(q2), GGML_T_Q2_K, 0, &r) && !r.cached,
+                "real clock materialization");
+    ASSERT_TRUE(p.materializations == 1 && !memcmp(r.data, expected, sizeof(expected)), "real clock dequant result");
+    ASSERT_TRUE(!expert_cost_release(&p, &r), "real clock cleanup");
+    expert_cost_cleanup(&p);
+    expert_cache_cleanup(&c);
+    return 0;
+}
+
 static int test_c2_c3_router_and_cache(void) {
+    ASSERT_TRUE(test_cost_admission() == 0, "cost admission fixture");
     ASSERT_TRUE(test_raw_profile() == 0, "production raw profile fixture");
     /* Router top-8 normalization, tie-breaking, and NaN rejection */
     float *rw = calloc(QWEN4_N_EMBD * QWEN4_N_EXPERTS, sizeof(float));
@@ -2005,6 +2122,15 @@ static int test_f1_agent_tools_sandbox(void) {
         ASSERT_TRUE(bres_to && strstr(bres_to, "Command timed out after 1s"),
                     "closing stdout and stderr must not disable the timeout");
         free(bres_to);
+
+        /* Inherited SIG_IGN on SIGPIPE in the parent must not break child pipelines */
+        void (*prev_pipe)(int) = signal(SIGPIPE, SIG_IGN);
+        qwen4_agent_call b_pipe = { .command = "yes pipe-ok | head -n 1; (sleep 10 >/dev/null 2>&1 &)", .timeout_sec = 2 };
+        char *bres_pipe = qwen4_agent_exec_bash(&sb, &b_pipe, NULL, NULL, NULL, NULL);
+        signal(SIGPIPE, prev_pipe);
+        ASSERT_TRUE(bres_pipe && strstr(bres_pipe, "pipe-ok") && !strstr(bres_pipe, "timed out"),
+                    "child resets SIGPIPE to SIG_DFL and reaps backgrounded grandchildren");
+        free(bres_pipe);
     }
 
     /* Clean up scratch directory */

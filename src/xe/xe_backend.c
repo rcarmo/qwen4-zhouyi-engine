@@ -200,7 +200,10 @@ static int xe_import_host(qwen4_xe_ctx *ctx, const void *ptr, size_t nbytes,
     if (rc != VK_SUCCESS) goto fail;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(ctx->device, out->buffer, &req);
-    if (req.size > size) return 1;
+    if (req.size > size) {
+        xe_release_import(ctx, out);
+        return 1;
+    }
 
     VkMemoryHostPointerPropertiesEXT hp = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
     rc = ctx->host_props(ctx->device, XE_HOST_HANDLE, (void *) base, &hp);
@@ -211,7 +214,10 @@ static int xe_import_host(qwen4_xe_ctx *ctx, const void *ptr, size_t nbytes,
         uint32_t bits = req.memoryTypeBits & hp.memoryTypeBits;
         if ((bits & (1u << mt)) && (ctx->memory_props.memoryTypes[mt].propertyFlags & coherent) == coherent) break;
     }
-    if (mt == ctx->memory_props.memoryTypeCount) return 1;
+    if (mt == ctx->memory_props.memoryTypeCount) {
+        xe_release_import(ctx, out);
+        return 1;
+    }
     VkImportMemoryHostPointerInfoEXT imp = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
         .handleType = XE_HOST_HANDLE, .pHostPointer = (void *) base,
@@ -227,6 +233,7 @@ static int xe_import_host(qwen4_xe_ctx *ctx, const void *ptr, size_t nbytes,
     out->offset = prefix;
     return 0;
 fail:
+    xe_release_import(ctx, out);
     if (rc == VK_ERROR_DEVICE_LOST) ctx->quarantined = 1;
     fprintf(stderr, "xe: host import failed (VkResult %d)\n", rc);
     return -1;
@@ -1794,7 +1801,7 @@ static int xe_moe_group(const uint8_t *input, size_t rows, const uint8_t *const 
         const int reduce_avx2 = __builtin_cpu_supports("avx2");
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4) reduction(|:bad) if (rows >= 16)
+#pragma omp parallel for schedule(static) reduction(|:bad) if (!omp_in_parallel() && rows >= 16)
 #endif
         for (size_t t=0; t<rows; ++t) {
             float *y=out+t*2048;

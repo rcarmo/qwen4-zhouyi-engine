@@ -1004,16 +1004,17 @@ int qwen4_vision_encode_rgb8(qwen4_vision_ctx *ctx,
         }
     }
 
-    /* 3. 27 Vision Transformer layers */
+    /* 3. Vision Transformer layers */
     const float kq_scale = 1.0f / sqrtf((float) d_head);
-    const int fast_q8_path = (!ctx->compact_q2k &&
-                              ctx->blocks[0].qkv_type == GGML_T_Q8_0 &&
-                              ctx->blocks[0].out_type == GGML_T_Q8_0 &&
-                              ctx->blocks[0].ffn_up_type == GGML_T_Q8_0 &&
-                              ctx->blocks[0].ffn_down_type == GGML_T_Q8_0);
 
     for (int il = 0; il < ctx->n_blocks; il++) {
         const qwen4_vis_block_t *blk = &ctx->blocks[il];
+        const int fast_q8_path = (!ctx->compact_q2k &&
+                                  n_embd <= 4608u && blk->ffn_down_k_pad <= 4608u &&
+                                  blk->qkv_type == GGML_T_Q8_0 &&
+                                  blk->out_type == GGML_T_Q8_0 &&
+                                  blk->ffn_up_type == GGML_T_Q8_0 &&
+                                  blk->ffn_down_type == GGML_T_Q8_0);
 
         if (fast_q8_path) {
             if (npu_can_dense(ctx->npu, n_pos)) {

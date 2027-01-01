@@ -458,4 +458,32 @@ size_t       expert_cache_evict_lru(expert_cache_t *cache);
 void         expert_cache_print_stats(const expert_cache_t *cache);
 void         expert_cache_cleanup(expert_cache_t *cache);
 
+/* Experimental owned-F32 cost-aware admission policy (#4). Use an exclusively
+ * owned, initially empty cache; never mix with raw/legacy acquisition. Access
+ * is externally serialized and source spans must remain immutable. */
+typedef uint64_t (*expert_cost_clock_fn)(void *ctx);
+typedef struct expert_cost_history expert_cost_history;
+typedef struct {
+    expert_cache_t *cache;
+    expert_cost_history *history;
+    uint64_t min_materialize_ns;
+    uint32_t min_uses; /* observed non-scan successful materializations, >= 2 */
+    expert_cost_clock_fn clock;
+    void *clock_ctx;
+    uint64_t materializations, materialize_ns, admissions, transients, hits;
+} expert_cost_policy;
+typedef struct {
+    const float *data;
+    int cached; /* 1: cache pin, 0: caller-owned transient allocation */
+} expert_cost_result;
+
+int expert_cost_init(expert_cost_policy *p, expert_cache_t *cache,
+                     uint64_t min_materialize_ns, uint32_t min_uses,
+                     expert_cost_clock_fn clock, void *clock_ctx);
+int expert_cost_acquire(expert_cost_policy *p, int block_idx, int expert_id,
+                        int component, const uint8_t *source, size_t source_size,
+                        uint32_t tensor_type, int scan, expert_cost_result *result);
+int expert_cost_release(expert_cost_policy *p, expert_cost_result *result);
+void expert_cost_cleanup(expert_cost_policy *p);
+
 #endif /* ZHOUYI_LAYERS_H */

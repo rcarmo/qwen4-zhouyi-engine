@@ -14,10 +14,22 @@ static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
 static FILE *trace_file;
 #if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
 #include <stdint.h>
+static int trace_q8_workers;
+#endif
+#if QWEN4_TRACE_MOE_WORKERS
+static int trace_moe_workers;
+#endif
+#if QWEN4_TRACE_MOE_WORKERS || (defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS)
 #ifdef __linux__
 #include <sched.h>
 #endif
-static int trace_q8_workers;
+int qwen4_trace_cpu_id(void) {
+#ifdef __linux__
+    return sched_getcpu();
+#else
+    return -1;
+#endif
+}
 #endif
 _Thread_local qwen4_trace_context qwen4_trace = {.block = -1, .phase = "other"};
 
@@ -28,6 +40,10 @@ static void trace_init(void) {
 #if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
     const char *workers = getenv("QWEN4_TRACE_Q8_WORKERS");
     trace_q8_workers = workers && !strcmp(workers, "1");
+#endif
+#if QWEN4_TRACE_MOE_WORKERS
+    const char *moe = getenv("QWEN4_TRACE_MOE_WORKERS");
+    trace_moe_workers = moe && !strcmp(moe, "1");
 #endif
     if (!strcmp(path, "1") || !strcmp(path, "stderr")) {
         trace_file = stderr;
@@ -64,6 +80,42 @@ void qwen4_trace_event(const char *event, double start, const char *fields, ...)
     funlockfile(f);
 }
 
+#if QWEN4_TRACE_MOE_WORKERS
+int qwen4_trace_moe_workers_enabled(void) {
+    return qwen4_trace_enabled() && trace_moe_workers;
+}
+
+/* Called only after provider return. Do not expose partial work as a sample. */
+void qwen4_trace_moe_emit(const qwen4_moe_trace *t, size_t offset, size_t rows, size_t routes, int rc) {
+    if (rc || !t->success) {
+        qwen4_trace_event("cpu_moe", t->dispatch,
+            "\"offset\":%zu,\"rows\":%zu,\"cpu_rows\":%zu,\"rc\":%d,\"called\":%d,\"callback_ok\":%d,\"complete\":0",
+            offset, rows, routes, rc, t->called, t->success);
+        return;
+    }
+    const size_t *h = t->hist;
+    const int complete = t->nth <= QWEN4_MOE_TRACE_CAP;
+    qwen4_trace_event("cpu_moe", t->dispatch,
+        "\"offset\":%zu,\"rows\":%zu,\"cpu_rows\":%zu,\"rc\":0,\"called\":1,\"callback_ok\":1,\"complete\":%d,"
+        "\"shared_ms\":%.6f,\"span_build_ms\":%.6f,\"routed_ms\":%.6f,\"nth\":%d,\"spans\":%zu,"
+        "\"span_hist\":[%zu,%zu,%zu,%zu,%zu,%zu,%zu]",
+        offset, rows, routes, complete, t->shared_end - t->start, t->routed_start - t->shared_end,
+        t->end - t->routed_start, t->nth, t->spans, h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+    if (!complete) return;
+    for (int i = 0; i < t->nth; i++) {
+        const qwen4_moe_worker *w = &t->workers[i];
+        qwen4_trace_event("cpu_moe_worker", t->dispatch,
+            "\"offset\":%zu,\"tid\":%d,\"spans\":%zu,\"rows\":%zu,\"singles\":%zu,\"multi_groups8\":%zu,"
+            "\"cpu_first\":%d,\"cpu_last\":%d,\"first_ms\":%.6f,\"last_ms\":%.6f,\"span_ms\":%.6f,"
+            "\"gather_ms\":%.6f,\"gate_up_ms\":%.6f,\"act_quant_ms\":%.6f,\"down_ms\":%.6f,\"finite_ms\":%.6f",
+            offset, i, w->spans, w->rows, w->singles, w->multi_groups8,
+            w->spans ? w->cpu_first : -1, w->spans ? w->cpu_last : -1,
+            w->spans ? w->first - t->routed_start : -1., w->spans ? w->last - t->routed_start : -1.,
+            w->span_ms, w->gather_ms, w->gate_up_ms, w->act_quant_ms, w->down_ms, w->finite_ms);
+    }
+}
+#endif
+
 #if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
 _Thread_local size_t qwen4_trace_q8_ldc;
 static _Thread_local qwen4_q8_chunk *first_chunk, *last_chunk;
@@ -71,14 +123,6 @@ static _Thread_local size_t scope_depth, outer_ldc;
 
 int qwen4_trace_q8_workers_enabled(void) {
     return qwen4_trace_enabled() && trace_q8_workers;
-}
-
-int qwen4_trace_cpu_id(void) {
-#ifdef __linux__
-    return sched_getcpu();
-#else
-    return -1;
-#endif
 }
 
 void qwen4_trace_q8_begin(void) {

@@ -458,8 +458,16 @@ int zhouyi_submit(zhouyi_dev *dev, zhouyi_job *job, uint64_t head_pa,
 }
 
 int zhouyi_submit_tcbs(zhouyi_dev *dev, zhouyi_job *job, zhouyi_buf *tcbs, uint32_t ntasks) {
-    if (!dev || !job || !tcbs || ntasks < 1) {
+    if (!dev || !job || !tcbs || ntasks < 1 || dev->fd < 0) {
         errno = EINVAL;
+        return -1;
+    }
+    if (dev->quarantined) {
+        errno = ESHUTDOWN;
+        return -1;
+    }
+    if (dev->in_flight_jobs > 0 || dev->unknown_jobs > 0) {
+        errno = EBUSY;
         return -1;
     }
     uint64_t need = ((uint64_t) ZHOUYI_HEAD_TCBS + ntasks) * ZHOUYI_TCB_LEN;
@@ -507,6 +515,14 @@ int zhouyi_wait(zhouyi_dev *dev, zhouyi_job *job, double timeout_s) {
             dev->in_flight_jobs = 0;
             dev->unknown_jobs++;
             dev->quarantined = 1;
+            return -1;
+        }
+        if (q.poll_cnt > QUERY_SLOTS) {
+            job->state = ZHOUYI_JOB_UNKNOWN;
+            dev->in_flight_jobs = 0;
+            dev->unknown_jobs++;
+            dev->quarantined = 1;
+            errno = EPROTO;
             return -1;
         }
         for (uint32_t k = 0; k < q.poll_cnt; k++) {
