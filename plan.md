@@ -24,6 +24,7 @@
   - **1024-token prompt / 64-token C code decode (`w2`)**: **129.575 tok/s median prefill** (`130.591` peak, **+2.58%** vs `126.312`), **22.057 tok/s median decode** (`22.106` peak, **+0.73%** vs `21.898`; `34/39` MTP drafts).
   - **2048-token prompt / 1-token prefill (`w3`)**: **126.587 tok/s median prefill** (`126.792` peak, **+1.29%** vs `124.975`).
   - **45-token prompt / 128-token analytical prose decode (`w4`)**: **65.712 tok/s median prefill** (`66.321` peak, **+2.84%** vs `63.897`), **18.740 tok/s median decode** (`18.847` peak vs `18.788` baseline; `59/90` MTP drafts).
+- [x] Added containerized `lm_eval[api]==0.4.13` sanity and anti-loop evaluation harness under [`eval/`](eval/README.md) (`eval/{Dockerfile,harness.py,run.sh}`, `eval/tasks/qwen4_sanity.yaml`, `eval/inputs/qwen4_sanity.jsonl`, `eval/outputs/{summary.json,report.md}`) and ran all 24 tests (`swe_bugfix`, `math_logic`, `instruction_format`, `anti_loop`) against live `qwen4-cix-sigma-lan.service` (`dc6a655`): **`24/24` (`100.0% ± 0.0%`) exact match**, **`24/24` sane (`0` loops, `0` truncations, `24/24` `finish_reason="stop"`)**, **`76.82 tok/s` aggregate (`74.93` median) short-prompt prefill** across `2,714` prompt tokens, and **`20.25 tok/s` aggregate (`20.24` median) decode** across `9,799` generated tokens (`5,420/7,878` = `68.8%` MTP draft acceptance; archived under `runs/eval-20270101T173029Z/`).
 
 ## Branch unification and source-code audit (`d7c61ac` + `sigma/xe-prefill-next` + `#4`/`#9`)
 
