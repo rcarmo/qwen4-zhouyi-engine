@@ -1,13 +1,13 @@
 # Containerized `lm_eval[api]` Sanity & Anti-Loop Harness (`eval/`)
 
-Lightweight containerized [`lm_eval[api]`](https://github.com/EleutherAI/lm-evaluation-harness) client harness (`<= 30` deterministic tests) verifying generation sanity, task accuracy, and absence of token/line repetition loops against an already-running OpenAI-compatible Qwen4 server (`http://127.0.0.1:9932/v1`). Do not containerize the server; only the evaluation client runs inside the container.
+Lightweight containerized [`lm_eval[api]`](https://github.com/EleutherAI/lm-evaluation-harness) client harness (`40` deterministic tests) verifying generation sanity, task accuracy, and absence of token/line repetition loops against an already-running OpenAI-compatible Qwen4 server (`http://127.0.0.1:9932/v1`). Do not containerize the server; only the evaluation client runs inside the container.
 
 ## Layout
 
 - `Dockerfile` — minimal `python:3.12-slim` image with `lm_eval[api]==0.4.13` (no PyTorch or model weights).
 - `harness.py` — local pass-through HTTP recorder + `lm_eval` (`local-chat-completions`) runner + deterministic anti-loop auditor over both `reasoning_content` and `content`.
 - `tasks/qwen4_sanity.yaml` — `lm_eval` task definition (`generate_until`, `exact_match`).
-- `inputs/qwen4_sanity.jsonl` — 24 deterministic prompts across 4 categories (`swe_bugfix`, `math_logic`, `instruction_format`, `anti_loop`).
+- `inputs/qwen4_sanity.jsonl` — 40 deterministic prompts (`10` per category: `swe_bugfix`, `math_logic`, `instruction_format`, `anti_loop`).
 - `outputs/summary.json` & `outputs/report.md` — latest verified evaluation summary and per-item audit table (raw `responses.jsonl` and `lm_eval/` logs are archived under `$PROJECT_TMP_ROOT/runs/eval-<timestamp>/` and gitignored).
 
 ## Usage
@@ -31,10 +31,10 @@ Evaluated against live `qwen4-cix-sigma-lan.service` (`--xe --no-npu --compact-h
 
 | Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | MTP Accepted |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `swe_bugfix` | 6 | `6/6` (`100%`) | `6/6` | 925 | 3,650 | `81.72` / `79.69` | `19.95` / `20.00` | `1,899 / 2,647` (`71.7%`) |
-| `math_logic` | 6 | `6/6` (`100%`) | `6/6` | 552 | 1,924 | `74.00` / `73.14` | `20.86` / `20.83` | `1,105 / 1,578` (`70.0%`) |
-| `instruction_format` | 6 | `6/6` (`100%`) | `6/6` | 580 | 1,935 | `72.07` / `73.54` | `20.56` / `20.48` | `1,082 / 1,530` (`70.7%`) |
-| `anti_loop` | 6 | `6/6` (`100%`) | `6/6` | 657 | 2,290 | `77.26` / `75.54` | `20.00` / `19.89` | `1,334 / 2,123` (`62.8%`) |
-| **Total / Overall** | **24** | **`24/24` (`100.0%`)** | **`24/24` (`0` loops)** | **2,714** | **9,799** | **`76.82` / `74.93`** | **`20.25` / `20.24`** | **`5,420 / 7,878` (`68.8%`)** |
+| `swe_bugfix` | 10 | `9/10` (`90%`) | `10/10` | 2,407 | 8,894 | `98.33` / `89.31` | `19.76` / `19.83` | `4,907 / 7,351` (`66.8%`) |
+| `math_logic` | 10 | `8/10` (`80%`) | `10/10` | 1,065 | 5,687 | `76.17` / `75.03` | `20.53` / `20.67` | `3,325 / 5,081` (`65.4%`) |
+| `instruction_format` | 10 | `10/10` (`100%`) | `10/10` | 1,389 | 3,847 | `82.17` / `74.73` | `20.42` / `20.28` | `2,200 / 3,256` (`67.6%`) |
+| `anti_loop` | 10 | `9/10` (`90%`) | `10/10` | 1,276 | 6,239 | `78.05` / `76.59` | `20.05` / `20.14` | `3,563 / 5,490` (`64.9%`) |
+| **Total / Overall** | **40** | **`36/40` (`90.0%`)** | **`40/40` (`0` loops)** | **6,137** | **24,667** | **`85.58` / `76.67`** | **`20.11` / `20.15`** | **`13,995 / 21,178` (`66.1%`)** |
 
 *(Prompts in `qwen4_sanity` are short `55–198`-token uncached inputs; on `512–2048`-token prompts, cooperative `--xe` prefill reaches `122.38–129.58 tok/s` median and `130.59 tok/s` peak.)*

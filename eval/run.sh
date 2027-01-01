@@ -22,8 +22,8 @@ fi
 IMAGE=${IMAGE:-qwen4-eval:local}
 BASE_URL=${BASE_URL:-http://127.0.0.1:9932/v1}
 MODEL=${MODEL:-qwen4-xe-mtp}
-LIMIT=${LIMIT:-24}
-MAX_GEN_TOKS=${MAX_GEN_TOKS:-1536}
+LIMIT=${LIMIT:-40}
+MAX_GEN_TOKS=${MAX_GEN_TOKS:-2048}
 
 cmd=${1:-run}
 shift || true

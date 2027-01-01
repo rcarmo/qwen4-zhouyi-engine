@@ -126,6 +126,9 @@ class ProxyRecorder:
                 req_json.setdefault("reasoning_effort", "low")
                 if "max_tokens" not in req_json or int(req_json["max_tokens"]) <= 0:
                     req_json["max_tokens"] = outer.max_gen_toks
+                req_json.setdefault(
+                    "thinking_budget_tokens", max(256, int(req_json["max_tokens"]) // 2)
+                )
 
                 target_url = f"{outer.upstream_base}/chat/completions"
                 fwd = urllib.request.Request(
@@ -156,8 +159,11 @@ class ProxyRecorder:
                 finish_reason = choice.get("finish_reason")
                 timings = resp_json.get("timings") or {}
                 usage = resp_json.get("usage") or {}
+                server_loop = resp_json.get("loop_detection") or {}
 
                 issues = detect_loop_issues(content, reasoning, finish_reason)
+                if server_loop.get("stopped"):
+                    issues.append("server_stopped_loop")
                 user_msgs = [
                     m.get("content", "")
                     for m in req_json.get("messages", [])
@@ -176,6 +182,7 @@ class ProxyRecorder:
                             "reasoning_chars": len(reasoning),
                             "usage": usage,
                             "timings": timings,
+                            "server_loop_detection": server_loop,
                             "loop_issues": issues,
                             "sane": (status == 200 and len(issues) == 0),
                         }
@@ -265,7 +272,7 @@ def run_self_test() -> int:
     else:
         task = tm.load_task_or_group(["qwen4_sanity"])["qwen4_sanity"]
     docs = list(task.test_docs())
-    assert 1 <= len(docs) <= 30, f"expected <=30 docs, got {len(docs)}"
+    assert 1 <= len(docs) <= 100, f"expected 1..100 docs, got {len(docs)}"
 
     # Verify regex filter behavior on sample response
     m = re.findall(
@@ -285,8 +292,8 @@ def find_lm_eval_summary(lm_dir: pathlib.Path) -> dict[str, Any]:
 
 
 def run_eval(args: argparse.Namespace) -> int:
-    if args.limit < 1 or args.limit > 30:
-        print("ERROR: --limit must be between 1 and 30", file=sys.stderr)
+    if args.limit < 1 or args.limit > 200:
+        print("ERROR: --limit must be between 1 and 200", file=sys.stderr)
         return 2
 
     os.environ.setdefault("OPENAI_API_KEY", "EMPTY")
@@ -299,9 +306,13 @@ def run_eval(args: argparse.Namespace) -> int:
     lm_tmp = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / f"lm_eval_{stamp}"
     lm_tmp.mkdir(parents=True, exist_ok=True)
 
-    # Count dataset rows so full-suite runs omit --limit and compute real stderr
     input_jsonl = work_root / "inputs" / "qwen4_sanity.jsonl"
-    dataset_len = sum(1 for ln in input_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip())
+    input_items = [
+        json.loads(ln)
+        for ln in input_jsonl.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    dataset_len = len(input_items)
 
     with ProxyRecorder(args.base_url, args.max_gen_toks) as proxy:
         proxy_url = f"http://127.0.0.1:{proxy.port}/v1/chat/completions"
@@ -310,7 +321,8 @@ def run_eval(args: argparse.Namespace) -> int:
             f"base_url={proxy_url},"
             f"num_concurrent=1,"
             f"max_retries=1,"
-            f"timeout=180,"
+            f"timeout=240,"
+            f"max_length=8192,"
             f"eos_string=<|im_end|>"
         )
         cmd = [
@@ -365,6 +377,55 @@ def run_eval(args: argparse.Namespace) -> int:
     total_drafts = sum(int(r.get("timings", {}).get("draft_n", 0)) for r in records)
     total_accepted = sum(int(r.get("timings", {}).get("draft_n_accepted", 0)) for r in records)
 
+    # Per-doc exact_match from lm_eval samples JSONL for per-category breakdown
+    doc_scores: dict[int, float] = {}
+    for sf in sorted(lm_tmp.rglob("samples_*.jsonl")):
+        for ln in sf.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                s = json.loads(ln)
+                doc_scores[int(s["doc_id"])] = float(s.get("exact_match", 0.0))
+
+    categories: dict[str, dict[str, Any]] = {}
+    for i, r in enumerate(records):
+        cat = input_items[i]["category"] if i < len(input_items) else "unknown"
+        r["id"] = input_items[i]["id"] if i < len(input_items) else f"item_{i}"
+        r["category"] = cat
+        r["exact_match"] = doc_scores.get(i, 0.0)
+        b = categories.setdefault(
+            cat,
+            {"tests": 0, "exact": 0, "sane": 0, "p_tok": 0, "p_ms": 0.0, "g_tok": 0, "g_ms": 0.0, "p_tps": [], "g_tps": [], "d_n": 0, "d_acc": 0},
+        )
+        b["tests"] += 1
+        b["exact"] += int(r["exact_match"] >= 1.0)
+        b["sane"] += int(bool(r["sane"]))
+        tm = r.get("timings") or {}
+        b["p_tok"] += int(tm.get("prompt_n", 0))
+        b["p_ms"] += float(tm.get("prompt_ms", 0.0))
+        b["g_tok"] += int(tm.get("predicted_n", 0))
+        b["g_ms"] += float(tm.get("predicted_ms", 0.0))
+        if tm.get("prompt_per_second", 0) > 0:
+            b["p_tps"].append(float(tm["prompt_per_second"]))
+        if tm.get("predicted_per_second", 0) > 0:
+            b["g_tps"].append(float(tm["predicted_per_second"]))
+        b["d_n"] += int(tm.get("draft_n", 0))
+        b["d_acc"] += int(tm.get("draft_n_accepted", 0))
+
+    category_summary = {}
+    for cat, b in categories.items():
+        category_summary[cat] = {
+            "tests": b["tests"],
+            "exact_match_count": b["exact"],
+            "sane_count": b["sane"],
+            "prompt_tokens": b["p_tok"],
+            "predicted_tokens": b["g_tok"],
+            "prefill_tps_aggregate": round(b["p_tok"] * 1000.0 / b["p_ms"], 2) if b["p_ms"] > 0 else 0.0,
+            "prefill_tps_median": round(statistics.median(b["p_tps"]), 2) if b["p_tps"] else 0.0,
+            "decode_tps_aggregate": round(b["g_tok"] * 1000.0 / b["g_ms"], 2) if b["g_ms"] > 0 else 0.0,
+            "decode_tps_median": round(statistics.median(b["g_tps"]), 2) if b["g_tps"] else 0.0,
+            "mtp_drafts_offered": b["d_n"],
+            "mtp_drafts_accepted": b["d_acc"],
+        }
+
     loop_failures = [r for r in records if not r["sane"]]
 
     summary = {
@@ -389,9 +450,11 @@ def run_eval(args: argparse.Namespace) -> int:
             "mtp_drafts_offered": total_drafts,
             "mtp_drafts_accepted": total_accepted,
         },
+        "categories": category_summary,
         "lm_eval_metrics": task_metrics,
         "failed_sanity_indices": [
-            {"index": r["index"], "issues": r["loop_issues"]} for r in loop_failures
+            {"index": r["index"], "id": r.get("id", ""), "issues": r["loop_issues"]}
+            for r in loop_failures
         ],
     }
 
@@ -421,11 +484,28 @@ def run_eval(args: argparse.Namespace) -> int:
         f"- **Decode Throughput**: **`{tp['decode_tps_aggregate']:.2f} tok/s` aggregate** (`{tp['decode_tps_median']:.2f} tok/s` median across `{tp['total_predicted_tokens']}` generated tokens; MTP drafts `{tp['mtp_drafts_accepted']}/{tp['mtp_drafts_offered']}`)",
         f"- **Wall Time**: `{summary['wall_seconds']:.1f} s`",
         "",
+        "## Category Summary",
+        "",
+        "| Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | MTP Accepted |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for cat, cs in category_summary.items():
+        pct_em = 100.0 * cs["exact_match_count"] / max(1, cs["tests"])
+        d_pct = 100.0 * cs["mtp_drafts_accepted"] / max(1, cs["mtp_drafts_offered"])
+        report_lines.append(
+            f"| `{cat}` | {cs['tests']} | `{cs['exact_match_count']}/{cs['tests']}` (`{pct_em:.0f}%`) "
+            f"| `{cs['sane_count']}/{cs['tests']}` | {cs['prompt_tokens']} | {cs['predicted_tokens']} "
+            f"| `{cs['prefill_tps_aggregate']:.2f}` / `{cs['prefill_tps_median']:.2f}` "
+            f"| `{cs['decode_tps_aggregate']:.2f}` / `{cs['decode_tps_median']:.2f}` "
+            f"| `{cs['mtp_drafts_accepted']}/{cs['mtp_drafts_offered']}` (`{d_pct:.1f}%`) |"
+        )
+    report_lines.extend([
+        "",
         "## Per-Test Sanity & Output Audit",
         "",
-        "| # | Finish | Prompt Toks | Gen Toks | Prefill tok/s | Decode tok/s | Sane | Final Answer Tail |",
-        "|---:|---|---:|---:|---:|---:|---|---|",
-    ]
+        "| # | ID | Match | Finish | Prompt Toks | Gen Toks | Prefill tok/s | Decode tok/s | Sane | Final Answer |",
+        "|---:|---|---|---|---:|---:|---:|---:|---|---|",
+    ])
     for r in records:
         tm = r.get("timings") or {}
         ans_matches = [
@@ -439,8 +519,9 @@ def run_eval(args: argparse.Namespace) -> int:
             lines_nc = [ln.strip() for ln in (r.get("content") or "").splitlines() if ln.strip()]
             tail = lines_nc[-1] if lines_nc else ""
         tail = tail.replace("|", "\\|")[:64]
+        em_str = "PASS" if r.get("exact_match", 0.0) >= 1.0 else "MISS"
         report_lines.append(
-            f"| {r['index']} | `{r['finish_reason']}` | {tm.get('prompt_n', 0)} | {tm.get('predicted_n', 0)} "
+            f"| {r['index']} | `{r.get('id', '')}` | {em_str} | `{r['finish_reason']}` | {tm.get('prompt_n', 0)} | {tm.get('predicted_n', 0)} "
             f"| {tm.get('prompt_per_second', 0.0):.2f} | {tm.get('predicted_per_second', 0.0):.2f} "
             f"| {'PASS' if r['sane'] else 'FAIL: ' + ','.join(r['loop_issues'])} | `{tail}` |"
         )
@@ -465,8 +546,8 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:9932/v1", help="Upstream OpenAI /v1 base URL")
     ap.add_argument("--model", default="qwen4-xe-mtp", help="Model ID served by upstream")
     ap.add_argument("--tasks", default="qwen4_sanity", help="lm_eval task name")
-    ap.add_argument("--limit", type=int, default=24, help="Max test instances (1..30)")
-    ap.add_argument("--max-gen-toks", type=int, default=1536, help="Max generated tokens per item")
+    ap.add_argument("--limit", type=int, default=40, help="Max test instances (1..200)")
+    ap.add_argument("--max-gen-toks", type=int, default=2048, help="Max generated tokens per item")
     ap.add_argument("--output-dir", default="/work/outputs", help="Directory for summary.json & report.md")
     ap.add_argument("--archive-dir", default="", help="Optional workspace tmp/qwen4-eval/runs archive root")
     args = ap.parse_args()
