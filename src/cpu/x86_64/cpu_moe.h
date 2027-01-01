@@ -71,9 +71,55 @@ static inline void moe_swiglu_apply(float *dst, const float *gs, const float *us
         dst[i] = (g / (1.0f + expf(-g))) * us[i];
     }
 }
+static ENGINE_AVX2 inline int moe_madd8_check_2048_x86(float *dst, const float *const eo[8], const float w[8]) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    __m256i bad = _mm256_setzero_si256();
+    const __m256 vw0 = _mm256_set1_ps(w[0]), vw1 = _mm256_set1_ps(w[1]);
+    const __m256 vw2 = _mm256_set1_ps(w[2]), vw3 = _mm256_set1_ps(w[3]);
+    const __m256 vw4 = _mm256_set1_ps(w[4]), vw5 = _mm256_set1_ps(w[5]);
+    const __m256 vw6 = _mm256_set1_ps(w[6]), vw7 = _mm256_set1_ps(w[7]);
+    const float *e0 = eo[0], *e1 = eo[1], *e2 = eo[2], *e3 = eo[3];
+    const float *e4 = eo[4], *e5 = eo[5], *e6 = eo[6], *e7 = eo[7];
+    for (int d = 0; d < QWEN4_N_EMBD; d += 16) {
+        __m256 y0 = _mm256_loadu_ps(dst + d + 0);
+        __m256 y1 = _mm256_loadu_ps(dst + d + 8);
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw0, _mm256_loadu_ps(e0 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw0, _mm256_loadu_ps(e0 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw1, _mm256_loadu_ps(e1 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw1, _mm256_loadu_ps(e1 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw2, _mm256_loadu_ps(e2 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw2, _mm256_loadu_ps(e2 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw3, _mm256_loadu_ps(e3 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw3, _mm256_loadu_ps(e3 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw4, _mm256_loadu_ps(e4 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw4, _mm256_loadu_ps(e4 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw5, _mm256_loadu_ps(e5 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw5, _mm256_loadu_ps(e5 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw6, _mm256_loadu_ps(e6 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw6, _mm256_loadu_ps(e6 + d + 8)));
+        y0 = _mm256_add_ps(y0, _mm256_mul_ps(vw7, _mm256_loadu_ps(e7 + d + 0)));
+        y1 = _mm256_add_ps(y1, _mm256_mul_ps(vw7, _mm256_loadu_ps(e7 + d + 8)));
+        _mm256_storeu_ps(dst + d + 0, y0);
+        _mm256_storeu_ps(dst + d + 8, y1);
+        bad = _mm256_or_si256(bad,
+                              _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y0), exp_mask), exp_mask));
+        bad = _mm256_or_si256(bad,
+                              _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(y1), exp_mask), exp_mask));
+    }
+    return _mm256_testz_si256(bad, bad) ? 0 : -1;
+}
+
 static inline int moe_madd_check_2048(float *dst, const float *eo, float w) {
     if (qwen4_x86_get_kernels()->has_avx2) return moe_madd_check_2048_x86(dst, eo, w);
     return cpu_madd_check_2048(dst, eo, w);
+}
+
+static inline int moe_madd8_check_2048(float *dst, const float *const eo[8], const float w[8]) {
+    if (qwen4_x86_get_kernels()->has_avx2) return moe_madd8_check_2048_x86(dst, eo, w);
+    for (int k = 0; k < 8; k++) {
+        if (cpu_madd_check_2048(dst, eo[k], w[k]) != 0) return -1;
+    }
+    return 0;
 }
 
 static inline int cpu_fuse_shared(size_t n) {

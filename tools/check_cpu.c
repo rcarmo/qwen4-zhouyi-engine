@@ -851,6 +851,43 @@ static int test_b2_numerics(void) {
             ASSERT_TRUE(fabsf(d2_g[i] - c2_e8[i]) < 1e-4f, "dual q2k gate matches exact");
             ASSERT_TRUE(fabsf(d4_g[i] - c4_e8[i]) < 1e-4f, "dual q4k gate matches exact");
         }
+        /* Verify M=1..3 mx4 specialization (quad M=1, unrolled M=2, M=3) & M>=4 mm_pack8 boundary */
+        {
+            float s2_g[3 * 8], s2_u[3 * 8], s4_g[3 * 8], s4_u[3 * 8];
+            for (size_t r = 0; r < 3u; r++) {
+                ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k + r * 2u * 292u, tq2_w, tq2_w + 4u * 2u * 84u,
+                                                         s2_g + r * 8u, s2_u + r * 8u, 1u, 8u, tk) == 0, "dual q2k M=1");
+                ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k + r * 2u * 292u, tq4_w, tq4_w + 4u * 2u * 144u,
+                                                         s4_g + r * 8u, s4_u + r * 8u, 1u, 8u, tk) == 0, "dual q4k M=1");
+            }
+            for (size_t m = 2u; m <= 3u; m++) {
+                float m2_g[3 * 8], m2_u[3 * 8], m4_g[3 * 8], m4_u[3 * 8];
+                ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w + 4u * 2u * 84u,
+                                                         m2_g, m2_u, m, 8u, tk) == 0, "dual q2k M=2..3");
+                ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k, tq4_w, tq4_w + 4u * 2u * 144u,
+                                                         m4_g, m4_u, m, 8u, tk) == 0, "dual q4k M=2..3");
+#if defined(__x86_64__)
+                ASSERT_TRUE(memcmp(m2_g, s2_g, m * 8u * sizeof(float)) == 0 &&
+                            memcmp(m2_u, s2_u, m * 8u * sizeof(float)) == 0, "dual q2k M=1..3 bitwise row-invariant");
+                ASSERT_TRUE(memcmp(m4_g, s4_g, m * 8u * sizeof(float)) == 0 &&
+                            memcmp(m4_u, s4_u, m * 8u * sizeof(float)) == 0, "dual q4k M=1..3 bitwise row-invariant");
+#else
+                for (size_t i = 0; i < m * 8u; i++) {
+                    ASSERT_TRUE(fabsf(m2_g[i] - s2_g[i]) < 1e-4f && fabsf(m2_u[i] - s2_u[i]) < 1e-4f, "dual q2k M=2..3");
+                    ASSERT_TRUE(fabsf(m4_g[i] - s4_g[i]) < 1e-4f && fabsf(m4_u[i] - s4_u[i]) < 1e-4f, "dual q4k M=2..3");
+                }
+#endif
+            }
+            float m4_g[4 * 8], m4_u[4 * 8], m4_4g[4 * 8], m4_4u[4 * 8];
+            ASSERT_TRUE(matmul_dual_q2k_q8k_prequant(tx_q8k, tq2_w, tq2_w + 4u * 2u * 84u,
+                                                     m4_g, m4_u, 4u, 8u, tk) == 0, "dual q2k M=4");
+            ASSERT_TRUE(matmul_dual_q4k_q8k_prequant(tx_q8k, tq4_w, tq4_w + 4u * 2u * 144u,
+                                                     m4_4g, m4_4u, 4u, 8u, tk) == 0, "dual q4k M=4");
+            for (size_t i = 0; i < 4u * 8u; i++) {
+                ASSERT_TRUE(fabsf(m4_g[i] - c2_e8[i]) < 1e-4f, "dual q2k M=4 matches exact");
+                ASSERT_TRUE(fabsf(m4_4g[i] - c4_e8[i]) < 1e-4f, "dual q4k M=4 matches exact");
+            }
+        }
         /* #9 decision fixture: same expert weights and same arithmetic shape,
          * but differing input bytes must not be treated as a reusable result.
          * This calls the real dual expert projection; no runtime work is skipped. */

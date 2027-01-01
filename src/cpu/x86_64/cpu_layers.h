@@ -1043,7 +1043,12 @@ static inline float cpu_index_dot(const float *q, const float *k) {
     if (qwen4_x86_get_kernels()->has_avx2) return dot128_f32_x86(q, k);
     return cpu_dot128_f32(q, k);
 }
-#define cpu_dot128_f32 cpu_index_dot
+
+static inline float dispatch_dot128_f32(const float *q, const float *k) {
+    if (qwen4_compact_hc_enabled() && qwen4_x86_get_kernels()->has_avx2) return dot128_f32_x86(q, k);
+    return cpu_dot128_f32(q, k);
+}
+#define cpu_dot128_f32 dispatch_dot128_f32
 
 static inline void dispatch_wy_decay(float *d, float *l, const double *gamma, const float *inv, const float *kk,
                                      int b, float beta, float eg, int fast) {
@@ -1238,7 +1243,7 @@ static inline void dispatch_ssm_conv1d_128(float *dst, const float *s0, const fl
 #define cpu_ssm_conv1d_128 dispatch_ssm_conv1d_128
 static inline void dispatch_ssm_l2norm_128(float *dst, float eps, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         ssm_l2norm_128_x86(dst, eps);
         return;
     }
@@ -1331,7 +1336,7 @@ static inline void dispatch_wy_gemm_4x4(const float *s0, const float *s1, const 
                                         const float *q0, const float *q1, const float *q2, const float *q3,
                                         float *o0, float *o1, float *o2, float *o3, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         wy_gemm_4x4_x86(s0, s1, s2, s3, q0, q1, q2, q3, o0, o1, o2, o3);
         return;
     }
@@ -1342,7 +1347,7 @@ static inline void dispatch_wy_gemm_4x4(const float *s0, const float *s1, const 
 static inline void dispatch_wy_delta_row(float Delta[64][128], const float *v_row, const float *p_row,
                                          const float *L_row, int b, float bt, float eg, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         wy_delta_row_x86(Delta, v_row, p_row, L_row, b, bt, eg);
         return;
     }
@@ -1353,7 +1358,7 @@ static inline void dispatch_wy_delta_row(float Delta[64][128], const float *v_ro
 static inline void dispatch_wy_kq_l_row(float *L_row, const float *D_row, const float *KQ_row, int b,
                                         int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         wy_kq_l_row_x86(L_row, D_row, KQ_row, b);
         return;
     }
@@ -1364,7 +1369,7 @@ static inline void dispatch_wy_kq_l_row(float *L_row, const float *D_row, const 
 static inline void dispatch_wy_core_row(float *core_ht, const float *p_row, float Delta[64][128],
                                         const float *L_row, int b, float eg, float inv_sqrt_dim, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         wy_core_row_x86(core_ht, p_row, Delta, L_row, b, eg, inv_sqrt_dim);
         return;
     }
@@ -1375,7 +1380,7 @@ static inline void dispatch_wy_core_row(float *core_ht, const float *p_row, floa
 static inline void dispatch_wy_rank_b_update(float *h_work, const float *s_prev, float K_blk[64][128],
                                              float Delta[64][128], int B, int j, float eg_end, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         wy_rank_b_update_x86(h_work, s_prev, K_blk, Delta, B, j, eg_end);
         return;
     }
@@ -1385,7 +1390,7 @@ static inline void dispatch_wy_rank_b_update(float *h_work, const float *s_prev,
 #define cpu_wy_rank_b_update dispatch_wy_rank_b_update
 static inline void dispatch_wy_scale_delta_128(float *row, float ds, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         wy_scale_delta_128_x86(row, ds);
         return;
     }
@@ -1481,7 +1486,7 @@ static inline void dispatch_qsa_acc1_v_f64(double *acc, const uint16_t *v, doubl
 #define cpu_qsa_acc1_v_f64 dispatch_qsa_acc1_v_f64
 static inline float dispatch_dot2048_f32(const float *a, const float *b, int fast_approx) {
     const qwen4_x86_kernels *kernels = qwen4_x86_get_kernels();
-    if (kernels->has_avx2) {
+    if (fast_approx && kernels->has_avx2) {
         return dot2048_f32_x86(a, b);
     }
     return cpu_dot2048_f32(a, b, fast_approx);

@@ -785,9 +785,9 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
             engine_expert_release(ctx, bypass, block_idx, eid, EXPERT_COMP_GATE);
         }
         if (any_exp_fail) return -1;
-        for (int k = 0; k < QWEN4_TOP_K; k++) {
-            if (moe_madd_check_2048(ffn_out, exp_out[k], sel_w[k]) != 0) return -1;
-        }
+        const float *eo_ptrs[QWEN4_TOP_K];
+        for (int k = 0; k < QWEN4_TOP_K; k++) eo_ptrs[k] = exp_out[k];
+        if (moe_madd8_check_2048(ffn_out, eo_ptrs, sel_w) != 0) return -1;
         return 0;
     }
 
@@ -883,6 +883,16 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
                 const size_t g_rb = ggml_weight_row_bytes(blk->gate_exp_type, QWEN4_N_EMBD);
                 const size_t u_rb = ggml_weight_row_bytes(blk->up_exp_type,   QWEN4_N_EMBD);
                 const size_t d_rb = ggml_weight_row_bytes(blk->down_exp_type, QWEN4_FFN_EXP);
+                size_t u_lpt[32];
+                for (size_t u = 0; u < n_act; u++) {
+                    size_t kc = offs_s[u + 1] - offs_s[u];
+                    size_t j = u;
+                    while (j > 0 && (offs_s[u_lpt[j - 1] + 1] - offs_s[u_lpt[j - 1]]) < kc) {
+                        u_lpt[j] = u_lpt[j - 1];
+                        j--;
+                    }
+                    u_lpt[j] = u;
+                }
                 cpu_shared_ws shared;
                 if (fused_sh_s) cpu_shared_init(&shared, ffn_in, n_rows);
 #ifdef _OPENMP
@@ -900,7 +910,7 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 #pragma omp for schedule(dynamic, 1) nowait
 #endif
                     for (size_t ut = 0; ut < n_act * 4u; ut++) {
-                        size_t u = ut / 4u, s = ut % 4u;
+                        size_t u = u_lpt[ut / 4u], s = ut % 4u;
                         size_t off = offs_s[u], cnt = offs_s[u + 1] - off;
                         size_t r0 = s * 128u;
                         float gs[16 * 128], us[16 * 128];
@@ -944,16 +954,24 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 #endif
                     for (size_t ut = 0; ut < n_act * 4u; ut++) {
                         if (fail_s) continue;
-                        size_t u = ut / 4u, s = ut % 4u;
+                        size_t u = u_lpt[ut / 4u], s = ut % 4u;
                         size_t off = offs_s[u], cnt = offs_s[u + 1] - off;
                         size_t r0 = s * 512u;
-                        float ds[16 * 512];
-                        if (matmul_q8k_any_prequant(act_qs + off * q8k_act_rb, dw_s[u] + r0 * d_rb,
-                                                    blk->down_exp_type, ds, cnt, 512u, QWEN4_FFN_EXP) != 0) {
-                            fail_s = 1;
+                        if (cnt == 1u) {
+                            if (matmul_q8k_any_prequant(act_qs + off * q8k_act_rb, dw_s[u] + r0 * d_rb,
+                                                        blk->down_exp_type, exp_res + off * QWEN4_N_EMBD + r0,
+                                                        1u, 512u, QWEN4_FFN_EXP) != 0) {
+                                fail_s = 1;
+                            }
                         } else {
-                            for (size_t r = 0; r < cnt; r++) {
-                                memcpy(exp_res + (off + r) * QWEN4_N_EMBD + r0, ds + r * 512u, 512u * sizeof(float));
+                            float ds[16 * 512];
+                            if (matmul_q8k_any_prequant(act_qs + off * q8k_act_rb, dw_s[u] + r0 * d_rb,
+                                                        blk->down_exp_type, ds, cnt, 512u, QWEN4_FFN_EXP) != 0) {
+                                fail_s = 1;
+                            } else {
+                                for (size_t r = 0; r < cnt; r++) {
+                                    memcpy(exp_res + (off + r) * QWEN4_N_EMBD + r0, ds + r * 512u, 512u * sizeof(float));
+                                }
                             }
                         }
                     }
@@ -983,11 +1001,11 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 
         for (size_t t = 0; t < n_rows; t++) {
             float *dst = ffn_out + t * QWEN4_N_EMBD;
+            const float *eo_ptrs[QWEN4_TOP_K];
             for (int k = 0; k < QWEN4_TOP_K; k++) {
-                float w = sel_w[t * QWEN4_TOP_K + k];
-                const float *eo = exp_res + slot_p[t][k] * QWEN4_N_EMBD;
-                if (moe_madd_check_2048(dst, eo, w) != 0) return -1;
+                eo_ptrs[k] = exp_res + slot_p[t][k] * QWEN4_N_EMBD;
             }
+            if (moe_madd8_check_2048(dst, eo_ptrs, sel_w + t * QWEN4_TOP_K) != 0) return -1;
         }
         return 0;
     }
