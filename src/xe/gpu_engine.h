@@ -15,11 +15,27 @@ typedef struct {
     const qwen4_xe_route *cpu_route;
     size_t cpu_count;
     float *cpu_parts;
+#if QWEN4_TRACE_MOE_WORKERS
+    qwen4_moe_trace *trace;
+#endif
 } xe_shared_job;
 
 static int xe_shared_cb(void *opaque) {
     xe_shared_job *s = (xe_shared_job *)opaque;
+#if QWEN4_TRACE_MOE_WORKERS
+    qwen4_moe_trace *t = s->trace;
+    if (t) {
+        t->called = 1;
+        t->start = qwen4_trace_now_ms();
+    }
+#endif
     if (shared_expert_run_rows(&s->blk->shared_expert, s->in, s->rows, s->out) != 0) return -1;
+#if QWEN4_TRACE_MOE_WORKERS
+    if (t) {
+        t->shared_end = t->routed_start = t->end = qwen4_trace_now_ms();
+        t->success = s->cpu_count == 0;
+    }
+#endif
     if (s->cpu_count == 0 || !s->cpu_route || !s->cpu_parts) return 0;
 
     /* Run sparse tail experts across all 12 CPU cores concurrently while Iris Xe
@@ -32,8 +48,20 @@ static int xe_shared_cb(void *opaque) {
         size_t j = i + 1;
         while (j < s->cpu_count && s->cpu_route[j].expert == s->cpu_route[i].expert) j++;
         span_off[++n_spans] = j;
+#if QWEN4_TRACE_MOE_WORKERS
+        if (t) {
+            size_t n = j - i;
+            t->hist[n == 1 ? 0 : n <= 4 ? 1 : n <= 8 ? 2 : n <= 16 ? 3 : n <= 24 ? 4 : n <= 32 ? 5 : 6]++;
+        }
+#endif
         i = j;
     }
+#if QWEN4_TRACE_MOE_WORKERS
+    if (t) {
+        t->spans = n_spans;
+        t->routed_start = qwen4_trace_now_ms();
+    }
+#endif
 
     int fail = 0;
 #ifdef _OPENMP
@@ -43,24 +71,70 @@ static int xe_shared_cb(void *opaque) {
         const size_t b0 = span_off[sp];
         const size_t cnt = span_off[sp + 1] - b0;
         const unsigned eid = s->cpu_route[b0].expert;
+#if QWEN4_TRACE_MOE_WORKERS
+        qwen4_moe_worker *worker = NULL;
+        double begin = 0;
+        if (t) {
+            int tid = 0, nth = 1;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+            nth = omp_get_num_threads();
+#endif
+            if (sp == 0) t->nth = nth; /* single writer; read after join */
+            if (nth <= QWEN4_MOE_TRACE_CAP) {
+                worker = &t->workers[tid];
+                begin = qwen4_trace_now_ms();
+                if (!worker->spans) {
+                    worker->first = begin;
+                    worker->cpu_first = qwen4_trace_cpu_id();
+                }
+                worker->spans++;
+                worker->rows += cnt;
+                /* Route geometry only, not a count of executed VNNI instructions. */
+                if (cnt == 1) worker->singles++;
+                else worker->multi_groups8 += (cnt + 7) / 8;
+            }
+        }
+#endif
         uint8_t q8k_stk[32u * (QWEN4_N_EMBD / 256u) * 292u];
         uint8_t *gq = cnt <= 32u ? q8k_stk : malloc(cnt * q8k_in_row);
         if (!gq) {
             fail = 1;
             continue;
         }
+#if QWEN4_TRACE_MOE_WORKERS
+        double gather = worker ? qwen4_trace_now_ms() : 0;
+#endif
         for (size_t r = 0; r < cnt; r++) {
             memcpy(gq + r * q8k_in_row, s->c_q8k + (size_t)s->cpu_route[b0 + r].token * q8k_in_row, q8k_in_row);
         }
+#if QWEN4_TRACE_MOE_WORKERS
+        if (worker) qwen4_moe_elapsed(&worker->gather_ms, &gather);
+#endif
         const uint8_t *gw = s->blk->gate_exps + (size_t)eid * s->blk->gate_exp_stride;
         const uint8_t *uw = s->blk->up_exps + (size_t)eid * s->blk->up_exp_stride;
         const uint8_t *dw = s->blk->down_exps + (size_t)eid * s->blk->down_exp_stride;
         if (run_packed_expert_rows(gq, cnt, gw, s->blk->gate_exp_type, uw, s->blk->up_exp_type, dw,
-                                   s->blk->down_exp_type, s->cpu_parts + b0 * QWEN4_N_EMBD) != 0) {
+                                   s->blk->down_exp_type, s->cpu_parts + b0 * QWEN4_N_EMBD MOE_TRACE_ARG(worker)) != 0) {
             fail = 1;
         }
         if (gq != q8k_stk) free(gq);
+#if QWEN4_TRACE_MOE_WORKERS
+        if (worker) {
+            /* Dynamic scheduling: sample each span end, retain the last only.
+             * Matching endpoints do not rule out intermediate migration. */
+            worker->cpu_last = qwen4_trace_cpu_id();
+            worker->last = qwen4_trace_now_ms();
+            worker->span_ms += worker->last - begin;
+        }
+#endif
     }
+#if QWEN4_TRACE_MOE_WORKERS
+    if (t) {
+        t->end = qwen4_trace_now_ms();
+        t->success = !fail;
+    }
+#endif
     return fail ? -1 : 0;
 }
 
@@ -147,6 +221,11 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
         }
         const int use_coop_split = (chunk >= 96u && chunk_gpu_pct < 100u && ctx->moe_all_exp_out != NULL);
 
+#if QWEN4_TRACE_MOE_WORKERS
+        qwen4_moe_trace sample;
+        qwen4_moe_trace *trace = qwen4_trace_moe_workers_enabled() ? &sample : NULL;
+        if (trace) *trace = (qwen4_moe_trace){0};
+#endif
         if (!use_coop_split) {
             size_t off_e[QWEN4_N_EXPERTS];
             size_t acc = 0;
@@ -160,9 +239,18 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
                 route[p] = (qwen4_xe_route){(uint32_t)(i / QWEN4_TOP_K), e};
                 slots[p] = i;
             }
+#if QWEN4_TRACE_MOE_WORKERS
+            xe_shared_job job = {.blk = blk, .in = c_in, .rows = chunk, .out = c_out, .trace = trace};
+            if (trace) trace->dispatch = qwen4_trace_now_ms();
+            int result = qwen4_xe_moe_block_ex(c_q8k, chunk, weights, max_e + 1u, route, tot, q4k_gu, slots, c_w,
+                                               c_out, NULL, NULL, xe_shared_cb, &job);
+            if (trace) qwen4_trace_moe_emit(trace, r0, chunk, 0, result);
+            if (result != 0) {
+#else
             xe_shared_job job = {blk, c_in, chunk, c_out, NULL, NULL, 0, NULL};
             if (qwen4_xe_moe_block_ex(c_q8k, chunk, weights, max_e + 1u, route, tot, q4k_gu, slots, c_w, c_out,
                                       NULL, NULL, xe_shared_cb, &job) != 0) {
+#endif
                 rc = 1;
                 break;
             }
@@ -229,8 +317,17 @@ static int xe_run_moe_chunks(forward_pass_ctx *ctx, const qwen4_block_ctx *blk, 
             .cpu_count = tot - gpu_count,
             .cpu_parts = cpu_parts_buf,
         };
+#if QWEN4_TRACE_MOE_WORKERS
+        job.trace = trace;
+        if (trace) trace->dispatch = qwen4_trace_now_ms();
+        int result = qwen4_xe_moe_coop_reduce_ex(c_q8k, chunk, weights, max_gpu_e + 1u, route, gpu_count, q4k_gu,
+                                                cpu_parts_buf, slot_to_p, c_w, c_out, xe_shared_cb, &job);
+        if (trace) qwen4_trace_moe_emit(trace, r0, chunk, job.cpu_count, result);
+        if (result != 0) {
+#else
         if (qwen4_xe_moe_coop_reduce_ex(c_q8k, chunk, weights, max_gpu_e + 1u, route, gpu_count, q4k_gu,
                                         cpu_parts_buf, slot_to_p, c_w, c_out, xe_shared_cb, &job) != 0) {
+#endif
             rc = 1;
             break;
         }

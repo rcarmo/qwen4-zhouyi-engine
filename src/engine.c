@@ -535,10 +535,19 @@ int engine_embed_token(const forward_pass_ctx *ctx, int token_id, float *out_emb
                                 (size_t) ctx->hidden_dim);
 }
 
+/* Only the cooperative callback supplies a worker. No global worker context. */
+#if QWEN4_TRACE_MOE_WORKERS
+#define MOE_TRACE_ARG(x) , x
+#define MOE_TRACE_MARK(field) do { if (worker) qwen4_moe_elapsed(&worker->field, &stage); } while (0)
+#else
+#define MOE_TRACE_ARG(x)
+#define MOE_TRACE_MARK(field) ((void)0)
+#endif
 static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
                                   const uint8_t *gw, uint32_t gw_type,
                                   const uint8_t *uw, uint32_t uw_type,
-                                  const uint8_t *dw, uint32_t dw_type, float *out_rows) {
+                                  const uint8_t *dw, uint32_t dw_type, float *out_rows
+                                  MOE_TRACE_ARG(qwen4_moe_worker *worker)) {
     const size_t q8k_act_row = (QWEN4_FFN_EXP / 256u) * 292u;
     float gate_stack[32 * QWEN4_FFN_EXP];
     float up_stack[32 * QWEN4_FFN_EXP];
@@ -550,6 +559,9 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
     uint8_t *act_q8k  = cnt <= 32 ? aq8_stack  : malloc(cnt * q8k_act_row);
     int rc = -1;
     if (!gw || !uw || !dw || !gate_out || !up_out || !act || !act_q8k) goto out;
+#if QWEN4_TRACE_MOE_WORKERS
+    double stage = worker ? qwen4_trace_now_ms() : 0;
+#endif
     if (gw_type == uw_type && gw_type == GGML_T_Q2_K) {
         if (matmul_dual_q2k_q8k_prequant(x_q8k, gw, uw, gate_out, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0)
             goto out;
@@ -560,17 +572,22 @@ static int run_packed_expert_rows(const uint8_t *x_q8k, size_t cnt,
                matmul_q8k_any_prequant(x_q8k, uw, uw_type, up_out, cnt, QWEN4_FFN_EXP, QWEN4_N_EMBD) != 0) {
         goto out;
     }
+    MOE_TRACE_MARK(gate_up_ms);
     moe_swiglu_apply(act, gate_out, up_out, cnt * QWEN4_FFN_EXP);
     if (ggml_is_q8k_type(dw_type)) {
         for (size_t r = 0; r < cnt; r++) {
             q8k_quant_row(act + r * QWEN4_FFN_EXP, act_q8k + r * q8k_act_row, QWEN4_FFN_EXP);
         }
+        MOE_TRACE_MARK(act_quant_ms);
         if (matmul_q8k_any_prequant(act_q8k, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0)
             goto out;
     } else {
+        MOE_TRACE_MARK(act_quant_ms);
         if (matmul_any_f32(act, dw, dw_type, out_rows, cnt, QWEN4_N_EMBD, QWEN4_FFN_EXP) != 0) goto out;
     }
+    MOE_TRACE_MARK(down_ms);
     for (size_t d = 0; d < cnt * QWEN4_N_EMBD; d++) if (!isfinite(out_rows[d])) goto out;
+    MOE_TRACE_MARK(finite_ms);
     rc = 0;
 out:
     if (gate_out != gate_stack) free(gate_out);
@@ -580,11 +597,13 @@ out:
     return rc;
 }
 
+#undef MOE_TRACE_MARK
+
 static int run_packed_expert(const uint8_t *x_q8k,
                              const uint8_t *gw, uint32_t gw_type,
                              const uint8_t *uw, uint32_t uw_type,
                              const uint8_t *dw, uint32_t dw_type, float *out_2048) {
-    return run_packed_expert_rows(x_q8k, 1, gw, gw_type, uw, uw_type, dw, dw_type, out_2048);
+    return run_packed_expert_rows(x_q8k, 1, gw, gw_type, uw, uw_type, dw, dw_type, out_2048 MOE_TRACE_ARG(NULL));
 }
 
 #include "gpu_engine.h"
@@ -948,7 +967,7 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
                     size_t cnt = offs_s[u + 1] - off;
                     if (run_packed_expert_rows(grp_q8k + off * q8k_row, cnt,
                                                gw_s[u], blk->gate_exp_type, uw_s[u], blk->up_exp_type, dw_s[u], blk->down_exp_type,
-                                               exp_res + off * QWEN4_N_EMBD) != 0) {
+                                               exp_res + off * QWEN4_N_EMBD MOE_TRACE_ARG(NULL)) != 0) {
                         fail_s = 1;
                     }
                 }

@@ -3,6 +3,7 @@
 
 #include <immintrin.h>
 #include "quant_simd.h"
+#include "wy_crossover_probe.h"
 #define LAYERS_AVX2 __attribute__((target("avx2,f16c,fma")))
 static LAYERS_AVX2 inline float hsum256_ps(__m256 v) {
     __m128 l = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));

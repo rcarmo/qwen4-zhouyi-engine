@@ -18,6 +18,41 @@ void qwen4_trace_event(const char *event, double start, const char *fields, ...)
 #endif
     ;
 
+#ifndef QWEN4_TRACE_MOE_WORKERS
+#define QWEN4_TRACE_MOE_WORKERS 0
+#endif
+#if QWEN4_TRACE_MOE_WORKERS || (defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS)
+int qwen4_trace_cpu_id(void);
+#endif
+
+#if QWEN4_TRACE_MOE_WORKERS
+/* Per-dispatch storage, never shared across calls. Only worker elapsed sums
+ * (including stalls), not thread CPU time or additive callback wall time. */
+enum { QWEN4_MOE_TRACE_CAP = 12 };
+typedef struct {
+    _Alignas(64) double first;
+    double last, span_ms;
+    double gather_ms, gate_up_ms, act_quant_ms, down_ms, finite_ms;
+    size_t spans, rows, singles, multi_groups8;
+    int cpu_first, cpu_last;
+} qwen4_moe_worker;
+_Static_assert(_Alignof(qwen4_moe_worker) == 64 && sizeof(qwen4_moe_worker) == 128,
+               "each MoE worker must own two cache lines");
+typedef struct {
+    double dispatch, start, shared_end, routed_start, end;
+    size_t spans, hist[7]; /* 1, 2–4, 5–8, 9–16, 17–24, 25–32, >32 */
+    int called, success, nth;
+    qwen4_moe_worker workers[QWEN4_MOE_TRACE_CAP];
+} qwen4_moe_trace;
+int qwen4_trace_moe_workers_enabled(void);
+void qwen4_trace_moe_emit(const qwen4_moe_trace *t, size_t offset, size_t rows, size_t routes, int rc);
+static inline void qwen4_moe_elapsed(double *sum, double *start) {
+    const double now = qwen4_trace_now_ms();
+    *sum += now - *start;
+    *start = now;
+}
+#endif
+
 /* Diagnostic builds only: wrap the synchronous dispatch after trace_shape.
  * Workers fill disjoint slots. Only the caller emits, after provider unlock. */
 #if defined(QWEN4_TRACE_Q8_WORKERS) && QWEN4_TRACE_Q8_WORKERS
@@ -41,7 +76,6 @@ _Static_assert(_Alignof(qwen4_q8_chunk) == 64 && sizeof(qwen4_q8_chunk) % 64 == 
 int qwen4_trace_q8_workers_enabled(void);
 void qwen4_trace_q8_begin(void);
 void qwen4_trace_q8_end(void);
-int qwen4_trace_cpu_id(void);
 extern _Thread_local size_t qwen4_trace_q8_ldc;
 qwen4_q8_chunk *qwen4_trace_q8_chunk(size_t m0, size_t rows, size_t cols, int capacity);
 #else

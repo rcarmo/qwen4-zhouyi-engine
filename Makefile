@@ -303,6 +303,50 @@ check-q8-verify: $(BUILD)/check_q8_verify
 check-offline: check-xe-q8-schedule check-q8-verify
 endif
 
+# Isolated synchronous mock: no GPU/NPU libraries or regular graph objects.
+MOE_TRACE_CHECKS := $(BUILD)/check_xe_moe_trace-0 $(BUILD)/check_xe_moe_trace-1
+$(MOE_TRACE_CHECKS): $(BUILD)/check_xe_moe_trace-%: tools/check_xe_moe_trace.c | $(BUILD)
+	$(CC) -Isrc/cpu/generic -Isrc/xe -Isrc/accel_none/npu $(CFLAGS) -UNDEBUG -DQWEN4_HAVE_XE \
+		-UQWEN4_TRACE_MOE_WORKERS -DQWEN4_TRACE_MOE_WORKERS=$* -ffunction-sections -fdata-sections \
+		-Wl,--gc-sections -o $@ $< -lm -pthread -fopenmp
+-include $(addsuffix .d,$(MOE_TRACE_CHECKS))
+.PHONY: check-xe-moe-trace
+check-xe-moe-trace: $(MOE_TRACE_CHECKS)
+	$(RUN_ENV) && python3 -B tools/check_xe_moe_trace.py $^
+
+# Synthetic WY recurrence with projection wraps and a test-owned trace sink.
+# Select CPU-only providers and keep both probe variants out of regular links.
+WY_CHECK_DIR := $(OBJDIR)/wy-workers
+WY_CHECKS := $(addprefix $(WY_CHECK_DIR)/check_wy_workers-,0 1)
+WY_CHECK_OBJS := $(addprefix $(WY_CHECK_DIR)/,gguf.o quant.o quant_generic.o $(CPU_SRCS_$(CPU_ISA):src/%.c=%.o))
+WY_LAYER_OBJS := $(addprefix $(WY_CHECK_DIR)/layers-,0.o 1.o)
+WY_FIXTURE_OBJS := $(addprefix $(WY_CHECK_DIR)/fixture-,0.o 1.o)
+WY_CHECK_FLAGS := -Isrc/cpu/$(CPU_ISA) -Isrc/accel_none/npu -Isrc/accel_none/gpu $(CFLAGS) \
+	-UQWEN4_HAVE_XE -UQWEN4_TRACE_Q8_WORKERS -UQWEN4_TRACE_MOE_WORKERS -UQWEN4_TRACE_WY_WORKERS \
+	-MMD -MP -ffunction-sections -fdata-sections
+
+$(WY_CHECK_OBJS): $(WY_CHECK_DIR)/%.o: src/%.c Makefile | $(OBJDIR)
+	@mkdir -p $(@D)
+	$(CC) $(WY_CHECK_FLAGS) -c -o $@ $<
+
+$(WY_LAYER_OBJS): $(WY_CHECK_DIR)/layers-%.o: src/layers.c Makefile | $(OBJDIR)
+	@mkdir -p $(@D)
+	$(CC) $(WY_CHECK_FLAGS) -DQWEN4_TRACE_WY_WORKERS=$* -c -o $@ $<
+
+$(WY_FIXTURE_OBJS): $(WY_CHECK_DIR)/fixture-%.o: tools/check_wy_workers.c Makefile | $(OBJDIR)
+	@mkdir -p $(@D)
+	$(CC) $(WY_CHECK_FLAGS) -DQWEN4_TRACE_WY_WORKERS=$* -c -o $@ $<
+
+$(WY_CHECKS): $(WY_CHECK_DIR)/check_wy_workers-%: $(WY_CHECK_DIR)/fixture-%.o $(WY_CHECK_DIR)/layers-%.o $(WY_CHECK_OBJS)
+	$(CC) $(CFLAGS) -Wl,--gc-sections,--wrap=matmul_bf16_f32,--wrap=matmul_any_f32 -o $@ $^ -lm -pthread -fopenmp
+
+-include $(WY_CHECK_OBJS:.o=.d) $(WY_LAYER_OBJS:.o=.d) $(WY_FIXTURE_OBJS:.o=.d)
+.PHONY: check-wy-workers
+check-wy-workers: $(WY_CHECKS)
+	$(RUN_ENV) && for fixture in $^; do \
+		env -u OMP_THREAD_LIMIT -u OMP_PROC_BIND -u OMP_PLACES -u GOMP_CPU_AFFINITY GOMP_SPINCOUNT=20000 "$$fixture" || exit $$?; \
+	done
+
 # Pure Xe balance policy checks run even when the Xe backend is disabled.
 $(BUILD)/check_xe_balance: $(OBJDIR)/check_xe_balance.tool.o | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
