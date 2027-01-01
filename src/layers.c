@@ -2534,9 +2534,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
 
                     for (int t = 0; t < seq_len; t++) {
                         const float *src_row = (t == 0) ? (h_init + r_off)
-                                             : ((tree_fork && t == 2)
-                                                ? (snap_bases[0] + (size_t) h * head_elems + r_off)
-                                                : row_l1);
+                                             : ((tree_fork && t == 2) ? branch2_row : row_l1);
                         float *cur_dst = (tree_fork && t == 2) ? branch2_row : row_l1;
                         const float *conv_t = conv + (size_t) t * QWEN4_SSM_CONV_CHANNELS;
                         const float gate_ht = gates[(size_t) t * QWEN4_SSM_V_HEADS + h];
@@ -2561,6 +2559,9 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
                                 }
                             }
                             next_s++;
+                        }
+                        if (tree_fork && t == 0) {
+                            memcpy(branch2_row, row_l1, sizeof(branch2_row));
                         }
                     }
                     if (prof) {

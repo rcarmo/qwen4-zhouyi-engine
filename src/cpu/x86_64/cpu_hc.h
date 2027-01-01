@@ -147,10 +147,10 @@ static inline int cpu_try_hc(hc_ctx *ctx, const float *streams, size_t n_tokens,
                 return nonfinite ? -1 : 0;
             }
 
-/* Prefill (T > 4): L3-resident 64-token strip-mined column-parallel kernel!
- * Keeps `xn_st` + `xn_pk` (~3.1 MiB) 100% inside the 12 MiB shared L3 alongside Iris Xe,
- * and fuses RMSNorm + SmoothQuant + AVX2 Q8_0 quantisation! */
-#define HC_STRIP_T 64u
+/* Prefill (T > 4): 256-token strip-mined column-parallel kernel!
+ * Cuts 360 MiB HC weight DRAM reads, wu_l1 unpacks and OpenMP barriers by 4x vs T=64
+ * while keeping per-thread [256][8] accumulators (24 KiB) inside Gracemont's 32 KiB L1d! */
+#define HC_STRIP_T 256u
             static int g_hc_ws_busy = 0;
             static uint8_t *g_hc_ws_buf = NULL;
             const size_t n_m8_cap = HC_STRIP_T / 8u;

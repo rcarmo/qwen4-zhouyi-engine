@@ -598,17 +598,21 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
 #else
                 int tid = 0, nth = 1;
 #endif
-                size_t kt_beg = 0, kt_end = (size_t) QWEN4_TOP_K * 4u;
-                qwen4_omp_range((size_t) QWEN4_TOP_K * 4u, tid, nth, &kt_beg, &kt_end);
-                for (size_t ktu = kt_beg; ktu < kt_end; ktu++) {
+                const int is_q2_gu = (mtp->gate_exp_type == GGML_T_Q2_K && mtp->up_exp_type == GGML_T_Q2_K);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1) nowait
+#endif
+                for (size_t ktu = 0; ktu < (size_t) QWEN4_TOP_K * 4u; ktu++) {
                     int k = (int)(ktu / 4u), s = (int)(ktu % 4u);
                     int eid = sel_ids[t * QWEN4_TOP_K + k];
                     size_t r0 = (size_t) s * 128u;
                     const uint8_t *gw = mtp->gate_exps + (size_t) eid * mtp->gate_exp_stride + r0 * gu_rb;
                     const uint8_t *uw = mtp->up_exps   + (size_t) eid * mtp->up_exp_stride   + r0 * gu_rb;
                     float gs[128], us[128];
-                    if (matmul_q8k_any_prequant(x_q8k, gw, mtp->gate_exp_type, gs, 1, 128u, QWEN4_N_EMBD) != 0 ||
-                        matmul_q8k_any_prequant(x_q8k, uw, mtp->up_exp_type,   us, 1, 128u, QWEN4_N_EMBD) != 0) {
+                    int gu_rc = is_q2_gu
+                                    ? matmul_dual_q2k_q8k_prequant(x_q8k, gw, uw, gs, us, 1u, 128u, QWEN4_N_EMBD)
+                                    : matmul_dual_q4k_q8k_prequant(x_q8k, gw, uw, gs, us, 1u, 128u, QWEN4_N_EMBD);
+                    if (gu_rc != 0) {
                         any_m_fail = 1;
                     } else {
                         spec_swiglu_apply(&act_m[k][r0], gs, us, 128u);
@@ -622,8 +626,9 @@ static int mtp_run_moe(const qwen4_mtp_ctx *mtp, const float *ffn_in,
                 }
 #ifdef _OPENMP
 #pragma omp barrier
+#pragma omp for schedule(dynamic, 1) nowait
 #endif
-                for (size_t ktu = kt_beg; ktu < kt_end; ktu++) {
+                for (size_t ktu = 0; ktu < (size_t) QWEN4_TOP_K * 4u; ktu++) {
                     if (any_m_fail) continue;
                     int k = (int)(ktu / 4u), s = (int)(ktu % 4u);
                     int eid = sel_ids[t * QWEN4_TOP_K + k];

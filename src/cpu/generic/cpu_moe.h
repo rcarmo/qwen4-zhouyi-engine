@@ -17,6 +17,13 @@ static inline int moe_madd_check_2048(float *dst, const float *eo, float w) {
     return cpu_madd_check_2048(dst, eo, w);
 }
 
+static inline int moe_madd8_check_2048(float *dst, const float *const eo[8], const float w[8]) {
+    for (int k = 0; k < 8; k++) {
+        if (cpu_madd_check_2048(dst, eo[k], w[k]) != 0) return -1;
+    }
+    return 0;
+}
+
 static inline int cpu_fuse_shared(size_t n) {
     (void)n;
     return 0;
