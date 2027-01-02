@@ -193,7 +193,9 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 
 [`eval/`](../eval/README.md) provides a containerized `lm_eval[api]` (`local-chat-completions`) client harness (`40` deterministic tests across 4 categories, `10` per category) that audits both `reasoning_content` and `content` for repetition loops, max-token truncations, and exact answer accuracy against the running `qwen4-cix-sigma-lan.service` (`--xe --no-npu --compact-hc --reasoning-effort low`, RCO8 + `IQ3_XXS` PLE + MTP2/Tree2/N-Gram, `temperature=0, seed=421, cache_prompt=false`):
 
-| Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | MTP Accepted |
+The table below is the historical combined-drafter run before the greedy parity fix. Acceptance counts combine MTP and n-gram proposals. For the current paired comparison, see [the deployed profile result](#run-the-xe-mtp-profile-on-sigma).
+
+| Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | Drafts accepted / offered |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `swe_bugfix` | 10 | `9/10` (`90%`) | `10/10` | 2,407 | 8,894 | `98.33` / `89.31` | `19.76` / `19.83` | `4,907 / 7,351` (`66.8%`) |
 | `math_logic` | 10 | `8/10` (`80%`) | `10/10` | 1,065 | 5,687 | `76.17` / `75.03` | `20.53` / `20.67` | `3,325 / 5,081` (`65.4%`) |
