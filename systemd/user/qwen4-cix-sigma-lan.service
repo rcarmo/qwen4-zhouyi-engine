@@ -1,6 +1,6 @@
 [Unit]
 Description=Qwen4-35B-A3B Xe Engine (Iris Xe + 4P+8E Hybrid + RCO8 + BF16 PLE + Vision + MTP2/Tree2/N-Gram + Compact HC, OpenAI API & Web UI on 0.0.0.0:9932)
-Documentation=https://gitea.local/rcarmo/qwen4-zhouyi-engine
+Documentation=https://github.com/rcarmo/qwen4-zhouyi-engine
 After=network-online.target
 Wants=network-online.target
 
@@ -16,6 +16,7 @@ ExecStart=%h/.local/lib/qwen4-zhouyi-engine/bin/engine_server \
     --port 9932 \
     --alias qwen4-xe-mtp \
     --ctx-size 131072 \
+    --xe --no-npu --compact-hc --reasoning-effort low \
     --webui-dir %h/.local/lib/qwen4-zhouyi-engine/webui \
     --agent \
     --agent-sandbox %h/workspace/tmp/qwen4-zhouyi-engine/agent-sandbox \
