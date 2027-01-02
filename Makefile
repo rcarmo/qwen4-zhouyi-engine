@@ -300,7 +300,13 @@ $(BUILD)/check_q8_verify: $(OBJDIR)/check_q8_verify.tool.o $(filter-out $(OBJDIR
 .PHONY: check-q8-verify
 check-q8-verify: $(BUILD)/check_q8_verify
 	$(RUN_ENV) && "$<"
-check-offline: check-xe-q8-schedule check-q8-verify
+# Run the actual target dispatch with synthetic weights, without a model or device.
+$(BUILD)/check_stable_verify: $(OBJDIR)/check_stable_verify.tool.o $(filter-out $(OBJDIR)/engine.o,$(CORE_OBJS)) | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PHONY: check-stable-verify
+check-stable-verify: $(BUILD)/check_stable_verify
+	$(RUN_ENV) && "$<"
+check-offline: check-xe-q8-schedule check-q8-verify check-stable-verify
 endif
 
 # Isolated synchronous mock: no GPU/NPU libraries or regular graph objects.

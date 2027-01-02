@@ -82,7 +82,26 @@ int qwen4_xe_moe_block_ex(const uint8_t *x, size_t rows, const uint8_t *const *w
     return mock_submit(work, arg);
 }
 
+static int mock_xe_enabled;
+int qwen4_xe_is_enabled(void) { return mock_xe_enabled; }
+
+static void check_verify_dispatch(void) {
+    unsetenv("QWEN4_XE_Q8_DECODE");
+    unsetenv("QWEN4_XE_HEAD_MIN_ROWS");
+    mock_xe_enabled = 1;
+    assert(gpu_allows_stable_verify());
+    setenv("QWEN4_XE_Q8_DECODE", "1", 1);
+    assert(!gpu_allows_stable_verify());
+    unsetenv("QWEN4_XE_Q8_DECODE");
+    setenv("QWEN4_XE_HEAD_MIN_ROWS", "1", 1);
+    assert(!gpu_allows_stable_verify());
+    mock_xe_enabled = 0;
+    assert(gpu_allows_stable_verify());
+    unsetenv("QWEN4_XE_HEAD_MIN_ROWS");
+}
+
 int main(void) {
+    check_verify_dispatch();
     static forward_pass_ctx ctx;
     static uint8_t aq[2*T * (D/256*292)];
     static float in[2*T*D], out[2*T*D], mix[2*T*8];

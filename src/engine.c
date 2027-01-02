@@ -624,9 +624,16 @@ static int engine_expert_release(forward_pass_ctx *ctx, int bypass, int block, i
 #include "verify_reuse.h"
 #endif
 
+static int small_moe_fits(const forward_pass_ctx *ctx, const qwen4_block_ctx *blk, size_t rows) {
+    const size_t bytes = blk->gate_exp_stride + blk->up_exp_stride + blk->down_exp_stride;
+    return bytes && rows >= 2u && rows <= 15u &&
+           rows * QWEN4_TOP_K * 3u <= ctx->expert_cache.max_entries &&
+           rows * QWEN4_TOP_K <= ctx->expert_cache.max_bytes / bytes;
+}
+
 static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
                                      const float *ffn_in, size_t n_rows, float *ffn_out,
-                                     int bypass, int verify_reuse) {
+                                     int bypass, int verify_reuse, int stable) {
     (void)verify_reuse;
     if (!ctx || block_idx < 0 || block_idx >= QWEN4_N_BLOCKS || !ffn_in || !ffn_out || n_rows == 0)
         return -1;
@@ -719,7 +726,7 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 #else
                 int tid = 0, nth = 1;
 #endif
-                if (fused_sh) cpu_shared_gate_up(&shared, blk, 1u, tid, nth);
+                if (fused_sh) cpu_shared_gate_up(&shared, blk, 1u, tid, nth, 0);
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1) nowait
 #endif
@@ -795,10 +802,7 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 
     /* Small/medium multi-row speculative verify fast path (T = 2..15, including N-Gram 9 & 13):
      * 1 OpenMP barrier per block, fusing gate + up + SwiGLU + q8k + down in L1 cache! */
-    const size_t small_exp_bytes = blk->gate_exp_stride + blk->up_exp_stride + blk->down_exp_stride;
-    if (n_rows >= 2u && n_rows <= 15u &&
-        n_rows * QWEN4_TOP_K * 3u <= ctx->expert_cache.max_entries &&
-        n_rows * QWEN4_TOP_K <= ctx->expert_cache.max_bytes / small_exp_bytes) {
+    if (small_moe_fits(ctx, blk, n_rows)) {
 #ifdef QWEN4_VERIFY_EXPERIMENT
         if (observe) { g_verify_metrics.small_group_blocks++; g_verify_metrics.group_assignments += n_rows * QWEN4_TOP_K; }
 #endif
@@ -905,7 +909,7 @@ static int engine_run_block_moe_mode(forward_pass_ctx *ctx, int block_idx,
 #else
                     int tid = 0, nth = 1;
 #endif
-                    if (fused_sh_s) cpu_shared_gate_up(&shared, blk, n_rows, tid, nth);
+                    if (fused_sh_s) cpu_shared_gate_up(&shared, blk, n_rows, tid, nth, stable);
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1) nowait
 #endif
@@ -1427,9 +1431,33 @@ row_failure:
 }
 
 
+/* Preserve the serial gate/up and down reductions. At four assignments
+ * per expert the packed kernels move the scales across the reduction. A
+ * tile of three also fits the fused shared expert and has <=24 experts.
+ * The enclosing target pass still owns all snapshots and draft rows. */
+static int verify_moe(forward_pass_ctx *ctx, int block, const float *x, size_t rows,
+                      float *y, int bypass) {
+    size_t tile = 3;
+#ifdef _OPENMP
+    if (omp_in_parallel() || omp_get_max_threads() < 8) tile = 1;
+#else
+    tile = 1;
+#endif
+    const qwen4_block_ctx *blk = &ctx->blocks[block];
+    if (!ggml_is_q8k_type(blk->down_exp_type)) tile = 1;
+    /* Never fall through to the general grouped path on a small cache. */
+    while (tile > 1 && !small_moe_fits(ctx, blk, tile)) tile--;
+    for (size_t t = 0; t < rows; t += tile) {
+        size_t n = rows - t < tile ? rows - t : tile;
+        if (engine_run_block_moe_mode(ctx, block, x + t * QWEN4_N_EMBD, n,
+                                      y + t * QWEN4_N_EMBD, bypass, 1, 1)) return -1;
+    }
+    return 0;
+}
+
 int engine_run_block_moe(forward_pass_ctx *ctx, int block_idx,
                          const float *ffn_in, size_t n_rows, float *ffn_out) {
-    return engine_run_block_moe_mode(ctx, block_idx, ffn_in, n_rows, ffn_out, 0, 0);
+    return engine_run_block_moe_mode(ctx, block_idx, ffn_in, n_rows, ffn_out, 0, 0, 0);
 }
 
 #ifdef QWEN4_VERIFY_EXPERIMENT
@@ -1438,7 +1466,7 @@ int qwen4_test_verify_reuse_block(forward_pass_ctx *ctx, int block_idx, const fl
                                   size_t rows, float *output, int verify,
                                   size_t stats[3]) {
     g_moe_prof.reuse_candidates = g_moe_prof.reuse_executed = g_moe_prof.reuse_skipped = 0;
-    int rc = engine_run_block_moe_mode(ctx, block_idx, input, rows, output, 0, verify);
+    int rc = engine_run_block_moe_mode(ctx, block_idx, input, rows, output, 0, verify, 0);
     stats[0] = g_moe_prof.reuse_candidates;
     stats[1] = g_moe_prof.reuse_executed;
     stats[2] = g_moe_prof.reuse_skipped;
@@ -1447,7 +1475,20 @@ int qwen4_test_verify_reuse_block(forward_pass_ctx *ctx, int block_idx, const fl
 #endif
 
 static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_t logit_rows,
-                         float *last_norm, float *output_logits, int *out_argmax_ids);
+                         float *last_norm, float *output_logits, int *out_argmax_ids, int stable);
+
+/* Keep the short 8-channel gate and its reduction order for every verified
+ * row. The wide path can use packed dots or scalar sigmoid tails. */
+static int pass_hc(hc_ctx *hc, const float *streams, size_t rows, float *mixed,
+                   float *inject, int stable) {
+    if (!stable || rows <= 4) return hc_mix(hc, streams, rows, mixed, inject);
+    for (size_t t = 0; t < rows; t += 4) {
+        size_t n = rows - t < 4 ? rows - t : 4;
+        if (hc_mix(hc, streams + t * QWEN4_HC_DIM, n, mixed + t * QWEN4_N_EMBD,
+                   inject ? inject + t * QWEN4_HC_STREAMS : NULL)) return -1;
+    }
+    return 0;
+}
 
 static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
                                  int seq_len, int tree_fork, int prefill, int head_all,
@@ -1490,6 +1531,9 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
     const int do_profile = getenv("QWEN4_PROFILE") != NULL;
     const char *scan_env = getenv("QWEN4_EXPERT_SCAN_BYPASS");
     const int scan_pass = prefill || tree_fork || valid_snaps > 0;
+    const int stable = !prefill && out_argmax_ids && head_all && ctx->output_type == GGML_T_Q8_0 &&
+                       !ctx->output_q2h && !ctx->npu_prefill && valid_snaps == 1 && eff_indices[0] == 0 &&
+                       T > 1 && cpu_stable_verify() && gpu_allows_stable_verify();
     const int scan_bypass = scan_env && strcmp(scan_env, "1") == 0 && scan_pass;
     const char *raw_env = trace ? getenv("QWEN4_EXPERT_RAW_PROFILE") : NULL;
     const int raw_profile = raw_env && strcmp(raw_env, "1") == 0 &&
@@ -1567,14 +1611,16 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         tb = timed ? profile_now_ms() : 0;
         const double ple_ms = trace && blk->ple.enabled ? tb - layer_start : 0;
         if (trace) qwen4_trace_set_phase("hc_attn");
-        if (hc_mix(&blk->hc_attn, streams, T, mixed, inject) != 0) goto cleanup;
+        if (pass_hc(&blk->hc_attn, streams, T, mixed, inject, stable) != 0) goto cleanup;
         const double mixer_start = timed ? profile_now_ms() : 0;
         const double attn_ms = mixer_start - tb;
 
         const char *mixer = blk->is_qsa ? "qsa" : "gdn";
         if (trace) qwen4_trace_set_phase(mixer);
         if (blk->is_qsa) {
-            int arc = tree_fork
+            int arc = stable ? attention_run_verify(&blk->qsa, mixed, blk_out, ctx->kv_cache[b],
+                                                     ctx->pos, seq_len, tree_fork)
+                : tree_fork
                 ? attention_run_tree2(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos)
                 : (prefill
                    ? attention_run_prefill(&blk->qsa, mixed, blk_out, ctx->kv_cache[b], ctx->pos, seq_len)
@@ -1582,7 +1628,11 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
             if (arc != 0) goto cleanup;
         } else {
             int sslot = qwen4_ssm_slot(b);
-            if (tree_fork) {
+            if (stable) {
+                if (ssm_run_verify(&blk->ssm, mixed, blk_out, ctx->ssm_state[b],
+                                   seq_len, tree_fork, &eff_ckpts[0]->ssm[sslot]) != 0)
+                    goto cleanup;
+            } else if (tree_fork) {
                 if (ssm_run_tree2_ex(&blk->ssm, mixed, blk_out, ctx->ssm_state[b],
                                      &eff_ckpts[0]->ssm[sslot]) != 0)
                     goto cleanup;
@@ -1602,13 +1652,15 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
 
         if (trace) qwen4_trace_set_phase("hc_ffn");
         tb = timed ? profile_now_ms() : 0;
-        if (hc_mix(&blk->hc_ffn, streams, T, mixed, inject) != 0) goto cleanup;
+        if (pass_hc(&blk->hc_ffn, streams, T, mixed, inject, stable) != 0) goto cleanup;
         const double moe_start = timed ? profile_now_ms() : 0;
         const double ffn_ms = moe_start - tb;
 
         if (trace) qwen4_trace_set_phase("moe");
-        if (engine_run_block_moe_mode(ctx, b, mixed, T, blk_out, scan_bypass,
-                                      !prefill && (tree_fork || valid_snaps > 0)) != 0) goto cleanup;
+        int moe_rc = stable ? verify_moe(ctx, b, mixed, T, blk_out, scan_bypass)
+                            : engine_run_block_moe_mode(ctx, b, mixed, T, blk_out, scan_bypass,
+                                                       !prefill && (tree_fork || valid_snaps > 0), 0);
+        if (moe_rc) goto cleanup;
         const double moe_ms = timed ? profile_now_ms() - moe_start : 0;
         if (hc_combine(blk_out, inject, T, streams) != 0) goto cleanup;
         if (do_profile) {
@@ -1647,7 +1699,7 @@ static int forward_pass_run_impl(forward_pass_ctx *ctx, const int *input_tokens,
         }
         tb = timed ? profile_now_ms() : 0;
         const float *head_streams = head_all ? streams : (streams + (T - 1) * QWEN4_HC_DIM);
-        int head_rc = score_streams(ctx, head_streams, logit_rows, last_norm, output_logits, out_argmax_ids);
+        int head_rc = score_streams(ctx, head_streams, logit_rows, last_norm, output_logits, out_argmax_ids, stable);
         if (timed) t_head = profile_now_ms() - tb;
         if (trace) qwen4_trace_head_event(tb, logit_rows, t_head, head_rc);
         if (head_rc) goto cleanup;
@@ -1700,14 +1752,14 @@ int forward_pass_score_checkpoint(forward_pass_ctx *ctx, const qwen4_state_check
     if (!ctx || !ckpt || !ckpt->valid || !ckpt->has_head_streams || ckpt->pos != ctx->pos ||
         (!logits && !argmax)) return -1;
     float norm[QWEN4_N_EMBD];
-    return score_streams(ctx, ckpt->mtp_pending_h, 1, norm, logits, argmax);
+    return score_streams(ctx, ckpt->mtp_pending_h, 1, norm, logits, argmax, 0);
 }
 
 static int score_streams(forward_pass_ctx *ctx, const float *head_streams, size_t logit_rows, float *last_norm,
-                         float *output_logits, int *out_argmax_ids) {
-    if (hc_mix(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL) != 0)
+                         float *output_logits, int *out_argmax_ids, int stable) {
+    if (pass_hc(&ctx->output_hc, head_streams, logit_rows, last_norm, NULL, stable) != 0)
         goto cleanup;
-    int head_done = gpu_head(ctx, last_norm, logit_rows, output_logits, out_argmax_ids);
+    int head_done = stable ? 0 : gpu_head(ctx, last_norm, logit_rows, output_logits, out_argmax_ids);
     if (head_done < 0)
         goto cleanup;
     if (!head_done && ctx->output_q2h && ctx->output_type == GGML_T_Q8_0 && logit_rows >= 1u && logit_rows <= 8u &&

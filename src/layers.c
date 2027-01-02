@@ -6,6 +6,7 @@
 #include "npu.h"
 #include "quant.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1850,7 +1851,7 @@ static void wy_risk_emit(const wy_risk_trace *risk, double start) {
 #endif
 
 static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
-                        int seq_len, int tree_fork, int prefill, int n_snaps,
+                        int seq_len, int tree_fork, int prefill, int stable, int n_snaps,
                         const int *snap_indices, qwen4_ssm_snapshot *const *out_snaps) {
     if (n_snaps < 0 || n_snaps > QWEN4_MAX_INLINE_SNAPS) return -1;
     if (n_snaps > 0 && (!snap_indices || !out_snaps)) return -1;
@@ -1911,7 +1912,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         betas = gates + need_r * QWEN4_SSM_V_HEADS;
     }
     int rc = -1;
-    const int use_npu_ssm = ctx->qkv_gate_type == GGML_T_Q8_0 && npu_can_dense(ctx->npu, seq_len) &&
+    const int use_npu_ssm = !stable && ctx->qkv_gate_type == GGML_T_Q8_0 && npu_can_dense(ctx->npu, seq_len) &&
                              ctx->block_idx >= 0 && ctx->block_idx < QWEN4_N_BLOCKS;
     const size_t npu_rows = use_npu_ssm
         ? npu_submit_input(ctx->npu, ctx->block_idx, input, ctx->qkv_gate_weight, qkvz, seq_len, 12288u) : 0;
@@ -1922,7 +1923,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     int ba_rc = 0, cpu_tail_rc = 0;
     int gpu_qkv_done = 0;
     const int ssm_q8 = (!use_npu_ssm && ctx->qkv_gate_type == GGML_T_Q8_0);
-    if (ssm_q8) gpu_qkv_done = gpu_ssm(ctx, input, ba, qkvz, seq_len);
+    if (ssm_q8 && !stable) gpu_qkv_done = gpu_ssm(ctx, input, ba, qkvz, seq_len);
     if (!gpu_qkv_done) {
         if (npu_rows == 0u && ssm_q8 && ctx->owned_ba_q8) {
             const size_t ssm_in_q8_rb = (2048u / 32u) * 34u;
@@ -1978,7 +1979,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     memcpy(prev_hist, state->conv_history, sizeof(prev_hist));
 
     const int fast_recurrence = qwen4_compact_hc_enabled();
-    const int use_wy_gdn = (seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
+    const int use_wy_gdn = (!stable && seq_len >= 32 && !getenv("QWEN4_DISABLE_WY_GDN"));
     const int need_verify_conv = (n_snaps > 0 && out_snaps[0] && snap_indices[0] == 0 &&
                                   seq_len > 2 && seq_len <= 128);
     const int try_gpu_gdn = use_wy_gdn && !tree_fork && !need_verify_conv &&
@@ -2126,7 +2127,7 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
     risk.mode = 0;
 #endif
     int fuse_core_q8 = (!use_wy_gdn && seq_len <= 16 && ctx->out_type == GGML_T_Q8_0 && !use_npu_ssm);
-    if (gpu_wants_dense(seq_len)) fuse_core_q8 = 0;
+    if (!stable && gpu_wants_dense(seq_len)) fuse_core_q8 = 0;
     uint8_t core_q8[16u * (4096u / 32u) * 34u];
 
     if (try_gpu_gdn && !gpu_gdn(conv, gates, betas, init_base, work_base, core, seq_len,
@@ -2656,6 +2657,9 @@ static int ssm_run_impl(ssm_ctx *ctx, const float *input, float *output, void *s
         if (fuse_core_q8) {
             if (matmul_q8_0_prequant_cpu(core_q8, (const uint8_t *) ctx->out_weight,
                                          output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
+        } else if (stable) {
+            if (matmul_q8_0_f32(core, ctx->out_weight, output, (size_t)seq_len,
+                                QWEN4_N_EMBD, 4096u)) goto out;
         } else {
             if (run_coop_out_q8_0(ctx->npu, use_npu_ssm, ctx->block_idx * 2 + 1,
                                   core, (const uint8_t *) ctx->out_weight,
@@ -2683,24 +2687,33 @@ out:
     return rc;
 }
 
+/* Keep recurrence and the saved fast-forward inputs in the same order
+ * as width-one decode, even for a long n-gram verification. */
+int ssm_run_verify(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
+                   int seq_len, int tree_fork, qwen4_ssm_snapshot *snap) {
+    const int first = 0;
+    if (tree_fork && seq_len != 3) return -1;
+    return ssm_run_impl(ctx, input, output, state_cache, seq_len, tree_fork, 0, 1, 1, &first, &snap);
+}
+
 int ssm_run_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                      int seq_len, int n_snaps, const int *snap_indices,
                      qwen4_ssm_snapshot *const *out_snaps) {
-    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, 0,
+    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, 0, 0,
                         n_snaps, snap_indices, out_snaps);
 }
 
 int ssm_run_prefill_multi_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                              int seq_len, int n_snaps, const int *snap_indices,
                              qwen4_ssm_snapshot *const *out_snaps) {
-    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, 1,
+    return ssm_run_impl(ctx, input, output, state_cache, seq_len, 0, 1, 0,
                         n_snaps, snap_indices, out_snaps);
 }
 
 int ssm_run_tree2_ex(ssm_ctx *ctx, const float *input, float *output, void *state_cache,
                      qwen4_ssm_snapshot *out_snap0) {
     const int s0 = 0;
-    return ssm_run_impl(ctx, input, output, state_cache, 3, 1, 0, 1, &s0, &out_snap0);
+    return ssm_run_impl(ctx, input, output, state_cache, 3, 1, 0, 0, 1, &s0, &out_snap0);
 }
 
 static int ssm_fast_forward_from(const ssm_ctx *ctx, void *state_cache, int start_step, int count) {
@@ -3426,9 +3439,12 @@ int attention_populate_kv(attention_ctx *ctx, const float *input,
 static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
                          int pos_offset, int seq_len, int tree_fork, int prefill);
 
+static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
+                               int pos_offset, int seq_len, int tree_fork, int first, int prefill, int stable);
+
 static int attention_run_impl(attention_ctx *ctx, const float *input, float *output,
                               void *kv_cache, int pos_offset, int seq_len, int tree_fork,
-                              int prefill) {
+                              int prefill, int stable) {
     if (!ctx || !input || !output || !kv_cache || pos_offset < 0 || seq_len <= 0) return -1;
     if (tree_fork && seq_len != 3) return -1;
     qwen4_attention_state *st = (qwen4_attention_state *) kv_cache;
@@ -3446,7 +3462,7 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
     float *attnflat = ctx->scratch_attnflat;
     int rc = -1;
 
-    const int use_npu_qsa = ctx->q_type == GGML_T_Q8_0 && npu_can_dense(ctx->npu, seq_len) &&
+    const int use_npu_qsa = !stable && ctx->q_type == GGML_T_Q8_0 && npu_can_dense(ctx->npu, seq_len) &&
                              ctx->block_idx >= 0 && ctx->block_idx <= QWEN4_N_BLOCKS;
     const size_t npu_q_rows = use_npu_qsa
         ? npu_submit_input(ctx->npu, ctx->block_idx, input, ctx->q_weight, qfull, seq_len, qn) : 0;
@@ -3477,7 +3493,7 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
     /* Cooperative NPU/Xe + CPU execution: accelerator runs Q[0..acc_rows) while CPU runs K/V/Indexer + Q tail! */
     int kv_rc = 0;
     int gpu_qsa_done = 0;
-    if (!use_npu_qsa && qkv_all_q8)
+    if (!stable && !use_npu_qsa && qkv_all_q8)
         gpu_qsa_done = gpu_qsa(ctx, input, in_q8, qfull, knew, vnew, iq, ik, seq_len, qn);
     if (!gpu_qsa_done && qkv_all_q8) {
         if (npu_q_rows == 0u && !npu_q_pending) {
@@ -3625,9 +3641,11 @@ static int attention_run_impl(attention_ctx *ctx, const float *input, float *out
     }
     if (end_tokens > st->max_touched) st->max_touched = end_tokens;
 
-    if (attention_mix(ctx, st, pos_offset, seq_len, tree_fork, prefill) != 0) goto out;
+    if (stable) {
+        if (attention_cpu_range(ctx, st, pos_offset, seq_len, tree_fork, 0, 0, 1)) goto out;
+    } else if (attention_mix(ctx, st, pos_offset, seq_len, tree_fork, prefill) != 0) goto out;
 
-    if (ctx->output_type == GGML_T_Q8_0) {
+    if (ctx->output_type == GGML_T_Q8_0 && !stable) {
         if (run_coop_out_q8_0(ctx->npu, use_npu_qsa, ctx->block_idx * 2 + 1,
                               attnflat, (const uint8_t *) ctx->output_weight,
                               output, (size_t) seq_len, QWEN4_N_EMBD, 4096u) != 0) goto out;
@@ -3639,9 +3657,6 @@ out:
     return rc;
 }
 
-static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
-                               int pos_offset, int seq_len, int tree_fork, int first, int prefill);
-
 typedef struct {
     attention_ctx *ctx;
     qwen4_attention_state *st;
@@ -3650,7 +3665,7 @@ typedef struct {
 
 static int attention_cpu_tail(void *arg) {
     attention_tail *job = arg;
-    return attention_cpu_range(job->ctx, job->st, job->offset, job->rows, 0, job->first, 1);
+    return attention_cpu_range(job->ctx, job->st, job->offset, job->rows, 0, job->first, 1, 0);
 }
 
 /* Keep selection on the CPU so ties, causal tails and the four-token pools
@@ -3682,11 +3697,11 @@ static int attention_mix(attention_ctx *ctx, qwen4_attention_state *st,
             if (!rc) return 0;
         }
     }
-    return attention_cpu_range(ctx, st, pos_offset, seq_len, tree_fork, 0, prefill);
+    return attention_cpu_range(ctx, st, pos_offset, seq_len, tree_fork, 0, prefill, 0);
 }
 
 static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
-                               int pos_offset, int seq_len, int tree_fork, int first, int prefill) {
+                               int pos_offset, int seq_len, int tree_fork, int first, int prefill, int stable) {
     const size_t qn = 8192, iqn = 512, nout = 4096;
     const size_t end_tokens = (size_t) pos_offset + (size_t) seq_len;
     const float *qfull = ctx->scratch_qfull, *iq = ctx->scratch_iq;
@@ -3853,9 +3868,10 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
             /* Candidate: only mixed short CPU decode/verify batches. Keep
              * each row's full serial path (including V accumulation), not
              * just its dot product. The two loops own disjoint rows. */
-            int align64 = 0;
+            const int align256 = stable && max_scores >= 256 && score_ns[0] < 256;
+            int align64 = stable && max_scores >= 64 && score_ns[0] < 64;
 #ifdef QWEN4_CPU_QSA_ALIGN_64
-            if (!prefill && seq_len > 1 && max_scores >= 64 && max_scores < 256) {
+            if (!stable && !prefill && seq_len > 1 && max_scores >= 64 && max_scores < 256) {
                 for (int t = 0; t < seq_len; t++) {
                     if (score_ns[t] >= 64) continue;
                     const char *opt = getenv("QWEN4_QSA_ALIGN_64");
@@ -3884,6 +3900,7 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
 #endif
                 for (int tw = 0; tw < seq_len * 8; tw++) {
                     int t = tw / 8;
+                    if (align256 && score_ns[t] < 256) continue;
                     int w = tw % 8;
                     const float *qrow = qfull + (size_t) t * qn;
                     const int score_n = score_ns[t];
@@ -3933,6 +3950,7 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
 #endif
                 for (int th = 0; th < seq_len * QWEN4_ATTN_Q_HEADS; th++) {
                     int t  = th / QWEN4_ATTN_Q_HEADS;
+                    if (align256 && score_ns[t] < 256) continue;
                     int h  = th % QWEN4_ATTN_Q_HEADS;
                     int kh = h / 8;
                     int g  = h % 8;
@@ -3960,7 +3978,8 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
                     const float *gate = qrow + h * 512 + QWEN4_ATTN_HEAD_DIM;
                     cpu_qsa_mul_sigmoid_256(out_flat + h * QWEN4_ATTN_HEAD_DIM, g_acc, inv, gate, qwen4_compact_hc_enabled());
                 }
-            } else if (score_ns[0] >= 64 || align64) {
+            }
+            if ((max_scores < 256 || align256) && (score_ns[0] >= 64 || align64)) {
                 /* Medium-context decode/verify (`64 <= score_n < 256`): KV-head-outer GQA
                  * reads each K and V cell ONCE across all 8 query heads while keeping FP64 V accum! */
 #ifdef _OPENMP
@@ -3969,6 +3988,7 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
                 for (int tk = 0; tk < seq_len * QWEN4_ATTN_KV_HEADS; tk++) {
                     int t  = tk / QWEN4_ATTN_KV_HEADS;
                     if (align64 && score_ns[t] < 64) continue;
+                    if (align256 && score_ns[t] >= 256) continue;
                     int kh = tk % QWEN4_ATTN_KV_HEADS;
                     const float *qrow = qfull + (size_t) t * qn;
                     float *out_flat   = attnflat + (size_t) t * nout;
@@ -4062,19 +4082,38 @@ static int attention_cpu_range(attention_ctx *ctx, qwen4_attention_state *st,
     return attn_fail ? -1 : 0;
 }
 
+/* Wide flash and split-KV attention differ in reduction order. Retain
+ * full causal KV, but keep each verification tile in the short mixer. */
+enum { QSA_VERIFY_TILE = 7 };
+int attention_run_verify(attention_ctx *ctx, const float *input, float *output,
+                         void *kv_cache, int pos_offset, int seq_len, int tree_fork) {
+    if (!ctx || !input || !output || !kv_cache || pos_offset < 0 || seq_len <= 0 ||
+        seq_len > INT_MAX - pos_offset || (tree_fork && seq_len != 3)) return -1;
+    const qwen4_attention_state *st = (const qwen4_attention_state *)kv_cache;
+    if (st->n_tokens != (size_t)pos_offset || (size_t)(pos_offset + seq_len) > st->capacity) return -1;
+    for (int t = 0; t < seq_len;) {
+        int n = seq_len - t < QSA_VERIFY_TILE ? seq_len - t : QSA_VERIFY_TILE;
+        size_t off = (size_t)t * QWEN4_N_EMBD;
+        if (attention_run_impl(ctx, input + off, output + off, kv_cache,
+                               pos_offset + t, n, tree_fork, 0, 1)) return -1;
+        t += n;
+    }
+    return 0;
+}
+
 int attention_run(attention_ctx *ctx, const float *input, float *output,
                   void *kv_cache, int pos_offset, int seq_len) {
-    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0, 0);
+    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0, 0, 0);
 }
 
 int attention_run_prefill(attention_ctx *ctx, const float *input, float *output,
                           void *kv_cache, int pos_offset, int seq_len) {
-    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0, 1);
+    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, seq_len, 0, 1, 0);
 }
 
 int attention_run_tree2(attention_ctx *ctx, const float *input, float *output,
                         void *kv_cache, int pos_offset) {
-    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, 3, 1, 0);
+    return attention_run_impl(ctx, input, output, kv_cache, pos_offset, 3, 1, 0, 0);
 }
 
 int attention_commit_tree2_branch2(const attention_ctx *ctx, void *kv_cache, int pos_t0) {

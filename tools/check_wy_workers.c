@@ -39,7 +39,7 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "WY fixture:%d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
-static int sink_open = 1, fail_output, decay_case;
+static int sink_open = 1, fail_output, decay_case, verify_fixture;
 #ifdef TEST_WY_CROSSOVER
 static struct {
     unsigned workers;
@@ -250,7 +250,8 @@ int __wrap_matmul_bf16_f32(const float *a, const uint16_t *b, float *c, size_t m
     CHECK(b && n == 64 && k == QWEN4_N_EMBD);
     for (size_t t = 0; t < m; t++)
         for (size_t d = 0; d < n; d++) {
-            float v = a[t * k] + (float)((int)((t + d) % 17) - 8) * 0.03125f;
+            size_t id = verify_fixture ? (size_t)a[t * k + 1] : t;
+            float v = a[t * k] + (float)((int)((id + d) % 17) - 8) * 0.03125f;
             if (decay_case && (d == 36 || d == 41)) v = 32.0f;
             if (decay_case && (d == 4 || d == 9)) v = -4.0f;
             c[t * n + d] = v;
@@ -261,9 +262,11 @@ int __wrap_matmul_bf16_f32(const float *a, const uint16_t *b, float *c, size_t m
 int __wrap_matmul_any_f32(const float *a, const void *b, uint32_t type, float *c, size_t m, size_t n, size_t k) {
     CHECK(b && type == GGML_T_F32);
     if (n == 12288 && k == QWEN4_N_EMBD) {
-        for (size_t t = 0; t < m; t++)
+        for (size_t t = 0; t < m; t++) {
+            size_t id = verify_fixture ? (size_t)a[t * k + 1] : t;
             for (size_t d = 0; d < n; d++)
-                c[t * n + d] = a[t * k] + (float)((int)((d * 31 + d / 128 + t * 17) % 97) - 48) * 0.00390625f;
+                c[t * n + d] = a[t * k] + (float)((int)((d * 31 + d / 128 + id * 17) % 97) - 48) * 0.00390625f;
+        }
     } else {
         CHECK(n == QWEN4_N_EMBD && k == 4096);
         if (fail_output) return -1;
@@ -574,6 +577,72 @@ static void risk_fixture(ssm_ctx *ctx) {
 }
 #endif
 
+/* Use position-stable projection mocks; verify the actual recurrence and
+ * the state retained after rejecting all or part of a long draft. */
+static void check_stable_verify(ssm_ctx *ctx) {
+    enum { N = 33, D = QWEN4_N_EMBD };
+    static float input[N * D], batch[N * D], serial[D];
+    const int lengths[] = {1, 8, N};
+    verify_fixture = 1;
+    for (int t = 0; t < N; t++) {
+        input[t * D] = .015625f * (float)(t % 9 - 4);
+        input[t * D + 1] = (float)t;
+    }
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        int keep = lengths[i];
+        qwen4_recurrent_state *wide = qwen4_recurrent_state_create();
+        qwen4_recurrent_state *one = qwen4_recurrent_state_create();
+        qwen4_ssm_snapshot snap = {0};
+        CHECK(wide && one);
+        CHECK(ssm_run_verify(ctx, input, batch, wide, N, 0, &snap) == 0);
+        memcpy(wide->conv_history, snap.conv_history, sizeof(wide->conv_history));
+        CHECK(ssm_cow_restore_from_snap(wide, &snap) == 0);
+        CHECK(ssm_fast_forward(ctx, wide, keep - 1) == 0);
+        for (int t = 0; t < keep; t++) {
+            CHECK(ssm_run(ctx, input + t * D, serial, one, 1) == 0);
+            CHECK(memcmp(serial, batch + t * D, sizeof(serial)) == 0);
+        }
+        CHECK(memcmp(wide->conv_history, one->conv_history, sizeof(one->conv_history)) == 0);
+        CHECK(memcmp(wide->slabs[wide->active_slab], one->slabs[one->active_slab], slab_bytes) == 0);
+        ssm_cow_snap_release(&snap);
+        qwen4_recurrent_state_free(wide);
+        qwen4_recurrent_state_free(one);
+    }
+    for (int branch = 0; branch <= 2; branch++) {
+        qwen4_recurrent_state *wide = qwen4_recurrent_state_create();
+        qwen4_recurrent_state *one = qwen4_recurrent_state_create();
+        qwen4_ssm_snapshot snap = {0};
+        CHECK(wide && one);
+        CHECK(ssm_run_verify(ctx, input, batch, wide, 3, 1, &snap) == 0);
+        CHECK(ssm_run(ctx, input, serial, one, 1) == 0);
+        CHECK(memcmp(serial, batch, sizeof(serial)) == 0);
+        if (branch) {
+            CHECK(ssm_run(ctx, input + branch * D, serial, one, 1) == 0);
+            CHECK(memcmp(serial, batch + branch * D, sizeof(serial)) == 0);
+        }
+        if (branch == 2) {
+            /* Commit path substitutes the sibling data before replaying it. */
+            const size_t c = QWEN4_SSM_CONV_CHANNELS, h = QWEN4_SSM_V_HEADS;
+            memcpy(ctx->verify_qkv + c, ctx->verify_qkv + 2*c, c * sizeof(float));
+            memcpy(ctx->verify_conv + c, ctx->verify_conv + 2*c, c * sizeof(float));
+            memcpy(ctx->verify_gates + h, ctx->verify_gates + 2*h, h * sizeof(float));
+            memcpy(ctx->verify_betas + h, ctx->verify_betas + 2*h, h * sizeof(float));
+        }
+        if (branch != 1) { /* The primary is already the active slab. */
+            memcpy(wide->conv_history, snap.conv_history, sizeof(wide->conv_history));
+            CHECK(ssm_cow_restore_from_snap(wide, &snap) == 0);
+            CHECK(ssm_fast_forward(ctx, wide, branch != 0) == 0);
+        }
+        CHECK(memcmp(wide->conv_history, one->conv_history, sizeof(one->conv_history)) == 0);
+        CHECK(memcmp(wide->slabs[wide->active_slab], one->slabs[one->active_slab], slab_bytes) == 0);
+        ssm_cow_snap_release(&snap);
+        qwen4_recurrent_state_free(wide);
+        qwen4_recurrent_state_free(one);
+    }
+    verify_fixture = 0;
+    puts("PASS [GDN verify] exact linear and tree outputs, commit and rollback state");
+}
+
 int main(void) {
     static float input[ROWS * QWEN4_N_EMBD], conv[4 * QWEN4_SSM_CONV_CHANNELS], a[32], dt[32], norm[128];
     static float conv_original[4 * QWEN4_SSM_CONV_CHANNELS];
@@ -626,6 +695,7 @@ int main(void) {
 #ifdef _OPENMP
     omp_set_num_threads(4);
 #endif
+    check_stable_verify(&ctx);
     decay_case = 1;
     a[4] = a[9] = -1.37f / 32.0f; /* 64-row gamma: -87.68 at the last row, then reset. */
     for (int i = 0; i < 2; i++) {
@@ -695,5 +765,7 @@ int main(void) {
 #ifdef TEST_WY_RISK
     risk_fixture(&ctx);
 #endif
+    ctx.owned_conv_t = NULL; /* The fixture borrows the static transposed weights. */
+    ssm_cleanup(&ctx);
     return 0;
 }

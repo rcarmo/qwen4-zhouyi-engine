@@ -79,7 +79,7 @@ static int check_sparse(int pos) {
     static float ref[rows*4096];
     static int selection[rows][2052];
     double start=omp_get_wtime();
-    REQUIRE(!attention_cpu_range(&ctx,st,pos,rows,0,0,1));
+    REQUIRE(!attention_cpu_range(&ctx,st,pos,rows,0,0,1,0));
     printf("QSA pos=%d rows=%d CPU %.3f ms\n",pos,rows,1000*(omp_get_wtime()-start));
     memcpy(ref,ctx.scratch_attnflat,sizeof(ref));
     for(int pass=0;pass<3;pass++) {

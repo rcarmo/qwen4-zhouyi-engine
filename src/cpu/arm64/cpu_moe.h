@@ -60,7 +60,8 @@ static inline void cpu_shared_init(cpu_shared_ws *ws, const float *ffn_in, size_
 }
 
 static inline void cpu_shared_gate_up(cpu_shared_ws *ws, const qwen4_block_ctx *blk, size_t n_rows, int tid,
-                                      int nth) {
+                                      int nth, int stable) {
+    (void)stable;
 #ifdef __ARM_FEATURE_SVE
 #if defined(__ARM_FEATURE_SVE)
     {
