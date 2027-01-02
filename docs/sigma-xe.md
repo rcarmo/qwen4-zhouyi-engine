@@ -61,9 +61,20 @@ Run only one full model at a time on this 32 GiB host. Stop the service and chec
 
 The review saved the original `engine_server` and `engine_main` together and tested restoring them. The [tracker](../plan.md#review-of-d904e9a) records the local backup and hashes. To roll back, first verify both backups and drain incoming requests. Confirm `/slots` is idle. Stop `qwen4-cix-sigma-lan.service` with `systemctl --user stop` and verify that no model process remains. Install both originals with mode `0755` in `~/.local/lib/qwen4-zhouyi-engine/bin/` and compare them with the backups before starting the unit. Check `/health` for `status: ok` and `mtp_ready: true`, then test a short completion. Restoring `d904e9a` also restores the known numerical discrepancy.
 
-## Run the Xe MTP profile on Sigma
+## Default Sigma LAN profile: Xe with MTP and ranked adaptive n-gram
 
-The persistent LAN user unit `qwen4-cix-sigma-lan.service` (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, staged under `~/.local/lib/qwen4-zhouyi-engine`) serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-xe-mtp`, PiClaw provider `local-cix/qwen4-xe-mtp`) with `--xe --compact-hc --reasoning-effort low`, the `Qwen4-35B-A3B-Q2_K-RCO8` shards (`8` RCO-critical MoE layers upgraded to `Q4_K`), `--ple` pointing at the lossless `BF16` Engram sidecar (see [`docs/qwen4-loop-mitigation-report.md`](qwen4-loop-mitigation-report.md)), and all Web UI speed settings enabled out of the box via `/props` (`ui_settings` / `webui_settings`) and the `sigma-integrity-v3` bootstrap (`preEncodeConversation: true` backed by zero-head `max_tokens == 0` KV/GDN/MTP pre-warming, `excludeReasoningFromContext: false`, `backend_sampling: true`, `reasoningEffortDefault: "low"`, deterministic first-line titles, `maxImageMPixels: 1`, and persistent message + agentic turn `tok/s` telemetry). Pass `--api-key <key>` if authentication is required outside a trusted LAN.
+The tracked [Sigma LAN user unit](../systemd/user/qwen4-cix-sigma-lan.service) matches the installed unit (`~/.config/systemd/user/qwen4-cix-sigma-lan.service`, binaries staged under `~/.local/lib/qwen4-zhouyi-engine`). It serves the [Web UI](http://192.168.1.70:9932/) (`http://sigma.local:9932/`) and the OpenAI-compatible API at `http://192.168.1.70:9932/v1` (model `qwen4-xe-mtp`, PiClaw provider `local-cix/qwen4-xe-mtp`) with a 131,072-token context, `--xe --no-npu --compact-hc --reasoning-effort low`, the `Qwen4-35B-A3B-Q2_K-RCO8` shards (`8` RCO-critical MoE layers upgraded to `Q4_K`), `--ple` pointing at the lossless `BF16` Engram sidecar (see [`docs/qwen4-loop-mitigation-report.md`](qwen4-loop-mitigation-report.md)), and all Web UI speed settings enabled out of the box via `/props` (`ui_settings` / `webui_settings`) and the `sigma-integrity-v3` bootstrap (`preEncodeConversation: true` backed by zero-head `max_tokens == 0` KV/GDN/MTP pre-warming, `excludeReasoningFromContext: false`, `backend_sampling: true`, `reasoningEffortDefault: "low"`, deterministic first-line titles, `maxImageMPixels: 1`, and persistent message + agentic turn `tok/s` telemetry). Pass `--api-key <key>` if authentication is required outside a trusted LAN.
+
+The unit supplies the MTP sidecar and leaves `--spec-type` unset: the server defaults enable MTP when the sidecar is available and ranked adaptive n-gram (`6/127`). API clients can opt out independently with `enable_mtp: false` and `enable_ngram: false`. No other machine profile is changed.
+
+The frozen 40-case greedy comparison on the deployed `72fffc5` 128K Xe profile produced matching visible and reasoning hashes, finish reasons and generated-token counts for all 40 pairs. Both modes scored 36/40 exact and 40/40 sane. These are API response comparisons, not token-ID parity or a general quality claim.
+
+| Mode | Aggregate prefill (tok/s) | Aggregate decode (tok/s) | Accepted / offered drafts |
+|---|---:|---:|---:|
+| Plain (both disabled) | 84.635 | 14.076 | — |
+| Combined MTP + ranked adaptive n-gram | 85.540 | 20.155 | 14,100 / 21,082 |
+
+Both generated 24,781 tokens. Combined decode was 43.2% faster on this suite. The proposal counts combine both drafters. Evidence: `eval/paired-summary.json` and `eval-results.sha256` in the workspace’s `tmp/qwen4-zhouyi-engine/runs/deploy-72fffc5/`.
 
 For a foreground CPU-only loopback instance, use:
 
@@ -182,7 +193,9 @@ All requests emitted `15 16 15 16 15 16 15 16`. Each `--xe` process reported zer
 
 [`eval/`](../eval/README.md) provides a containerized `lm_eval[api]` (`local-chat-completions`) client harness (`40` deterministic tests across 4 categories, `10` per category) that audits both `reasoning_content` and `content` for repetition loops, max-token truncations, and exact answer accuracy against the running `qwen4-cix-sigma-lan.service` (`--xe --no-npu --compact-hc --reasoning-effort low`, RCO8 + `IQ3_XXS` PLE + MTP2/Tree2/N-Gram, `temperature=0, seed=421, cache_prompt=false`):
 
-| Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | MTP Accepted |
+The table below is the historical combined-drafter run before the greedy parity fix. Acceptance counts combine MTP and n-gram proposals. For the current paired comparison, see [the deployed profile result](#run-the-xe-mtp-profile-on-sigma).
+
+| Category | Tests | Exact Match | Sane / No-Loop | Prompt Toks | Gen Toks | Prefill (`agg` / `med` tok/s) | Decode (`agg` / `med` tok/s) | Drafts accepted / offered |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `swe_bugfix` | 10 | `9/10` (`90%`) | `10/10` | 2,407 | 8,894 | `98.33` / `89.31` | `19.76` / `19.83` | `4,907 / 7,351` (`66.8%`) |
 | `math_logic` | 10 | `8/10` (`80%`) | `10/10` | 1,065 | 5,687 | `76.17` / `75.03` | `20.53` / `20.67` | `3,325 / 5,081` (`65.4%`) |

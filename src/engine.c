@@ -1444,7 +1444,9 @@ static int verify_moe(forward_pass_ctx *ctx, int block, const float *x, size_t r
     tile = 1;
 #endif
     const qwen4_block_ctx *blk = &ctx->blocks[block];
-    if (!ggml_is_q8k_type(blk->down_exp_type)) tile = 1;
+    /* A grouped Q2_K down tile (N=512) can change the scale order
+     * even at two or three rows. Keep the serial down kernel in verification. */
+    if (blk->down_exp_type == GGML_T_Q2_K || !ggml_is_q8k_type(blk->down_exp_type)) tile = 1;
     /* Never fall through to the general grouped path on a small cache. */
     while (tile > 1 && !small_moe_fits(ctx, blk, tile)) tile--;
     for (size_t t = 0; t < rows; t += tile) {

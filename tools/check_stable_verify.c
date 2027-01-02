@@ -28,6 +28,56 @@ static void quant_weights(uint8_t *dst, size_t rows, size_t cols) {
     }
 }
 
+static int test_moe_types(qwen4_block_ctx *b, uint32_t gate_type, uint32_t down_type) {
+    b->down_exp_type = down_type;
+    const size_t down_stride = D * ggml_weight_row_bytes(down_type, F);
+    b->down_exp_stride = down_stride;
+    CHECK(down_stride > 0 && down_stride <= D_CAP);
+    int (*requant_down)(const uint8_t *, uint8_t *, size_t, size_t) = down_type == GGML_T_Q4_K
+        ? q8_0_requant_q4k : q8_0_requant_q2k;
+    CHECK(requant_down(shared_down, routed_down, D, F) == 0);
+    for (size_t i = 1; i < R; i++)
+        memcpy(routed_down + i * down_stride, routed_down, down_stride);
+
+    b->gate_exp_type = b->up_exp_type = gate_type;
+    size_t stride = F * ggml_weight_row_bytes(gate_type, D);
+    b->gate_exp_stride = b->up_exp_stride = stride;
+    CHECK(stride > 0 && stride <= G_CAP);
+    int (*requant)(const uint8_t *, uint8_t *, size_t, size_t) = gate_type == GGML_T_Q4_K
+        ? q8_0_requant_q4k : q8_0_requant_q2k;
+    CHECK(requant(shared_gate, routed_gate, F, D) == 0);
+    CHECK(requant(shared_up, routed_up, F, D) == 0);
+    for (size_t i = 1; i < R; i++) {
+        memcpy(routed_gate + i * stride, routed_gate, stride);
+        memcpy(routed_up + i * stride, routed_up, stride);
+    }
+    for (size_t mib = 32; mib <= 64; mib *= 2) {
+        CHECK(expert_cache_init(&engine.expert_cache, 1024, mib << 20) == 0);
+        for (size_t t = 0; t < ROWS; t++)
+            CHECK(engine_run_block_moe(&engine, 0, input + t * D, 1, ref + t * D) == 0);
+        CHECK(engine_run_block_moe(&engine, 0, input, ROWS, result) == 0);
+        CHECK(memcmp(ref, result, sizeof(ref)) != 0); /* Negative control. */
+        if (down_type == GGML_T_Q2_K && mib == 64) {
+            /* Reproduce the old verification tile, with stable shared SiLU.
+             * Each of the same eight experts gets n rows, so its 512x512
+             * down tiles take the multi-row Q2_K kernel rather than M=1. */
+            for (size_t n = 2; n <= 3; n++) {
+                CHECK(small_moe_fits(&engine, b, n));
+                CHECK(engine_run_block_moe_mode(&engine, 0, input, n, result, 0, 1, 1) == 0);
+                CHECK(memcmp(ref, result, n * D * sizeof(float)) != 0);
+            }
+        }
+        const size_t widths[] = {1, 2, 3, 4, 5, 9, ROWS};
+        for (size_t m = 0; m < sizeof(widths) / sizeof(widths[0]); m++) {
+            const size_t n = widths[m];
+            CHECK(verify_moe(&engine, 0, input, n, result, 0) == 0);
+            CHECK(memcmp(ref, result, n * D * sizeof(float)) == 0);
+        }
+        expert_cache_cleanup(&engine.expert_cache);
+    }
+    return 0;
+}
+
 static int test_moe(void) {
     quant_weights(shared_gate, F, D);
     quant_weights(shared_up, F, D);
@@ -47,39 +97,10 @@ static int test_moe(void) {
     b->gate_exps = routed_gate;
     b->up_exps = routed_up;
     b->down_exps = routed_down;
-    b->down_exp_stride = D_CAP;
-    b->down_exp_type = GGML_T_Q4_K;
-    CHECK(q8_0_requant_q4k(shared_down, routed_down, D, F) == 0);
-    for (size_t i = 1; i < R; i++) memcpy(routed_down + i * D_CAP, routed_down, D_CAP);
-
     const uint32_t types[] = {GGML_T_Q2_K, GGML_T_Q4_K};
-    for (size_t q = 0; q < sizeof(types) / sizeof(types[0]); q++) {
-        b->gate_exp_type = b->up_exp_type = types[q];
-        size_t stride = F * ggml_weight_row_bytes(types[q], D);
-        b->gate_exp_stride = b->up_exp_stride = stride;
-        CHECK(stride > 0 && stride <= G_CAP);
-        int (*requant)(const uint8_t *, uint8_t *, size_t, size_t) = q ? q8_0_requant_q4k : q8_0_requant_q2k;
-        CHECK(requant(shared_gate, routed_gate, F, D) == 0);
-        CHECK(requant(shared_up, routed_up, F, D) == 0);
-        for (size_t i = 1; i < R; i++) {
-            memcpy(routed_gate + i * stride, routed_gate, stride);
-            memcpy(routed_up + i * stride, routed_up, stride);
-        }
-        for (size_t mib = 32; mib <= 64; mib *= 2) {
-            CHECK(expert_cache_init(&engine.expert_cache, 1024, mib << 20) == 0);
-            for (size_t t = 0; t < ROWS; t++)
-                CHECK(engine_run_block_moe(&engine, 0, input + t * D, 1, ref + t * D) == 0);
-            CHECK(engine_run_block_moe(&engine, 0, input, ROWS, result) == 0);
-            CHECK(memcmp(ref, result, sizeof(ref)) != 0); /* Negative control. */
-            const size_t widths[] = {1, 2, 3, 4, 5, 9, ROWS};
-            for (size_t m = 0; m < sizeof(widths) / sizeof(widths[0]); m++) {
-                const size_t n = widths[m];
-                CHECK(verify_moe(&engine, 0, input, n, result, 0) == 0);
-                CHECK(memcmp(ref, result, n * D * sizeof(float)) == 0);
-            }
-            expert_cache_cleanup(&engine.expert_cache);
-        }
-    }
+    for (size_t d = 0; d < sizeof(types) / sizeof(types[0]); d++)
+        for (size_t g = 0; g < sizeof(types) / sizeof(types[0]); g++)
+            CHECK(test_moe_types(b, types[g], types[d]) == 0);
     forward_pass_cleanup(&engine);
     return 0;
 }
@@ -122,7 +143,7 @@ int main(void) {
     omp_set_dynamic(0);
     omp_set_num_threads(12);
     CHECK(test_moe() == 0 && test_hc() == 0);
-    puts("PASS [stable verify] MoE and HC are byte-identical to serial; wide negative controls differ");
+    puts("PASS [stable verify] Q2_K/Q4_K down and HC match serial; wide and short Q2_K grouped controls differ");
 #else
     (void)test_moe;
     (void)test_hc;

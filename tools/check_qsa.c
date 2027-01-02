@@ -50,20 +50,76 @@ static int verify_rows(attention_ctx *ctx, qwen4_attention_state *st, int offset
     return 0;
 }
 
+/* Real projections must let tile one commit if the outer capacity check
+ * is missing; the inner guard will reject tile two, but too late. */
+static int verify_capacity(void) {
+    enum { OFFSET = 1, FIT = 7, ROWS = 8, CAPACITY = OFFSET + FIT, POOL = 4,
+           N_POOL = (CAPACITY + POOL - 1) / POOL + 1, D = QWEN4_N_EMBD,
+           KV = QWEN4_ATTN_KV_WIDTH, IDX = QWEN4_INDEXER_DIM, Q8_ROW = (D / 32) * 34 };
+    /* The zero Q8_0 blocks are valid for Q/K/V and output; Q is largest. */
+    static uint8_t zero_q8[8192 * Q8_ROW];
+    static const float input[ROWS * D];
+    float norm[QWEN4_ATTN_HEAD_DIM], out[ROWS * D], before_out[ROWS * D];
+    for (size_t i = 0; i < QWEN4_ATTN_HEAD_DIM; i++) norm[i] = 1.0f;
+    for (size_t i = 0; i < ROWS * D; i++) before_out[i] = 1.0f;
+    attention_ctx ctx = {
+        .q_weight = zero_q8, .k_weight = zero_q8, .v_weight = zero_q8, .output_weight = zero_q8,
+        .q_type = GGML_T_Q8_0, .k_type = GGML_T_Q8_0, .v_type = GGML_T_Q8_0, .output_type = GGML_T_Q8_0,
+        .owned_idx_q_q8 = calloc(QWEN4_INDEXER_Q_WIDTH, Q8_ROW), .owned_idx_k_q8 = calloc(IDX, Q8_ROW),
+        .q_norm = norm, .k_norm = norm, .idx_q_norm = norm, .idx_k_norm = norm, .rms_eps = 1e-6f,
+        .rope_base = 10000000.0f, .rope_sections = {11, 11, 10, 0},
+        .indexer_kpool = POOL, .indexer_top_k = 2048,
+        .indexer_heads = QWEN4_INDEXER_HEADS, .indexer_dim = IDX,
+    };
+    CHECK(ctx.owned_idx_q_q8 && ctx.owned_idx_k_q8);
+    struct {
+        uint16_t k[CAPACITY * KV], v[CAPACITY * KV];
+        float raw[CAPACITY * IDX], pooled[N_POOL * IDX];
+        int32_t mrope[CAPACITY * 3];
+    } initial = {0}, state;
+    /* A zero prefix row at offset 0 and finite sentinels in unused slots. */
+    for (int i = OFFSET * KV; i < CAPACITY * KV; i++) initial.k[i] = initial.v[i] = 0x3c00;
+    for (int i = OFFSET * IDX; i < CAPACITY * IDX; i++) initial.raw[i] = 1.0f;
+    for (int i = 0; i < N_POOL * IDX; i++) initial.pooled[i] = 1.0f;
+    for (int i = OFFSET * 3; i < CAPACITY * 3; i++) initial.mrope[i] = -1;
+    const qwen4_attention_state fresh = {
+        .capacity = CAPACITY, .n_tokens = OFFSET, .max_touched = OFFSET,
+        .k = state.k, .v = state.v, .index_raw = state.raw, .index_pooled = state.pooled,
+        .mrope_pos = state.mrope, .mrope_end = OFFSET,
+    };
+    qwen4_attention_state st = fresh;
+    state = initial;
+    memcpy(out, before_out, sizeof(out));
+    CHECK(attention_run_verify(&ctx, input, out, &st, OFFSET, FIT, 0) == 0);
+    CHECK(st.n_tokens == CAPACITY && st.max_touched == CAPACITY);
+    CHECK(st.k[(CAPACITY - 1) * KV] == 0 && st.v[(CAPACITY - 1) * KV] == 0);
+    CHECK(st.index_raw[(CAPACITY - 1) * IDX] == 0 && st.index_pooled[IDX] == 0);
+    CHECK(st.mrope_pos[(CAPACITY - 1) * 3] == CAPACITY - 1);
+    for (size_t i = 0; i < FIT * D; i++) CHECK(out[i] == 0.0f);
+    CHECK(memcmp(out + FIT * D, before_out + FIT * D, D * sizeof(float)) == 0);
+
+    st = fresh;
+    state = initial;
+    memcpy(out, before_out, sizeof(out));
+    CHECK(attention_run_verify(&ctx, input, out, &st, OFFSET, ROWS, 0) == -1);
+    CHECK(st.n_tokens == fresh.n_tokens && st.max_touched == fresh.max_touched);
+    CHECK(st.capacity == fresh.capacity && st.mrope_end == fresh.mrope_end && st.rope_delta == fresh.rope_delta);
+    CHECK(memcmp(state.k, initial.k, sizeof(state.k)) == 0);
+    CHECK(memcmp(state.v, initial.v, sizeof(state.v)) == 0);
+    CHECK(memcmp(state.raw, initial.raw, sizeof(state.raw)) == 0);
+    CHECK(memcmp(state.pooled, initial.pooled, sizeof(state.pooled)) == 0);
+    CHECK(memcmp(state.mrope, initial.mrope, sizeof(state.mrope)) == 0);
+    CHECK(memcmp(out, before_out, sizeof(out)) == 0);
+    attention_cleanup(&ctx);
+    return 0;
+}
+
 static int fixture(int offset, int rows, int bench) {
     const int count = offset + rows;
     attention_ctx ctx = { .indexer_kpool = 4, .indexer_top_k = 2048,
                           .indexer_heads = 4, .indexer_dim = 128 };
     qwen4_attention_state *st = qwen4_attention_state_create(count);
     CHECK(st && attention_ensure_scratch(&ctx, rows) == 0);
-    if (!bench && rows > QSA_VERIFY_TILE) {
-        st->n_tokens = (size_t)offset;
-        float dummy = 0;
-        /* The last tile would exceed capacity; reject before any KV write. */
-        CHECK(attention_run_verify(&ctx, &dummy, &dummy, st, offset, rows + 1, 0) == -1);
-        CHECK(st->n_tokens == (size_t)offset && st->max_touched == 0);
-        st->n_tokens = 0;
-    }
     memset(ctx.scratch_iq, 0, (size_t) rows * 512 * sizeof(float));
     memset(ctx.scratch_qfull, 0, (size_t) rows * 8192 * sizeof(float));
     for (int t = 0; t < rows; t++) {
@@ -138,6 +194,7 @@ int main(int argc, char **argv) {
         if (compact) setenv("QWEN4_COMPACT_HC", "1", 1);
         else unsetenv("QWEN4_COMPACT_HC");
         (void) qwen4_refresh_compact_hc();
+        CHECK(verify_capacity() == 0);
         CHECK(!fixture(61, 7, 0));
         CHECK(!fixture(253, 7, 0));
         CHECK(!fixture(512, 12, 0)); /* exercises 8-query Flash-GQA (`pos < 2048, rows >= 8`) */
@@ -148,6 +205,7 @@ int main(int argc, char **argv) {
     }
     unsetenv("QWEN4_COMPACT_HC");
     (void) qwen4_refresh_compact_hc();
+    puts("  PASS [QSA] seven-row commit and eight-row rejection with untouched state/output");
     puts("  PASS [QSA] scalar reference and byte-exact verification: 64/256 boundaries, trees, Flash8, sparse pools and tails");
     return 0;
 }
